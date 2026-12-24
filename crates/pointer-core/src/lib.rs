@@ -26,6 +26,7 @@ pub mod conversation_session;
 pub mod conversation_snapshot;
 pub mod conversation_store;
 pub mod conversation_transcript;
+pub mod connectors;
 pub mod deployment_mode;
 pub mod dispatcher;
 pub mod dotenv;

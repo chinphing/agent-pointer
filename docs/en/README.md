@@ -37,7 +37,7 @@ A digital employee has to work inside a real office setup: a license that allows
     <tr>
       <td>Enterprise Feature</td>
       <td>Open-source agents are mostly a CLI, priced per seat, and each person keeps their own skills</td>
-      <td><strong><a href="https://github.com/chinphing/agent-pointer/blob/main/LICENSE">Apache 2.0</a></strong>, free to use and free to customize. <strong>A desktop client and a web app, with the same capabilities.</strong> Skills are managed and developed in one place</td>
+      <td><strong><a href="https://github.com/chinphing/agent-pointer/blob/main/LICENSE">Apache 2.0</a></strong>, free to use and free to customize. Ships a <strong>self-hosted enterprise control plane</strong>: local accounts and RBAC, unified model keys and catalog, skill/plugin distribution, usage quotas and audit. <strong>A desktop client and a web app, with the same capabilities.</strong> Skills are managed and developed in one place</td>
     </tr>
     <tr>
       <td rowspan="3">Resource use</td>

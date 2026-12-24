@@ -23,6 +23,7 @@ fn perms_for(kind: &str) -> (&'static str, &'static str, &'static str) {
         }
         resources::KIND_SKILL => ("skill:read", "skill:write", "skill:delete"),
         resources::KIND_PLUGIN => ("plugin:read", "plugin:write", "plugin:delete"),
+        resources::KIND_CONNECTOR => ("connector:read", "connector:write", "connector:delete"),
         resources::KIND_MCP => ("mcp:read", "mcp:write", "mcp:write"),
         _ => ("system:read", "system:read", "system:read"),
     }
@@ -70,7 +71,9 @@ fn view(resource: &Resource) -> Value {
         // 脱敏值，给编辑界面回显用；明文仍只在 reveal 接口
         "secretMask": secret_mask(resource),
         "activation": resource.activation,
-        "library": resource.skill_library,
+        // 通用 scope（技能 / 连接器）；`library` 是技能旧字段的兼容别名。
+        "scope": resource.scope,
+        "library": resource.scope,
         "createdAt": resource.created_at,
         "updatedAt": resource.updated_at,
     })
@@ -163,7 +166,10 @@ pub struct CreateBody {
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     #[serde(default)]
     pub activation: Option<String>,
-    /// Skill library: `org` (default) / `user`.
+    /// 资源 scope：`user` / `org`（技能默认 user，连接器默认 org）。
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 技能的兼容别名（等同 `scope`）。
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -188,6 +194,12 @@ pub async fn create_resource(
         Some(secret) => Some(encrypt_secret(secret).map_err(ApiError::internal)?),
         None => None,
     };
+    let scope = resources::resolve_scope_input(
+        &body.kind,
+        body.scope.as_deref(),
+        body.library.as_deref(),
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let resource = resources::create(
         &state.store,
@@ -211,8 +223,8 @@ pub async fn create_resource(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
-    if let Some(library) = body.library.as_deref() {
-        resources::set_library(&state.store, &resource.id, library)
+    if let Some(scope) = scope {
+        resources::set_scope(&state.store, &resource.id, &scope)
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
@@ -252,7 +264,10 @@ pub struct UpdateBody {
     /// `optional` / `default_on`。
     #[serde(default)]
     pub activation: Option<String>,
-    /// Skill library: `org` / `user`.
+    /// 资源 scope：`org` / `user`（技能与连接器）。
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 技能的兼容别名（等同 `scope`）。
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -294,8 +309,14 @@ pub async fn update_resource(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
-    if let Some(library) = body.library.as_deref() {
-        resources::set_library(&state.store, &id, library)
+    if let Some(scope) = resources::resolve_scope_input(
+        &existing.kind,
+        body.scope.as_deref(),
+        body.library.as_deref(),
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+    {
+        resources::set_scope(&state.store, &id, &scope)
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
@@ -537,20 +558,21 @@ fn version_view(v: &crate::versions::SkillVersion) -> Value {
     })
 }
 
-/// 版本类操作按资源类型落到不同权限域（技能 / 插件）。
+/// 版本类操作按资源类型落到不同权限域（技能 / 插件 / 连接器），并返回资源（审计用真实 kind）。
 async fn version_perms(
     state: &Shared,
     auth: &AdminAuth,
     resource_id: &str,
     action: &str,
-) -> ApiResult<()> {
+) -> ApiResult<Resource> {
     let resource = load(state, resource_id).await?;
-    let domain = if resource.kind == resources::KIND_PLUGIN {
-        "plugin"
-    } else {
-        "skill"
+    let domain = match resource.kind.as_str() {
+        resources::KIND_PLUGIN => "plugin",
+        resources::KIND_CONNECTOR => "connector",
+        _ => "skill",
     };
-    auth.require(&format!("{domain}:{action}"))
+    auth.require(&format!("{domain}:{action}"))?;
+    Ok(resource)
 }
 
 pub async fn list_versions(
@@ -567,12 +589,14 @@ pub async fn list_versions(
     Ok(Json(json!({ "items": items, "total": items.len() })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct VersionQuery {
+    /// 缺省 / 空白时自动取下一个 patch 版本。
+    #[serde(default)]
     pub version: String,
 }
 
-/// 上传 zip：请求体就是原始字节，版本号走查询串。
+/// 上传 zip：请求体就是原始字节，版本号走查询串（不传则自动 +1 patch）。
 pub async fn upload_version(
     State(state): State<Shared>,
     Extension(auth): Extension<AdminAuth>,
@@ -580,13 +604,21 @@ pub async fn upload_version(
     Query(query): Query<VersionQuery>,
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    version_perms(&state, &auth, &id, "write").await?;
+    let resource = version_perms(&state, &auth, &id, "write").await?;
+
+    let version = if query.version.trim().is_empty() {
+        let existing = crate::versions::list_versions(&state.store, &id).await?;
+        let names: Vec<String> = existing.into_iter().map(|v| v.version).collect();
+        crate::versions::next_patch_version(&names)
+    } else {
+        query.version.trim().to_string()
+    };
 
     let version = crate::versions::add_version(
         &state.store,
         &state.config.data_dir,
         &id,
-        &query.version,
+        &version,
         &body,
         Some(&auth.user.id),
     )
@@ -599,8 +631,8 @@ pub async fn upload_version(
         AuditInput {
             actor_user_id: Some(&auth.user.id),
             actor_name: &auth.user.display_name,
-            action: "skill.version.upload",
-            target_type: "skill",
+            action: &format!("{}.version.upload", resource.kind),
+            target_type: &resource.kind,
             target_id: &id,
             before_json: None,
             after_json: Some(&format!(
@@ -619,7 +651,7 @@ pub async fn publish_version(
     Extension(auth): Extension<AdminAuth>,
     Path((id, version_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    version_perms(&state, &auth, &id, "publish").await?;
+    let resource = version_perms(&state, &auth, &id, "publish").await?;
 
     crate::versions::publish(&state.store, &id, &version_id)
         .await
@@ -631,8 +663,8 @@ pub async fn publish_version(
         AuditInput {
             actor_user_id: Some(&auth.user.id),
             actor_name: &auth.user.display_name,
-            action: "skill.version.publish",
-            target_type: "skill",
+            action: &format!("{}.version.publish", resource.kind),
+            target_type: &resource.kind,
             target_id: &id,
             before_json: None,
             after_json: Some(&format!(r#"{{"versionId":"{version_id}"}}"#)),
@@ -648,7 +680,7 @@ pub async fn delete_version(
     Extension(auth): Extension<AdminAuth>,
     Path((_id, version_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    version_perms(&state, &auth, &_id, "write").await?;
+    let resource = version_perms(&state, &auth, &_id, "write").await?;
 
     let removed = crate::versions::delete_version(&state.store, &state.config.data_dir, &version_id)
         .await
@@ -663,8 +695,8 @@ pub async fn delete_version(
         AuditInput {
             actor_user_id: Some(&auth.user.id),
             actor_name: &auth.user.display_name,
-            action: "skill.version.delete",
-            target_type: "skill",
+            action: &format!("{}.version.delete", resource.kind),
+            target_type: &resource.kind,
             target_id: &version_id,
             before_json: None,
             after_json: None,
@@ -699,6 +731,381 @@ mod tests {
         let masked = mask_secret(secret);
         assert!(!masked.contains("abcdefghij"));
         assert!(masked.len() < secret.len());
+    }
+
+    /// 插件版本审计必须落到 plugin 域，不能沿用 skill 的写死值。
+    #[tokio::test]
+    async fn plugin_version_audit_uses_real_kind() {
+        use super::*;
+        use crate::audit;
+        use crate::config::AdminConfig;
+        use crate::db::AdminStore;
+        use crate::resources as res_store;
+        use crate::schema::DEFAULT_TENANT;
+        use crate::state::AppState;
+        use crate::users;
+        use crate::versions;
+        use axum::extract::{Path, Query, State};
+        use axum::Extension;
+        use std::collections::HashSet;
+
+        let store = AdminStore::connect_in_memory().await.expect("store");
+        let mut config = AdminConfig::default();
+        config.data_dir = versions::temp_data_dir("plugin-audit");
+        let state = AppState::new(store, config);
+        let user = users::create(
+            &state.store,
+            DEFAULT_TENANT,
+            "plugin-admin",
+            "插件管理员",
+            "pw-123456",
+        )
+        .await
+        .expect("user");
+        let resource = res_store::create(
+            &state.store,
+            DEFAULT_TENANT,
+            res_store::KIND_PLUGIN,
+            "demo",
+            "示例",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("resource");
+        let auth = AdminAuth {
+            user,
+            permissions: ["plugin:write", "plugin:publish"]
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect::<HashSet<_>>(),
+            roles: vec![],
+            via_token: None,
+        };
+        let zip = versions::build_zip_with_entries(&[(
+            "pointer-plugin.toml",
+            "[plugin]\nid = \"com.example.demo\"\nname = \"示例\"\nversion = \"1.0.0\"\n",
+        )]);
+
+        let uploaded = upload_version(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(resource.id.clone()),
+            Query(VersionQuery {
+                version: "1.0.0".to_string(),
+            }),
+            axum::body::Bytes::from(zip),
+        )
+        .await
+        .expect("upload");
+        let version_id = uploaded.0["id"].as_str().expect("id").to_string();
+
+        let _ = publish_version(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path((resource.id.clone(), version_id.clone())),
+        )
+        .await
+        .expect("publish");
+
+        let entries = audit::list(&state.store, DEFAULT_TENANT, 10)
+            .await
+            .expect("audit");
+        assert_eq!(entries[0].action, "plugin.version.publish");
+        assert_eq!(entries[0].target_type, "plugin");
+        assert_eq!(entries[1].action, "plugin.version.upload");
+        assert_eq!(entries[1].target_type, "plugin");
+
+        // 再传一个未发布版本用于删除（当前发布版本不允许删除）。
+        let zip2 = versions::build_zip_with_entries(&[(
+            "pointer-plugin.toml",
+            "[plugin]\nid = \"com.example.demo\"\nname = \"示例\"\nversion = \"1.0.1\"\n",
+        )]);
+        let uploaded2 = upload_version(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(resource.id.clone()),
+            Query(VersionQuery {
+                version: "1.0.1".to_string(),
+            }),
+            axum::body::Bytes::from(zip2),
+        )
+        .await
+        .expect("upload 2");
+        let version_id2 = uploaded2.0["id"].as_str().expect("id").to_string();
+
+        let _ = delete_version(
+            State(state.clone()),
+            Extension(auth),
+            Path((resource.id.clone(), version_id2)),
+        )
+        .await
+        .expect("delete");
+        let entries = audit::list(&state.store, DEFAULT_TENANT, 10)
+            .await
+            .expect("audit");
+        assert_eq!(entries[0].action, "plugin.version.delete");
+        assert_eq!(entries[0].target_type, "plugin");
+    }
+
+    /// 不传版本号上传：新资源从 1.0.0 起，之后自动 +1 patch。
+    #[tokio::test]
+    async fn upload_version_without_version_auto_bumps_patch() {
+        use super::*;
+        use crate::config::AdminConfig;
+        use crate::db::AdminStore;
+        use crate::resources as res_store;
+        use crate::schema::DEFAULT_TENANT;
+        use crate::state::AppState;
+        use crate::users;
+        use crate::versions;
+        use axum::extract::{Path, Query, State};
+        use axum::Extension;
+        use std::collections::HashSet;
+
+        let store = AdminStore::connect_in_memory().await.expect("store");
+        let mut config = AdminConfig::default();
+        config.data_dir = versions::temp_data_dir("auto-version");
+        let state = AppState::new(store, config);
+        let user = users::create(
+            &state.store,
+            DEFAULT_TENANT,
+            "skill-admin",
+            "技能管理员",
+            "pw-123456",
+        )
+        .await
+        .expect("user");
+        let resource = res_store::create(
+            &state.store,
+            DEFAULT_TENANT,
+            res_store::KIND_SKILL,
+            "travel",
+            "差旅",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("resource");
+        let auth = AdminAuth {
+            user,
+            permissions: ["skill:write", "skill:publish"]
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect::<HashSet<_>>(),
+            roles: vec![],
+            via_token: None,
+        };
+        let zip = versions::build_test_zip("---\nname: travel\n---\n", &[]);
+
+        let first = upload_version(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(resource.id.clone()),
+            Query(VersionQuery::default()),
+            axum::body::Bytes::from(zip.clone()),
+        )
+        .await
+        .expect("upload auto 1");
+        assert_eq!(first.0["version"], "1.0.0");
+
+        let second = upload_version(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(resource.id.clone()),
+            Query(VersionQuery {
+                version: "  ".to_string(),
+            }),
+            axum::body::Bytes::from(zip.clone()),
+        )
+        .await
+        .expect("upload auto 2");
+        assert_eq!(second.0["version"], "1.0.1");
+
+        // 显式重复版本仍拒绝（400）
+        let err = upload_version(
+            State(state.clone()),
+            Extension(auth),
+            Path(resource.id.clone()),
+            Query(VersionQuery {
+                version: "1.0.1".to_string(),
+            }),
+            axum::body::Bytes::from(zip),
+        )
+        .await
+        .expect_err("重复版本应拒绝");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
+    }
+
+    /// 新建技能不传 library 默认 user；显式 org 仍可用。
+    #[tokio::test]
+    async fn create_skill_library_defaults_to_user() {
+        use super::*;
+        use crate::config::AdminConfig;
+        use crate::db::AdminStore;
+        use crate::schema::DEFAULT_TENANT;
+        use crate::state::AppState;
+        use crate::users;
+        use axum::extract::State;
+        use axum::Extension;
+        use std::collections::HashSet;
+
+        let store = AdminStore::connect_in_memory().await.expect("store");
+        let state = AppState::new(store, AdminConfig::default());
+        let user = users::create(
+            &state.store,
+            DEFAULT_TENANT,
+            "skill-library-admin",
+            "技能管理员",
+            "pw-123456",
+        )
+        .await
+        .expect("user");
+        let auth = AdminAuth {
+            user,
+            permissions: ["skill:write"]
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect::<HashSet<_>>(),
+            roles: vec![],
+            via_token: None,
+        };
+
+        let created = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(CreateBody {
+                kind: "skill".to_string(),
+                slug: "default-user".to_string(),
+                name: "默认库".to_string(),
+                description: String::new(),
+                parent_id: None,
+                payload: None,
+                secret: None,
+                enabled: false,
+                activation: None,
+                scope: None,
+                library: None,
+            }),
+        )
+        .await
+        .expect("create");
+        assert_eq!(created.0["library"], "user");
+        assert_eq!(created.0["scope"], "user");
+
+        let explicit_org = create_resource(
+            State(state),
+            Extension(auth),
+            Json(CreateBody {
+                kind: "skill".to_string(),
+                slug: "explicit-org".to_string(),
+                name: "企业库".to_string(),
+                description: String::new(),
+                parent_id: None,
+                payload: None,
+                secret: None,
+                enabled: false,
+                activation: None,
+                scope: None,
+                library: Some("org".to_string()),
+            }),
+        )
+        .await
+        .expect("create org");
+        assert_eq!(explicit_org.0["library"], "org");
+        assert_eq!(explicit_org.0["scope"], "org");
+    }
+
+    /// 连接器走 `scope`：新建默认 org，显式 user 可用；`library` 仍只给技能。
+    #[tokio::test]
+    async fn connector_scope_via_resource_api() {
+        use super::*;
+        use crate::config::AdminConfig;
+        use crate::db::AdminStore;
+        use crate::schema::DEFAULT_TENANT;
+        use crate::state::AppState;
+        use crate::users;
+        use axum::extract::State;
+        use axum::Extension;
+        use std::collections::HashSet;
+
+        let store = AdminStore::connect_in_memory().await.expect("store");
+        let state = AppState::new(store, AdminConfig::default());
+        let user = users::create(
+            &state.store,
+            DEFAULT_TENANT,
+            "connector-scope-admin",
+            "连接器管理员",
+            "pw-123456",
+        )
+        .await
+        .expect("user");
+        let auth = AdminAuth {
+            user,
+            permissions: ["connector:write", "skill:write"]
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect::<HashSet<_>>(),
+            roles: vec![],
+            via_token: None,
+        };
+
+        let body = |slug: &str, scope: Option<&str>, library: Option<&str>| CreateBody {
+            kind: "connector".to_string(),
+            slug: slug.to_string(),
+            name: "飞书".to_string(),
+            description: String::new(),
+            parent_id: None,
+            payload: None,
+            secret: None,
+            enabled: false,
+            activation: None,
+            scope: scope.map(str::to_string),
+            library: library.map(str::to_string),
+        };
+
+        let defaulted = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(body("feishu-default", None, None)),
+        )
+        .await
+        .expect("create connector");
+        assert_eq!(defaulted.0["scope"], "org");
+        assert_eq!(defaulted.0["library"], "org");
+
+        let personal = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(body("feishu-personal", Some("user"), None)),
+        )
+        .await
+        .expect("create personal connector");
+        assert_eq!(personal.0["scope"], "user");
+
+        // 连接器不接受 library（技能旧字段）
+        let err = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(body("feishu-legacy", None, Some("user"))),
+        )
+        .await
+        .expect_err("连接器不支持 library");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
+
+        // 非法值拒绝
+        let err = create_resource(
+            State(state),
+            Extension(auth),
+            Json(body("feishu-bad", Some("shared"), None)),
+        )
+        .await
+        .expect_err("非法 scope");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
     }
 }
 

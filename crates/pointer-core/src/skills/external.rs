@@ -37,10 +37,87 @@ struct SkillManifest {
     /// Top-level `tags` (Agent Zero / Claude); also accepts `metadata.tags`.
     #[serde(default)]
     tags: Vec<String>,
+    /// `disable-model-invocation` / `disable_model_invocation`（默认 false）。
+    #[serde(
+        default,
+        rename = "disable-model-invocation",
+        alias = "disable_model_invocation",
+        alias = "disableModelInvocation"
+    )]
+    disable_model_invocation: bool,
+    /// `user-invocable` / `user_invocable`（默认 true）。
+    #[serde(
+        default = "default_true",
+        rename = "user-invocable",
+        alias = "user_invocable",
+        alias = "userInvocable"
+    )]
+    user_invocable: bool,
+    /// `requires: { env: [NAME, ...] }`（也接受 `requires.env` 的扁平写法）。
+    #[serde(default)]
+    requires: serde_json::Value,
+    /// `primaryEnv` / `primary_env`（也接受 `primary-env`）。
+    #[serde(
+        default,
+        rename = "primaryEnv",
+        alias = "primary_env",
+        alias = "primary-env"
+    )]
+    primary_env: Option<String>,
     #[serde(default)]
     metadata: serde_json::Value,
     #[serde(skip)]
     body: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 从 `requires`（或 `metadata.requires`）里提取 `env` 字符串数组。
+fn extract_requires_env(manifest: &SkillManifest) -> Vec<String> {
+    fn env_from(value: &serde_json::Value) -> Vec<String> {
+        value
+            .get("env")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let mut env = env_from(&manifest.requires);
+    if env.is_empty() {
+        if let Some(meta) = manifest.metadata.get("requires") {
+            env = env_from(meta);
+        }
+    }
+    let mut seen = HashSet::new();
+    env.retain(|name| seen.insert(name.clone()));
+    env
+}
+
+fn extract_primary_env(manifest: &SkillManifest) -> Option<String> {
+    manifest
+        .primary_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            manifest
+                .metadata
+                .get("primaryEnv")
+                .or_else(|| manifest.metadata.get("primary_env"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
 }
 
 /// Pointer home (`~/.pointer`), shared across app installs.
@@ -1069,6 +1146,10 @@ fn manifest_to_skill(
         || (provenance == super::provenance::SkillProvenanceKind::Org
             && crate::deployment_mode::is_standalone()
             && !super::org_sync::platform_skill_ids().contains(&id));
+    let requires_env = extract_requires_env(&manifest);
+    let primary_env = extract_primary_env(&manifest);
+    let disable_model_invocation = manifest.disable_model_invocation;
+    let user_invocable = manifest.user_invocable;
     Ok(SkillDef {
         id,
         name: manifest.name,
@@ -1086,6 +1167,10 @@ fn manifest_to_skill(
         mutable,
         plugin_id: None,
         default_enabled,
+        disable_model_invocation,
+        user_invocable,
+        requires_env,
+        primary_env,
     })
 }
 
@@ -1367,6 +1452,45 @@ mod tests {
 
     fn parse(raw: &str) -> SkillManifest {
         parse_skill_md(raw).unwrap()
+    }
+
+    // ── P0-10：调用开关 / requires.env / primaryEnv ──
+
+    #[test]
+    fn manifest_parses_invocation_flags_kebab_case() {
+        let m = parse(
+            "---\nname: test-skill\ndescription: d\ndisable-model-invocation: true\nuser-invocable: false\nrequires:\n  env:\n    - GITHUB_TOKEN\n    - API_KEY\nprimaryEnv: GITHUB_TOKEN\n---\nbody",
+        );
+        assert!(m.disable_model_invocation);
+        assert!(!m.user_invocable);
+        assert_eq!(extract_requires_env(&m), vec!["GITHUB_TOKEN", "API_KEY"]);
+        assert_eq!(extract_primary_env(&m).as_deref(), Some("GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn manifest_parses_invocation_flags_snake_case_and_defaults() {
+        let m = parse(
+            "---\nname: test-skill\ndescription: d\ndisable_model_invocation: true\nuser_invocable: false\nrequires:\n  env: [TOKEN]\nprimary_env: TOKEN\n---\nbody",
+        );
+        assert!(m.disable_model_invocation);
+        assert!(!m.user_invocable);
+        assert_eq!(extract_requires_env(&m), vec!["TOKEN"]);
+        assert_eq!(extract_primary_env(&m).as_deref(), Some("TOKEN"));
+
+        let defaults = parse("---\nname: plain\ndescription: d\n---\nbody");
+        assert!(!defaults.disable_model_invocation);
+        assert!(defaults.user_invocable);
+        assert!(extract_requires_env(&defaults).is_empty());
+        assert!(extract_primary_env(&defaults).is_none());
+    }
+
+    #[test]
+    fn manifest_requires_env_falls_back_to_metadata() {
+        let m = parse(
+            "---\nname: test-skill\ndescription: d\nmetadata:\n  requires:\n    env: [META_TOKEN]\n  primaryEnv: META_TOKEN\n---\nbody",
+        );
+        assert_eq!(extract_requires_env(&m), vec!["META_TOKEN"]);
+        assert_eq!(extract_primary_env(&m).as_deref(), Some("META_TOKEN"));
     }
 
     // ── `>` folded block scalar ──

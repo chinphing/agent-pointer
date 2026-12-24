@@ -1180,8 +1180,7 @@ export const useChatStore = defineStore('chat', () => {
             leadAgentId: effectiveConversationLeadAgentId(conv),
             performanceMode: effectiveConversationPerformanceMode(conv),
             toolRoundsUsed: 0,
-            workspaceRoot: conv.workspaceInheritDisabled ? '' : (conv.workspaceRoot ?? '').trim(),
-            ...(conv.workspaceInheritDisabled ? { workspaceInheritDisabled: true } : {})
+            workspaceRoot: (conv.workspaceRoot ?? '').trim()
           }),
         {
           onRetry: (err, nextAttempt, delayMs) => {
@@ -1725,8 +1724,6 @@ export const useChatStore = defineStore('chat', () => {
       skillIds: [],
       toolRoundsUsed: 0,
       workspaceRoot: '',
-      workspaceUserSet: false,
-      workspaceInheritDisabled: false,
       leadAgentId: DEFAULT_LEAD_AGENT_ID
     })
   }
@@ -1757,8 +1754,6 @@ export const useChatStore = defineStore('chat', () => {
       computerMonitorId: m.computerMonitorId,
       projectId: m.projectId,
       workspaceRoot: m.workspaceRoot,
-      workspaceUserSet: m.workspaceUserSet,
-      workspaceInheritDisabled: m.workspaceInheritDisabled,
       leadAgentId: m.leadAgentId,
       performanceMode: m.performanceMode,
       messageCount: m.messageCount
@@ -2742,8 +2737,6 @@ export const useChatStore = defineStore('chat', () => {
       computerMonitorId: c.computerMonitorId,
       projectId: c.projectId,
       workspaceRoot: c.workspaceRoot,
-      workspaceUserSet: c.workspaceUserSet,
-      workspaceInheritDisabled: c.workspaceInheritDisabled,
       leadAgentId: c.leadAgentId,
       performanceMode: c.performanceMode
     }
@@ -2906,9 +2899,7 @@ export const useChatStore = defineStore('chat', () => {
       if (!resolvedProjectId) {
         existingBlank.pendingProjectId = undefined
         existingBlank.workspaceRoot = ''
-        existingBlank.workspaceUserSet = false
-        existingBlank.workspaceInheritDisabled = false
-      } else if (resolvedWorkspaceRoot && !existingBlank.workspaceUserSet && !existingBlank.workspaceInheritDisabled) {
+      } else if (resolvedWorkspaceRoot && !existingBlank.workspaceRoot?.trim()) {
         existingBlank.workspaceRoot = resolvedWorkspaceRoot
       }
       conversations.value = [
@@ -2940,8 +2931,6 @@ export const useChatStore = defineStore('chat', () => {
       skillIds: [],
       toolRoundsUsed: 0,
       workspaceRoot: resolvedWorkspaceRoot,
-      workspaceUserSet: false,
-      workspaceInheritDisabled: false,
       leadAgentId: DEFAULT_LEAD_AGENT_ID,
       projectId: resolvedProjectId
     }
@@ -2966,10 +2955,12 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function syncConversationProjectWorkspace(conv: Conversation): void {
-    if (!conv.projectId || conv.workspaceUserSet || conv.workspaceInheritDisabled) return
+    // A non-empty workspace is the single source of truth; only an unset
+    // project conversation may adopt the project's current root.
+    if (!conv.projectId || conv.workspaceRoot?.trim()) return
     const project = projectById(conv.projectId)
     const workspaceRoot = project?.workspaceRoot?.trim()
-    if (!workspaceRoot || conv.workspaceRoot?.trim() === workspaceRoot) return
+    if (!workspaceRoot) return
     conv.workspaceRoot = workspaceRoot
     markMetaDirty(conv.id)
   }
@@ -3056,8 +3047,6 @@ export const useChatStore = defineStore('chat', () => {
         skillIds: [],
         toolRoundsUsed: 0,
         workspaceRoot: '',
-        workspaceUserSet: false,
-        workspaceInheritDisabled: false,
         leadAgentId: leadAgentId?.trim() || DEFAULT_LEAD_AGENT_ID
       }
       conversations.value.unshift(conv)
@@ -3103,8 +3092,6 @@ export const useChatStore = defineStore('chat', () => {
         skillIds: [],
         toolRoundsUsed: 0,
         workspaceRoot: '',
-        workspaceUserSet: false,
-        workspaceInheritDisabled: false,
         leadAgentId: DEFAULT_LEAD_AGENT_ID
       }
       conversations.value.unshift(conv)
@@ -3962,16 +3949,14 @@ export const useChatStore = defineStore('chat', () => {
     const previous = {
       projectId: conv.projectId,
       pendingProjectId: conv.pendingProjectId,
-      workspaceRoot: conv.workspaceRoot,
-      workspaceUserSet: conv.workspaceUserSet,
-      workspaceInheritDisabled: conv.workspaceInheritDisabled
+      workspaceRoot: conv.workspaceRoot
     }
     const pendingProject = conv.pendingProjectId
       ? projects.value.find(project => project.id === conv.pendingProjectId && !project.isArchived)
       : undefined
-    // A user-selected raw directory is already represented by workspaceUserSet;
-    // only a truly unselected conversation inherits the default project.
-    const defaultProject = !conv.projectId && !pendingProject && !conv.workspaceUserSet
+    // Only a conversation with no project and no workspace yet inherits the
+    // default project; a raw directory or worktree already owns its workspace.
+    const defaultProject = !conv.projectId && !pendingProject && !conv.workspaceRoot?.trim()
       ? projects.value.find(project => project.isDefault && !project.isArchived)
       : undefined
     const resolvedProject = pendingProject ?? defaultProject
@@ -3979,8 +3964,6 @@ export const useChatStore = defineStore('chat', () => {
     if (resolvedProject) {
       conv.projectId = resolvedProject.id
       conv.workspaceRoot = resolvedProject.workspaceRoot
-      conv.workspaceUserSet = false
-      conv.workspaceInheritDisabled = false
     }
     conv.pendingProjectId = undefined
     markMetaDirty(conv.id)
@@ -4248,8 +4231,6 @@ export const useChatStore = defineStore('chat', () => {
     if (!project) return false
     conv.pendingProjectId = project.id
     conv.workspaceRoot = project.workspaceRoot
-    conv.workspaceUserSet = false
-    conv.workspaceInheritDisabled = false
     return true
   }
 
@@ -4257,16 +4238,8 @@ export const useChatStore = defineStore('chat', () => {
     if (!current.value) newConversation()
     if (!current.value) return
     if (current.value.projectId || current.value.messages.length > 0) return
-    const trimmed = root.trim()
     current.value.pendingProjectId = undefined
-    current.value.workspaceRoot = trimmed
-    if (trimmed.length > 0) {
-      current.value.workspaceUserSet = true
-      current.value.workspaceInheritDisabled = false
-    } else {
-      current.value.workspaceUserSet = false
-      current.value.workspaceInheritDisabled = true
-    }
+    current.value.workspaceRoot = root.trim()
     markMetaDirty(current.value.id)
   }
 
@@ -4324,8 +4297,6 @@ export const useChatStore = defineStore('chat', () => {
     if (worktreeInfoById.value[conv.id]?.managed) return null
     const created = await createWorktree(conv.id, source || undefined)
     conv.workspaceRoot = created.cwd
-    conv.workspaceUserSet = true
-    conv.workspaceInheritDisabled = false
     if (conv.pendingProjectId && !conv.projectId) {
       conv.projectId = conv.pendingProjectId
       conv.pendingProjectId = undefined

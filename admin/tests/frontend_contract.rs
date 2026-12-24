@@ -68,6 +68,23 @@ fn create_resource_body_keeps_parent_id_and_activation() {
     assert_eq!(body.library.as_deref(), Some("user"));
 }
 
+/// 连接器表单发的是通用 `scope` 字段（技能仍可发 `library`）。
+#[test]
+fn create_resource_body_keeps_scope_for_connector() {
+    // Resources.vue: api.post('/api/admin/resources', { kind: 'connector', ..., scope: 'user' })
+    let body: resources::CreateBody = parse(json!({
+        "kind": "connector",
+        "slug": "feishu",
+        "name": "飞书",
+        "enabled": true,
+        "activation": "optional",
+        "scope": "user",
+        "payload": {}
+    }));
+    assert_eq!(body.scope.as_deref(), Some("user"));
+    assert_eq!(body.library, None);
+}
+
 #[test]
 fn grant_item_uses_type_not_principal_type() {
     // Resources.vue: { items: [{ type: 'all' | 'role' | 'user', id }] }

@@ -1,17 +1,16 @@
 ---
 name: pointer-manager
 description: >-
-  Pointer in-app settings, local data directory, and server deployment: connections (WeChat,
-  Feishu, WeCom, DingTalk), agent tiers/models, system options, automation, skills/plugins/MCP;
-  PointerApp data directory, logs, debug artifacts; sandbox execution environment for the
-  server (docker image build/registry/offline tar, Cube/envd install and multi-node, tier vs
-  backend choice, POINTER_SERVER_ENVIRONMENT_* variables, resource sizing, sandbox start
-  failures). Use Computer for settings UI; file/terminal for directory tasks with user consent.
-  Use when the user mentions Pointer settings, connect/configure IM channels, data directory,
-  log location, clear logs, Application Support PointerApp, deploy Pointer server, prepare
-  sandbox runtime, install Cube, execution environment not bound—not generic WeChat Open
-  Platform or unrelated app config. When matched, call skill_read first; do not answer from the
-  skills index alone.
+  Pointer in-app settings, local data directory, and server deployment: IM connections (WeChat, Feishu, WeCom, DingTalk),
+  agent tiers/models, system options, automation, skills/plugins/MCP; PointerApp data directory, logs, debug artifacts;
+  server sandbox runtime (docker image build/registry/offline tar, Cube/envd install and multi-node, tier vs backend,
+  POINTER_SERVER_ENVIRONMENT_* vars, resource sizing, sandbox failures); publishing skills/plugins/connectors to
+  Pointer admin console (market publish, upload package, API token / pointer admin token); WorkBuddy 专家/连接器转换.
+  Use Computer for settings UI; file/terminal for directory tasks with consent.
+  Use when user mentions Pointer settings, IM channels, data directory, logs, Application Support PointerApp,
+  deploy Pointer server, sandbox runtime, Cube, env not bound,
+  上传技能、发布技能、上传插件、发布插件、上传连接器、发布连接器、API 令牌、pointer admin token、发布到官网控制面—not generic WeChat Open Platform.
+  When matched, call skill_read first; do not answer from the skills index alone.
 tags:
   - pointer
   - settings
@@ -30,6 +29,10 @@ tags:
   - cube
   - envd
   - sandbox
+  - publish
+  - market
+  - api-token
+  - admin
 ---
 
 # Pointer 管理助手
@@ -99,6 +102,19 @@ df -h /data 2>/dev/null | tail -1            # 磁盘
 - **镜像名不是 digest**：规格指纹只 hash 镜像名字，`latest` 更新后老容器不会重建
 - **容器以非 root 运行**（`pointer`，uid 1000）：`apt` 要 `sudo`，`pip --user` / `npm` 不用
 
+### D. 发布技能 / 插件 / 连接器到官网控制面（admin）
+
+用 API 令牌调用控制面接口，把本地技能、插件或连接器目录打成 zip 并一键发布（建资源 / 传版本 / 发布 / 授权）。
+完整步骤与参数见 `references/market-publish.md`。
+
+- **令牌**：控制台 → 个人中心 → API 令牌 → 新建令牌 → 勾选技能发布 / 插件发布 / 连接器发布 → 复制 `ptr_admin_…`（只显示一次）；存 `~/.pointer/.env`
+- **打包**：技能根有 `SKILL.md`、插件根有 `pointer-plugin.toml`、连接器根有 `mcp.json` 或 `cli.json`；zip ≤ 20 MiB、条目 ≤ 2000、技能单文件 ≤ 5 MiB、插件/连接器单文件 ≤ 20 MiB
+- **版本**：不传 `--version` 时自动取下一个 patch 版本（新资源 `1.0.0`）；同版本号重复发布返回 400
+- **更新**：同 slug 发新版本号 = 更新并发布
+- **插件 pluginId**：发布 `plugin` 时脚本从包内 `pointer-plugin.toml` 读 `[plugin].id`，发布后自动 `PUT /api/admin/resources/{id}` 把 `pluginId` 写进资源 `payload`（控制面下发插件目录靠它，缺了会拒绝下发）
+- **WorkBuddy 转换**：`scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（`.codebuddy-plugin/plugin.json`）转成 Pointer 插件；批量用 `--all --source-root <父目录> --out <输出目录> --report <报告.json>`。连接器包（`mcp.json`/`cli.json`）加 `--connectors`，图标 `icons/<id>.*` 自动复制到包内 `avatars/<id>.*`；详见 `references/market-publish.md`
+- **执行**：`scripts/publish_package.py`；先 `--dry-run` 校验，再去掉 `--dry-run` 正式发布
+
 ## 数据目录根路径
 
 | 平台 | `{data_dir}` |
@@ -143,11 +159,19 @@ df -h /data 2>/dev/null | tail -1            # 磁盘
    （或选中的 `/data/...`）；envd 后端 `id` 返回 uid ≥ 100000。只看到"容器起来了"不算
 5. 汇报：选了哪个后端及理由、改了哪些配置、验证结果、仍需用户做的事
 
+**发布类**
+
+1. 确认发布类型（`skill` / `plugin`）、slug 与本地目录或 zip；版本号可选，不传则自动 +1 patch
+2. 没有令牌就按 `references/market-publish.md` 引导用户在控制台新建，并写入 `~/.pointer/.env`（`chmod 600`，不提交、不回显）
+3. 先跑 `python3 scripts/publish_package.py ... --dry-run` 校验打包与字段
+4. 去掉 `--dry-run` 正式发布，检查响应里的 `ok` / `created` / `resource` / `version`
+5. 汇报发布结果；出错按 401 / 403 / 400 排查
+
 ## 输出
 
 ```markdown
 ## 结果
-- 类型：设置 / 数据目录 / 部署
+- 类型：设置 / 数据目录 / 部署 / 发布
 - 项目：
 - 状态：
 - 路径（如适用）：

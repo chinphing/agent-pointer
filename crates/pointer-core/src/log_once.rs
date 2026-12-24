@@ -25,6 +25,8 @@ pub(crate) const CHANNEL_SESSION_ENV: &str = "session env";
 pub(crate) const CHANNEL_INSTALL_SOURCES: &str = "install sources";
 /// org 技能 / 插件后台同步（未登录时只打一条 INFO）。
 pub(crate) const CHANNEL_ORG_SYNC: &str = "org sync";
+/// 连接器市场后台同步（未登录时只打一条 INFO）。
+pub(crate) const CHANNEL_CONNECTOR_SYNC: &str = "connector sync";
 
 /// 上次打过的指纹，按通道分开。进程内只有这一份，所以「只打一次」跨线程成立。
 fn seen() -> &'static Mutex<HashMap<String, String>> {

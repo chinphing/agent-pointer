@@ -1,0 +1,63 @@
+<svg viewBox="0 0 900 640" xmlns="http://www.w3.org/2000/svg" role="img" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">
+  <title>M3 会话级插件激活：仅本会话加载，退出专家卸载</title>
+  <rect x="0" y="0" width="900" height="640" fill="#FAFAF8"/>
+
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#2C2C2A">M3：专家绑定的插件未启用时，只为本会话临时加载</text>
+
+  <!-- step 1: picker -->
+  <rect x="24" y="52" width="410" height="180" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="44" y="82" font-size="13" font-weight="600" fill="#2C2C2A">① 选择专家时提示</text>
+  <rect x="44" y="98" width="370" height="76" rx="10" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <rect x="58" y="112" width="40" height="40" rx="20" fill="#0F6E56"/>
+  <text x="78" y="138" text-anchor="middle" font-size="12" fill="#FFFFFF">文</text>
+  <text x="112" y="130" font-size="13" font-weight="600" fill="#2C2C2A">文档排版专家</text>
+  <text x="112" y="150" font-size="11" fill="#5F5E5A">绑定插件 docx-plugin</text>
+  <rect x="292" y="122" width="106" height="24" rx="12" fill="#FFF7E6" stroke="#E0C98A"/>
+  <text x="345" y="139" text-anchor="middle" font-size="10.5" fill="#6B5316">未启用 · 仅本会话</text>
+  <text x="44" y="198" font-size="11" fill="#888780">选中后为本会话加载 1 技能 / 3 子智能体 / 2 工具</text>
+  <text x="44" y="218" font-size="11" fill="#888780">不改变其他会话，也不写全局插件启用状态</text>
+
+  <!-- step 2: active session -->
+  <rect x="466" y="52" width="410" height="180" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="486" y="82" font-size="13" font-weight="600" fill="#2C2C2A">② 会话顶部提示</text>
+  <rect x="486" y="98" width="370" height="46" rx="8" fill="#E1F5EE" stroke="#0F6E56"/>
+  <text x="500" y="118" font-size="11.5" font-weight="600" fill="#085041">已为本会话加载插件 docx-plugin</text>
+  <text x="500" y="136" font-size="10.5" fill="#085041">技能 tdoc-orchestrator · 子智能体 3 个 · 工具 2 个</text>
+  <rect x="486" y="158" width="370" height="52" rx="8" fill="#F7F6F2"/>
+  <text x="500" y="180" font-size="11.5" fill="#5F5E5A">其他会话：仍按各自专家/默认启用运行，看不到该插件</text>
+  <text x="500" y="200" font-size="11.5" fill="#5F5E5A">该插件全局状态：仍为「未启用」</text>
+
+  <!-- step 3: session mock -->
+  <rect x="24" y="252" width="852" height="364" rx="14" fill="#FFFFFF" stroke="#D3D1C7"/>
+
+  <rect x="44" y="272" width="38" height="38" rx="19" fill="#0F6E56"/>
+  <text x="63" y="296" text-anchor="middle" font-size="12" fill="#FFFFFF">文</text>
+  <text x="94" y="288" font-size="14" font-weight="600" fill="#2C2C2A">文档排版专家</text>
+  <text x="94" y="306" font-size="11" fill="#5F5E5A">文档专家 · 专家模式 · 插件 docx-plugin</text>
+  <rect x="760" y="278" width="96" height="26" rx="13" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="808" y="295" text-anchor="middle" font-size="11" fill="#2C2C2A">退出专家</text>
+
+  <rect x="44" y="326" width="812" height="34" rx="8" fill="#FFF7E6" stroke="#E0C98A"/>
+  <text x="58" y="348" font-size="11.5" fill="#6B5316">本会话临时加载：docx-plugin（1 技能 / 3 子智能体 / 2 工具）· 退出专家或会话结束后卸载</text>
+
+  <!-- chat messages -->
+  <rect x="488" y="378" width="368" height="50" rx="10" fill="#E6F1FB"/>
+  <text x="502" y="409" font-size="12" fill="#0C447C">把这份报告排版成 Word</text>
+
+  <rect x="44" y="444" width="812" height="80" rx="10" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="58" y="468" font-size="12" font-weight="600" fill="#2C2C2A">文档排版专家</text>
+  <rect x="58" y="480" width="182" height="24" rx="6" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="68" y="496" font-size="11" fill="#2C2C2A">加载技能</text>
+  <rect x="250" y="480" width="110" height="24" rx="12" fill="#E1F5EE" stroke="#0F6E56"/>
+  <text x="305" y="496" text-anchor="middle" font-size="10.5" fill="#085041">docx-plugin</text>
+  <text x="374" y="496" font-size="11" fill="#444441">tdoc-orchestrator</text>
+
+  <!-- exit confirm -->
+  <rect x="44" y="540" width="520" height="58" rx="10" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="58" y="564" font-size="11.5" fill="#2C2C2A">退出专家后，本会话将卸载 docx-plugin 的 1 技能 / 3 子智能体 / 2 工具</text>
+  <text x="58" y="584" font-size="11" fill="#888780">其他会话不受影响；历史消息保留</text>
+  <rect x="592" y="554" width="70" height="28" rx="8" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="627" y="573" text-anchor="middle" font-size="11" fill="#5F5E5A">取消</text>
+  <rect x="672" y="554" width="70" height="28" rx="8" fill="#185FA5"/>
+  <text x="707" y="573" text-anchor="middle" font-size="11" fill="#FFFFFF">退出</text>
+</svg>

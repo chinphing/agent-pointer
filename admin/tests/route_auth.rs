@@ -27,6 +27,7 @@ const PUBLIC: &[&str] = &[
 /// 登录即可、不需要额外权限的路由（个人中心）。
 const LOGIN_ONLY: &[&str] = &[
     "/api/admin/me",
+    "/api/admin/tokens",
     "/api/admin/my-wallet/ledger",
     // 自己的用量：普通成员没有任何权限，但看得见自己的账
     "/api/admin/my-usage",

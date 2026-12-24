@@ -146,6 +146,7 @@ mod tests {
             },
             permissions: HashSet::from(["user:read".to_string()]),
             roles: vec!["admin".to_string()],
+            via_token: None,
         }
     }
 

@@ -177,6 +177,9 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn kind(&self) -> EnvKind {
         self.layout.kind()
     }
+    fn has_default_env(&self, key: &str) -> bool {
+        self.dataplane().default_env_contains(key)
+    }
     /// 存活由控制面决定：数据面（envd）活着不代表容器还在。
     ///
     /// 这里是**便宜**检查（`docker inspect`，5 秒缓存）：执行前与拼提示词路径都走

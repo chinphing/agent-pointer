@@ -17,6 +17,7 @@ use crate::http::error::{ApiError, ApiResult};
 use crate::rbac;
 use crate::sessions;
 use crate::state::Shared;
+use crate::tokens;
 use crate::trace::{self, AuthCacheOutcome};
 use crate::users::{self, User};
 
@@ -25,6 +26,11 @@ pub struct AdminAuth {
     pub user: User,
     pub permissions: HashSet<String>,
     pub roles: Vec<String>,
+    /// 非 Cookie 会话鉴权时的凭据标识：`ptr_admin_…` 令牌为令牌 id，
+    /// 平台 OAuth access token 为 `"platform-access"`；Cookie 会话为 `None`。
+    ///
+    /// 令牌不能用来管理令牌（创建 / 列表 / 吊销），handler 见到 `Some` 直接 403。
+    pub via_token: Option<String>,
 }
 
 impl AdminAuth {
@@ -70,6 +76,10 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 ///
 /// 各段耗时都记进请求 trace，日志里能看出是哪一步慢。
 pub async fn current_auth(state: &Shared, headers: &HeaderMap) -> ApiResult<AdminAuth> {
+    // `Authorization: Bearer …` 走 API 令牌鉴权；没有 Bearer 头才看 Cookie。
+    if let Some(token) = bearer_token(headers) {
+        return resolve_token_auth(state, &token).await;
+    }
     let started = Instant::now();
     let token = cookie_value(headers, &state.config.cookie_name).ok_or(ApiError::Unauthorized)?;
     let tenant_id = state.config.tenant_id.as_str();
@@ -96,6 +106,120 @@ pub async fn current_auth(state: &Shared, headers: &HeaderMap) -> ApiResult<Admi
     trace::record_auth_total(started.elapsed());
     out
 }
+
+/// 从 `Authorization` 头里取 Bearer 令牌。
+///
+/// 返回 `Some(…)` 表示这个请求**走令牌鉴权**（令牌为空串也会按 401 处理，不回退
+/// Cookie）；`None` 表示没有 Bearer 头，继续走原来的 Cookie 会话流程。
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let Some((scheme, rest)) = raw.split_once(|c: char| c.is_whitespace()) else {
+        if raw.eq_ignore_ascii_case("bearer") {
+            return Some(String::new());
+        }
+        return None;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    Some(rest.trim().to_string())
+}
+
+/// 解析 API 令牌（Bearer）：先查进程内缓存，未命中再回库。
+async fn resolve_token_auth(state: &Shared, plaintext: &str) -> ApiResult<AdminAuth> {
+    let started = Instant::now();
+    let tenant_id = state.config.tenant_id.as_str();
+    trace::begin_auth();
+
+    if let Some(auth) = state.auth_cache.get(tenant_id, plaintext) {
+        trace::record_auth_cache(AuthCacheOutcome::Hit);
+        trace::record_auth_total(started.elapsed());
+        return Ok(auth);
+    }
+    trace::record_auth_cache(AuthCacheOutcome::Miss);
+
+    let out = match resolve_token_auth_db(state, plaintext).await {
+        Ok(Some(auth)) => {
+            state.auth_cache.put(tenant_id, plaintext, &auth);
+            Ok(auth)
+        }
+        // 令牌不存在 / 已过期 / 已吊销 / 账号已停用：一律 401。
+        Ok(None) => Err(ApiError::Unauthorized),
+        Err(err) => Err(ApiError::from(err)),
+    };
+    trace::record_auth_total(started.elapsed());
+    out
+}
+
+async fn resolve_token_auth_db(
+    state: &Shared,
+    plaintext: &str,
+) -> anyhow::Result<Option<AdminAuth>> {
+    let tenant_id = state.config.tenant_id.as_str();
+    let Some(token) = tokens::lookup(&state.store, tenant_id, plaintext).await? else {
+        // 不是手动 API 令牌：再按平台 OAuth access token（`kind = access`）查一次。
+        // 复用同一套平台登录态，不要求用户再创建 `ptr_admin_…` 令牌。
+        return resolve_platform_access_token_db(state, plaintext).await;
+    };
+    let Some(user) = users::get(&state.store, &token.user_id).await? else {
+        return Ok(None);
+    };
+    if !user.is_active() {
+        return Ok(None);
+    }
+    let authz = rbac::authz_for_user(&state.store, &user.id).await?;
+    // 令牌权限 = 用户自身权限 ∩ 令牌 scope：令牌只能收窄，不能提权。
+    let scopes: HashSet<&str> = token.scopes.iter().map(String::as_str).collect();
+    let permissions: HashSet<String> = authz
+        .permissions
+        .into_iter()
+        .filter(|p| scopes.contains(p.as_str()))
+        .collect();
+    if let Err(e) = tokens::touch_last_used(&state.store, &token.id).await {
+        log::warn!("更新令牌最近使用时间失败：{e}");
+    }
+    Ok(Some(AdminAuth {
+        user,
+        permissions,
+        roles: authz.roles,
+        via_token: Some(token.id),
+    }))
+}
+
+/// 按平台 OAuth access token 解析管理端身份（Bearer 头兜底）。
+///
+/// 只接受 `sessions.kind = access`：网页会话（`admin` / `member`）与刷新令牌
+/// （`refresh`）一律 401。用户必须处于 active；权限来自其 admin RBAC 角色，
+/// 没有管理端角色时权限集合为空，后续 `require(…)` 自然 403。
+async fn resolve_platform_access_token_db(
+    state: &Shared,
+    plaintext: &str,
+) -> anyhow::Result<Option<AdminAuth>> {
+    let Some(session) = sessions::lookup(&state.store, plaintext).await? else {
+        return Ok(None);
+    };
+    if session.kind != sessions::KIND_ACCESS {
+        return Ok(None);
+    }
+    let Some(user) = users::get(&state.store, &session.user_id).await? else {
+        return Ok(None);
+    };
+    if !user.is_active() {
+        return Ok(None);
+    }
+    let authz = rbac::authz_for_user(&state.store, &user.id).await?;
+    Ok(Some(AdminAuth {
+        user,
+        permissions: authz.permissions,
+        roles: authz.roles,
+        // 平台 access token 是 Bearer 凭据：不能管理 `ptr_admin_…` 令牌，
+        // 与手动 API 令牌同样由 `tokens::reject_token_auth` 403 拒绝。
+        via_token: Some(PLATFORM_ACCESS_VIA_TOKEN.to_string()),
+    }))
+}
+
+/// `AdminAuth::via_token` 中代表「平台 OAuth access token」的哨兵值。
+pub const PLATFORM_ACCESS_VIA_TOKEN: &str = "platform-access";
 
 /// 回库解析身份。`None` 表示「这个 token 不该放行」。
 ///
@@ -133,6 +257,7 @@ async fn resolve_auth(store: &AdminStore, token: &str) -> anyhow::Result<Option<
                     user,
                     permissions: authz.permissions,
                     roles: authz.roles,
+                    via_token: None,
                 }))
             })
         })
@@ -319,6 +444,7 @@ pub async fn login(
             user: user.clone(),
             permissions: authz.permissions.clone(),
             roles: authz.roles.clone(),
+            via_token: None,
         },
     );
 
@@ -434,6 +560,7 @@ mod tests {
             },
             permissions: HashSet::new(),
             roles: vec![rbac::SUPER_ADMIN.to_string()],
+            via_token: None,
         }
     }
 
@@ -629,6 +756,270 @@ mod tests {
 
         assert!(matches!(
             current_auth(&state, &headers).await.unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("authorization"),
+        );
+        headers
+    }
+
+    #[test]
+    fn bearer_header_parsing_is_case_insensitive() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer abc123"));
+        assert_eq!(bearer_token(&headers).as_deref(), Some("abc123"));
+
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("  bearer   xyz  "));
+        assert_eq!(bearer_token(&headers).as_deref(), Some("xyz"));
+
+        // 只有 scheme 没有令牌：仍然走令牌鉴权（随后 401），不回退 Cookie。
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));
+        assert_eq!(bearer_token(&headers).as_deref(), Some(""));
+
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert!(bearer_token(&headers).is_none());
+
+        assert!(bearer_token(&HeaderMap::new()).is_none());
+    }
+
+    #[tokio::test]
+    async fn token_auth_intersects_user_permissions_with_scopes() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "ci", "CI", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let scopes = vec!["skill:read".to_string(), "skill:write".to_string()];
+        let (token, plaintext) = crate::tokens::create(
+            &state.store,
+            DEFAULT_TENANT,
+            &user.id,
+            "CI 令牌",
+            &scopes,
+            None,
+        )
+        .await
+        .expect("token");
+
+        let auth = current_auth(&state, &bearer_headers(&plaintext))
+            .await
+            .expect("auth");
+        assert_eq!(auth.via_token.as_deref(), Some(token.id.as_str()));
+        assert!(auth.has("skill:read"));
+        assert!(auth.has("skill:write"));
+        assert!(!auth.has("user:read"), "scope 之外的权限不能带出去");
+        assert!(!auth.has("skill:publish"), "scope 之外的权限不能带出去");
+        assert!(auth.is_super_admin(), "角色沿用用户角色");
+    }
+
+    #[tokio::test]
+    async fn invalid_token_is_unauthorized() {
+        let state = state().await;
+        let headers = bearer_headers("ptr_admin_not-a-real-token");
+        assert!(matches!(
+            current_auth(&state, &headers).await.unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    #[tokio::test]
+    async fn revoked_token_is_unauthorized_after_cache_invalidation() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "ci2", "CI", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let (token, plaintext) = crate::tokens::create(
+            &state.store,
+            DEFAULT_TENANT,
+            &user.id,
+            "t",
+            &["skill:read".to_string()],
+            None,
+        )
+        .await
+        .expect("token");
+
+        // 先走一遍缓存。
+        current_auth(&state, &bearer_headers(&plaintext))
+            .await
+            .expect("auth");
+        crate::tokens::revoke(&state.store, DEFAULT_TENANT, &user.id, &token.id)
+            .await
+            .expect("revoke");
+        state.auth_cache.invalidate_user(&user.id);
+
+        assert!(matches!(
+            current_auth(&state, &bearer_headers(&plaintext))
+                .await
+                .unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_unauthorized() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "ci3", "CI", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let (_token, plaintext) = crate::tokens::create(
+            &state.store,
+            DEFAULT_TENANT,
+            &user.id,
+            "expired",
+            &["skill:read".to_string()],
+            Some(crate::db::now_ts() - 1),
+        )
+        .await
+        .expect("token");
+
+        assert!(matches!(
+            current_auth(&state, &bearer_headers(&plaintext))
+                .await
+                .unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    #[tokio::test]
+    async fn disabled_user_token_is_unauthorized() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "ci4", "CI", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let (_token, plaintext) = crate::tokens::create(
+            &state.store,
+            DEFAULT_TENANT,
+            &user.id,
+            "t",
+            &["skill:read".to_string()],
+            None,
+        )
+        .await
+        .expect("token");
+        users::set_status(&state.store, &user.id, users::STATUS_DISABLED)
+            .await
+            .expect("disable");
+
+        assert!(matches!(
+            current_auth(&state, &bearer_headers(&plaintext))
+                .await
+                .unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    /// 平台 OAuth access token（`kind = access`）可以直接作为 Bearer 调管理端：
+    /// 复用同一套平台登录态，不再要求用户创建 `ptr_admin_…` 令牌。
+    #[tokio::test]
+    async fn platform_access_token_resolves_admin_permissions() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "pt", "平台管理员", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let access = sessions::create(&state.store, &user.id, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("session");
+
+        let auth = current_auth(&state, &bearer_headers(&access))
+            .await
+            .expect("platform access token should authenticate");
+        assert_eq!(auth.user.id, user.id);
+        assert!(auth.is_super_admin());
+        assert!(auth.has("user:write"));
+        assert_eq!(
+            auth.via_token.as_deref(),
+            Some(PLATFORM_ACCESS_VIA_TOKEN),
+            "平台 access token 是 Bearer 凭据，不能绕过令牌管理限制"
+        );
+    }
+
+    /// 没有管理端角色的平台用户：身份成立但权限为空，后续 `require(…)` 403。
+    #[tokio::test]
+    async fn platform_access_token_without_admin_role_has_no_permissions() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "plain", "普通用户", "pw-123456")
+            .await
+            .expect("user");
+        let access = sessions::create(&state.store, &user.id, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("session");
+
+        let auth = current_auth(&state, &bearer_headers(&access))
+            .await
+            .expect("active user with platform access token");
+        assert_eq!(auth.user.id, user.id);
+        assert!(auth.permissions.is_empty(), "无管理端角色时权限集合为空");
+        assert!(matches!(
+            auth.require("user:read").unwrap_err(),
+            ApiError::Forbidden(_)
+        ));
+    }
+
+    /// 刷新令牌 / 网页会话不能当 Bearer 调管理端（只认 `kind = access`）。
+    #[tokio::test]
+    async fn non_access_session_as_bearer_is_unauthorized() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "pt2", "U", "pw-123456")
+            .await
+            .expect("user");
+        for kind in [sessions::KIND_REFRESH, sessions::KIND_ADMIN, sessions::KIND_MEMBER] {
+            let token = sessions::create(&state.store, &user.id, kind, 3600)
+                .await
+                .expect("session");
+            assert!(
+                matches!(
+                    current_auth(&state, &bearer_headers(&token))
+                        .await
+                        .unwrap_err(),
+                    ApiError::Unauthorized
+                ),
+                "kind={kind} 不能作为 Bearer 通过"
+            );
+        }
+    }
+
+    /// 平台 access token 对应的账号被停用后必须 401。
+    #[tokio::test]
+    async fn disabled_user_platform_access_token_is_unauthorized() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "pt3", "U", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let access = sessions::create(&state.store, &user.id, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("session");
+        users::set_status(&state.store, &user.id, users::STATUS_DISABLED)
+            .await
+            .expect("disable");
+
+        assert!(matches!(
+            current_auth(&state, &bearer_headers(&access))
+                .await
+                .unwrap_err(),
             ApiError::Unauthorized
         ));
     }

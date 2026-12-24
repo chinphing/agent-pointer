@@ -34,6 +34,8 @@ pub const GUEST_DEFAULT_WORKSPACE: &str = crate::workspace_resolve::SANDBOX_DEFA
 pub const GUEST_SYSTEM_SKILLS: &str = "/home/pointer/.pointer/skills/system";
 /// Guest overlay for enterprise org skills cache (read-only on top of home).
 pub const GUEST_ORG_SKILLS: &str = "/home/pointer/.pointer/skills/org";
+/// Guest overlay for enterprise org connector packages (read-only on top of home).
+pub const GUEST_ORG_CONNECTORS: &str = "/home/pointer/.pointer/connectors/org";
 pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
 
 /// Layout directories created under the host data root (`{home}/.pointer`).
@@ -190,12 +192,55 @@ impl MountPlan {
             crate::skills::external::org_skills_cache_dir(),
             overlay_ro,
         );
+        // 企业共享连接器包：只读 overlay 叠到 `~/.pointer/connectors/org`。
+        push_org_connectors_overlay(
+            &mut mounts,
+            &home_host,
+            crate::connectors::registry::shared_org_packages_dir(),
+            overlay_ro,
+        );
         Ok(mounts)
     }
 
     /// 只读技能根（`/skills/**`），供凭证检查 / 发布前扫描使用。
     pub fn skill_mounts(mounts: &[Mount]) -> Vec<&Mount> {
         mounts.iter().filter(|m| m.read_only).collect()
+    }
+}
+
+fn push_org_connectors_overlay(
+    mounts: &mut Vec<Mount>,
+    home_host: &Path,
+    host: Result<PathBuf>,
+    read_only: bool,
+) {
+    match host {
+        Ok(host_dir) if host_dir.is_dir() => {
+            let overlay_dir = home_host
+                .join(POINTER_DIR)
+                .join("connectors")
+                .join("org");
+            if let Err(err) = std::fs::create_dir_all(&overlay_dir) {
+                log::warn!(
+                    "mounts: ensure org connectors overlay dir {}: {err}",
+                    overlay_dir.display()
+                );
+            }
+            let mode = if read_only { "read-only" } else { "read-write" };
+            log::info!(
+                "mounts: org connectors {mode} overlay host={} guest={}",
+                host_dir.display(),
+                GUEST_ORG_CONNECTORS
+            );
+            mounts.push(Mount::new(host_dir, GUEST_ORG_CONNECTORS, read_only));
+        }
+        Ok(path) => log::warn!(
+            "mounts: org connectors dir missing, skip overlay path={}",
+            path.display()
+        ),
+        Err(err) => log::warn!(
+            "mounts: resolve org connectors dir failed, skip overlay: {err:#}"
+        ),
     }
 }
 

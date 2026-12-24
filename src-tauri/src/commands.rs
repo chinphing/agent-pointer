@@ -881,10 +881,7 @@ pub fn list_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginView>, 
         }
         records.extend(state.plugins.list_server());
     }
-    Ok(records
-        .iter()
-        .map(|r| state.plugin_view(&r.id, r))
-        .collect())
+    Ok(state.plugin_views(&records))
 }
 
 // ---- 企业下发插件（按需安装）----
@@ -1947,6 +1944,25 @@ pub fn load_conversation_meta(
     storage::load_conversation_meta(&scope, &conversation_id).map_err(|e| e.to_string())
 }
 
+/// 会话级召唤状态（专家插件 + 技能，内存态）。
+#[tauri::command]
+pub fn get_conversation_summons(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+) -> Result<pointer_core::chat_service::SessionSummons, String> {
+    Ok(state.session_summons(&conversation_id))
+}
+
+/// 写入会话级召唤；空召唤等价清除。
+#[tauri::command]
+pub fn set_conversation_summons(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+    summons: pointer_core::chat_service::SessionSummons,
+) -> Result<pointer_core::chat_service::SessionSummons, String> {
+    Ok(state.set_session_summons(&conversation_id, summons))
+}
+
 #[tauri::command]
 pub fn delete_conversation(conversation_id: String) -> Result<(), String> {
     storage::delete_conversation(&conversation_id).map_err(|e| e.to_string())
@@ -2466,6 +2482,203 @@ pub fn clear_webhook_source_token(
 pub fn clear_webhook_legacy_token(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     let store = pointer_core::webhook_config::WebhookTokenStore::new(&state.session_index);
     store.clear_legacy_token().map_err(|e| e.to_string())
+}
+
+// ---- Connector management commands（桌面端）----
+//
+// 与 Web 端 `/api/connectors*` 同一组 `AppState` 方法，桌面端不再是「仅 Web 版可用」。
+// 身份在命令边界解析：异步命令用 `require_platform_user_id`（登录态 + standalone 回落到
+// 本地操作者），不依赖线程槽（跨 `await` 会丢）。
+// 阻塞动作（读状态 / 启停落盘 + 同步会话 / CLI 5s 状态 / 30s 登出）进阻塞池，不卡 UI。
+
+#[tauri::command]
+pub async fn list_connectors(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<pointer_core::connectors::registry::ConnectorView>, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_views(&uid))
+        .await
+        .map_err(|e| format!("连接器列表任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器：重新扫描包目录，发现运行期间新导入的连接器包，返回扫描到的数量。
+#[tauri::command]
+pub async fn rescan_connectors(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_rescan(&uid))
+        .await
+        .map_err(|e| format!("连接器重扫任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn enable_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    set_connector_enabled(state, connector_id, true).await
+}
+
+#[tauri::command]
+pub async fn disable_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    set_connector_enabled(state, connector_id, false).await
+}
+
+async fn set_connector_enabled(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+    enabled: bool,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        core.connector_set_enabled(&uid, &connector_id, enabled)
+            .map_err(|e| format!("{e:#}"))?;
+        core.connector_view(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("连接器切换任务失败: {e}"))?
+}
+
+/// 发起连接器 OAuth：立即返回授权 URL，后台等 loopback 回调并同步（前端负责打开 URL）。
+#[tauri::command]
+pub async fn authorize_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::oauth::ConnectorAuthorizeStart, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .connector_authorize_spawn(&uid, &connector_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器 CLI：同步查询连接状态与版本（各 5s 超时），进阻塞池。
+#[tauri::command]
+pub async fn connector_cli_status(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::cli::CliStatusView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_cli_status(&uid, &connector_id))
+        .await
+        .map_err(|e| format!("连接器 CLI 状态任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器 CLI：后台安装，立即返回 started。
+#[tauri::command]
+pub async fn connector_cli_install(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::cli::CliActionStarted, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .connector_cli_install_spawn(&uid, &connector_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器 CLI：后台登录，立即返回 started，成功后同步会话。
+#[tauri::command]
+pub async fn connector_cli_auth(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::cli::CliActionStarted, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .connector_cli_auth_spawn(&uid, &connector_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器 CLI：取消运行中的登录（幂等）。
+#[tauri::command]
+pub async fn connector_cli_auth_cancel(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::cli::CliActionStarted, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .connector_cli_auth_cancel(&uid, &connector_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器 CLI：取消运行中的安装（幂等）。
+#[tauri::command]
+pub async fn connector_cli_install_cancel(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::cli::CliActionStarted, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .connector_cli_install_cancel(&uid, &connector_id)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器 CLI：同步登出（30s 超时）并返回执行结果，进阻塞池。
+#[tauri::command]
+pub async fn connector_cli_logout(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::cli::CliCommandResult, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_cli_logout(&uid, &connector_id))
+        .await
+        .map_err(|e| format!("连接器 CLI 登出任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器市场：拉取远端目录并叠加当前用户的安装/启用状态。
+#[tauri::command]
+pub async fn connector_market_catalog(
+    state: State<'_, Arc<AppState>>,
+) -> Result<pointer_core::connectors::market::ConnectorMarketCatalog, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .connector_market_catalog(&uid)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器市场：按 slug 下载并安装远端包（default_on 自动启用）。
+#[tauri::command]
+pub async fn connector_market_install(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .connector_market_install(&uid, &slug)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器：导入本地目录包（目录名作 id），进阻塞池。
+#[tauri::command]
+pub async fn connector_import_local(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_import_local(&uid, &path))
+        .await
+        .map_err(|e| format!("连接器本地导入任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(test)]

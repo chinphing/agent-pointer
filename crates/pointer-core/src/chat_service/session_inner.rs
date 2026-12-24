@@ -340,28 +340,13 @@ async fn run_chat_turn(
     }
 
     let payload_workspace = workspace_root.trim();
-    let inherit_disabled = req.workspace_inherit_disabled == Some(true)
-        || workspace_inherit_disabled(conversation_id)?;
 
     let workspace_t = Instant::now();
-    let default_workspace_existed =
-        default_workspace_exists(session_user_id.as_str(), conversation_id)?;
+    let ui_workspace_before = payload_workspace.to_string();
 
-    let ui_workspace_before = workspace_baseline_for_ui(
-        conversation_id,
-        payload_workspace,
-        inherit_disabled,
-        session_user_id.as_str(),
-        default_workspace_existed,
-    )?;
-
-    let effective_workspace = resolve_run_workspace(
-        conversation_id,
-        payload_workspace,
-        inherit_disabled,
-        session_user_id.as_str(),
-    )
-    .unwrap_or_else(|e| {
+    let effective_workspace =
+        resolve_run_workspace(conversation_id, payload_workspace, session_user_id.as_str())
+            .unwrap_or_else(|e| {
         log::warn!("session workspace resolution failed: {e:#}; using empty");
         String::new()
     });
@@ -466,6 +451,10 @@ async fn run_chat_turn(
     }
     let session_skills = state.skills_for(&session_user_id);
     let session_agents = state.agents_for(&session_user_id);
+    // 服务重启后已启用连接器不会自动装配：首回合兜底补装 MCP / 技能（进程内只做一次）。
+    if let Err(error) = state.ensure_connector_sessions_synced(&session_user_id) {
+        log::warn!("connectors: ensure sync for user={session_user_id} failed: {error:#}");
+    }
     // 按会话归属重载：环境必须属于本回合用户，否则显式失败（不再静默保留旧列表）。
     if let Err(error) = session_skills.reload_meta_for(&session_user_id, turn_env.as_ref()) {
         log::warn!("skill_registry: reload for user={session_user_id} failed: {error:#}");
@@ -476,6 +465,17 @@ async fn run_chat_turn(
     if let Err(error) = state.plugins.scan_bound() {
         log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
     }
+    // 会话级召唤：按会话把专家插件的 skills / agents 加载到**本回合专用**的
+    // registry（fork 基表，不改全局注册表与插件启用状态）；没召唤时清掉该会话
+    // 的 skill overlay，避免跨回合 / 跨会话泄漏。
+    let turn_summons = state.apply_session_summons(
+        conversation_id,
+        session_skills.clone(),
+        session_agents.clone(),
+        &turn_env,
+    );
+    let session_skills = turn_summons.skills.clone();
+    let session_agents = turn_summons.agents.clone();
     // 这里**不要**再进 `SessionWorkDirGuard` / `SessionUserIdGuard` /
     // `AccessHostGuard` 这类线程槽。它们会在整个回合的数百个 await
     // 之间持有 thread-local：future 一旦被调度到别的 worker 线程，guard 和读取点
@@ -526,24 +526,29 @@ async fn run_chat_turn(
     crate::storage::apply_user_runtime_overlay_to_model_settings(&mut settings, &session_user_id);
     // 技能启用的唯一解析入口。身份已由会话行确定，请求未显式带 overrides
     // （交互聊天、IM、cron 都是空）时按该用户读设置；测试可直接注入。
-    let agent_skill_state =
+    let mut agent_skill_state =
         resolve_turn_agent_skill_state(&state, &session_user_id, &req.agent_skill_state);
     if !effective_workspace.trim().is_empty() {
         settings.workspace_root = shown_workspace_real.trim().to_string();
     }
     let tool_approval_mode = settings.tool_approval_mode.clone();
-    let lead_worker_id: Option<String> = request_lead_agent_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            let id = settings.lead_agent_id.trim();
-            if id.is_empty() {
-                None
-            } else {
-                Some(id.to_string())
-            }
-        });
+    // 会话召唤的专家 lead 覆盖 request / 全局 lead。
+    let lead_worker_id: Option<String> = turn_summons.lead_agent_id.clone().or_else(|| {
+        request_lead_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                let id = settings.lead_agent_id.trim();
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(id.to_string())
+                }
+            })
+    });
+    // 会话召唤技能：写到本回合 lead 的 `On` 开关，由 `build_plan` 注入技能提示词。
+    turn_summons.apply_skill_toggles(&mut agent_skill_state, lead_worker_id.as_deref());
     let api_key = prepare_session_llm_settings(
         &mut settings,
         lead_worker_id.as_deref(),
@@ -607,6 +612,39 @@ async fn run_chat_turn(
     let prompt_override = crate::agents::LeadPromptOverride::from_env();
     prompt_override.apply(&mut agent_plan);
     let minimal_profile = agent_plan.prompt_profile.is_minimal();
+    // 用户斜杠技能：最新真实用户消息以 `/` 开头且命中可调用技能时，把技能说明
+    // 作为回合级系统块注入（不改写用户消息 / 历史）。
+    let mut slash_skill_id: Option<String> = None;
+    if let Some((_id, content)) = latest_real_user_turn(ctx.history) {
+        if let Some(block) = crate::skills::slash::slash_skill_system_block(
+            session_skills.as_ref(),
+            turn_env.as_ref(),
+            content,
+        ) {
+            agent_plan.system_prompts.push(block);
+            slash_skill_id = crate::skills::slash::parse_slash_command(content)
+                .and_then(|(cmd, _)| {
+                    crate::skills::slash::find_slash_skill(session_skills.as_ref(), cmd)
+                })
+                .map(|skill| skill.id);
+        }
+    }
+    // 会话召唤的技能（加号菜单 / 斜杠菜单选中的 chip）：同样把 SKILL.md 作为
+    // 回合级系统块注入，保证 chip 与 `/技能` 的调用效果一致。
+    for skill_id in state.session_summons(conversation_id).skill_ids {
+        if slash_skill_id.as_deref() == Some(skill_id.as_str()) {
+            continue;
+        }
+        let Some(skill) = session_skills.get(&skill_id) else {
+            continue;
+        };
+        let Ok(body) = session_skills.read(turn_env.as_ref(), &skill_id, "SKILL.md") else {
+            continue;
+        };
+        agent_plan
+            .system_prompts
+            .push(crate::skills::slash::format_summoned_skill_block(&skill, &body));
+    }
     // Effective list for inherit / skill_import persistence (not a resolve input).
     *ctx.enabled_skill_ids = agent_plan.resolved_skill_ids.clone();
     if crate::channel_outbound::is_im_conversation(conversation_id) {
@@ -752,61 +790,35 @@ async fn run_chat_turn(
 /// Resolve workspace for a chat run.
 ///
 /// Priority:
-/// 1. User cleared workspace (`inherit_disabled`) → default workspace
-/// 2. Non-empty payload from client → user project path
-/// 3. This conversation's persisted user pick (`workspace_user_set`)
-/// 4. Default workspace `users/{user_key}/home/.pointer/workspaces/default`
+/// 1. Non-empty payload from client → user project path
+/// 2. This conversation's persisted `workspace_root` → use as-is
+/// 3. Default workspace `users/{user_key}/home/.pointer/workspaces/default`
 ///    (`users/anon/{conversation_id}/home/.pointer/workspaces/default` when anonymous).
 ///    Legacy `session-sandboxes/...` records fall back here — the old tree is
 ///    never recreated.
 fn resolve_run_workspace(
     conversation_id: &str,
     payload_workspace: &str,
-    inherit_disabled: bool,
     session_user_id: &str,
 ) -> Result<String> {
-    // 本次请求显式指定的工作区优先：`inherit_disabled` 的语义是「不要继承别的
-    // 会话的目录」，不是「忽略本次请求的选择」。顺序反了会让会话一旦被标成
-    // 「已清空」就永久锁在默认工作区，之后客户端传什么都无效。
     let payload = payload_workspace.trim();
     if !payload.is_empty() && is_existing_workspace_dir(session_user_id, payload) {
         return Ok(contract_workspace_contract(session_user_id, payload));
     }
 
-    if inherit_disabled {
-        return default_workspace_display(conversation_id, session_user_id, "user cleared workspace");
-    }
-
     let store = crate::conversation_store::global_store()?;
-    if store.workspace_user_set(conversation_id).unwrap_or(false) {
-        let stored = store.workspace_root(conversation_id).unwrap_or_default();
-        let stored = stored.trim();
-        if is_existing_workspace_dir(session_user_id, stored)
-            && !crate::session_sandbox::SessionSandbox::is_sandbox(&expand_workspace_contract(
-                session_user_id,
-                stored,
-            ))?
-        {
-            log::info!(
-                "resolve_run_workspace: conversation user pick conversation_id={conversation_id}: {stored}"
-            );
-            return Ok(contract_workspace_contract(session_user_id, stored));
-        }
-    } else {
-        let stored = store.workspace_root(conversation_id).unwrap_or_default();
-        let stored = stored.trim();
-        if is_existing_workspace_dir(session_user_id, stored)
-            && crate::session_sandbox::SessionSandbox::is_sandbox(&expand_workspace_contract(
-                session_user_id,
-                stored,
-            ))?
-        {
-            return default_workspace_display(
-                conversation_id,
-                session_user_id,
-                "persisted legacy sandbox",
-            );
-        }
+    let stored = store.workspace_root(conversation_id).unwrap_or_default();
+    let stored = stored.trim();
+    if is_existing_workspace_dir(session_user_id, stored)
+        && !crate::session_sandbox::SessionSandbox::is_sandbox(&expand_workspace_contract(
+            session_user_id,
+            stored,
+        ))?
+    {
+        log::info!(
+            "resolve_run_workspace: conversation workspace conversation_id={conversation_id}: {stored}"
+        );
+        return Ok(contract_workspace_contract(session_user_id, stored));
     }
 
     default_workspace_display(conversation_id, session_user_id, "default workspace")
@@ -834,15 +846,6 @@ fn default_workspace_display(
         "resolve_run_workspace: {reason} conversation_id={conversation_id} path={display}"
     );
     Ok(display)
-}
-
-fn stored_conversation_workspace(conversation_id: &str) -> String {
-    crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.workspace_root(conversation_id).ok())
-        .unwrap_or_default()
-        .trim()
-        .to_string()
 }
 
 /// 当前账号的档位；解析不出来时给 `None`（调用方按「不展开」处理）。
@@ -913,48 +916,6 @@ fn is_existing_workspace_dir(session_user_id: &str, path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 默认项目目录在用户数据卷上是否已存在。
-///
-/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `~/.pointer` 的是
-/// 同一份目录（`env::mounts::ensure_data_layout` 建挂载表时就创建了）。回合开始处
-/// 还没有绑定会话环境，这里也不该为此拉容器——「默认项目建没建」是卷的布局事实。
-fn default_workspace_exists(session_user_id: &str, conversation_id: &str) -> Result<bool> {
-    let path = crate::user_data_paths::default_workspace_host_path(session_user_id, conversation_id)?;
-    Ok(crate::env::host_env()
-        .metadata(&path)
-        .map(|meta| meta.is_dir)
-        .unwrap_or(false))
-}
-
-fn workspace_baseline_for_ui(
-    conversation_id: &str,
-    payload_workspace: &str,
-    inherit_disabled: bool,
-    session_user_id: &str,
-    default_workspace_existed: bool,
-) -> Result<String> {
-    if !inherit_disabled {
-        return Ok(payload_workspace.trim().to_string());
-    }
-    let stored = stored_conversation_workspace(conversation_id);
-    if !stored.trim().is_empty() {
-        return Ok(stored);
-    }
-    if default_workspace_existed {
-        let path = crate::user_data_paths::default_workspace_host_path(
-            session_user_id,
-            conversation_id,
-        )?;
-        return Ok(path.display().to_string());
-    }
-    Ok(String::new())
-}
-
-fn workspace_inherit_disabled(conversation_id: &str) -> Result<bool> {
-    let store = crate::conversation_store::global_store()?;
-    Ok(store.workspace_inherit_disabled(conversation_id).unwrap_or(false))
-}
-
 /// Create the default workspace when this run resolved to it; legacy sandbox
 /// paths fall back to it without recreating the old tree.
 fn ensure_workspace_at_run_start(
@@ -995,7 +956,6 @@ fn ensure_workspace_at_run_start(
 mod workspace_tests {
     use super::{
         choose_main_task_board_store_key, ensure_workspace_at_run_start, resolve_run_workspace,
-        workspace_baseline_for_ui,
     };
     use crate::chat_service::app_state::AppState;
     use crate::models::ChatMessage;
@@ -1005,6 +965,36 @@ mod workspace_tests {
         let mut message = ChatMessage::user_text(content);
         message.id = id.to_string();
         message
+    }
+
+    fn seed_conversation_meta(
+        id: &str,
+        workspace_root: &str,
+        workspace_inherit_disabled: bool,
+    ) {
+        let meta = crate::models::ConversationMeta {
+            id: id.to_string(),
+            title: "workspace test".into(),
+            created_at: 0,
+            updated_at: 0,
+            is_pinned: false,
+            skill_ids: vec![],
+            tool_rounds_used: 0,
+            computer_monitor_id: None,
+            project_id: None,
+            workspace_root: workspace_root.to_string(),
+            workspace_user_set: false,
+            workspace_inherit_disabled,
+            lead_agent_id: crate::agents::DEFAULT_LEAD_AGENT_ID.to_string(),
+            performance_mode: None,
+            message_count: 0,
+            preview: String::new(),
+            session_user_id: "u-workspace-test".to_string(),
+        };
+        crate::conversation_store::global_store()
+            .expect("global conversation store")
+            .save_meta_all(&[meta])
+            .expect("seed conversation meta");
     }
 
     /// app data 不可用时，「是不是旧沙箱工作区」无从判断——不能当成「不是」。
@@ -1037,7 +1027,6 @@ mod workspace_tests {
         let resolved = resolve_run_workspace(
             "conv-legacy-ws",
             &legacy.display().to_string(),
-            false,
             "portal:fanwei1",
         )
         .unwrap();
@@ -1080,7 +1069,6 @@ mod workspace_tests {
             let resolved = resolve_run_workspace(
                 "conv-contract-local",
                 "~/.pointer/workspaces/demo",
-                false,
                 "u-contract",
             )
             .unwrap();
@@ -1097,7 +1085,6 @@ mod workspace_tests {
             let resolved = resolve_run_workspace(
                 "conv-contract-headless",
                 "~/.pointer/workspaces/demo",
-                false,
                 "u-contract",
             )
             .unwrap();
@@ -1109,6 +1096,33 @@ mod workspace_tests {
         }
 
         crate::storage::clear_test_app_data_dir();
+    }
+
+    #[test]
+    fn stored_project_workspace_root_wins_without_legacy_flags() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+        let project = tempfile::tempdir().unwrap();
+        let project_root = project.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let conv_id = "conv-stored-project-workspace";
+        seed_conversation_meta(conv_id, &project_root.display().to_string(), true);
+
+        let resolved = resolve_run_workspace(conv_id, "", "u-workspace-test").unwrap();
+
+        assert_eq!(resolved, project_root.display().to_string());
+    }
+
+    #[test]
+    fn empty_workspace_root_falls_back_to_default_workspace() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let conv_id = "conv-empty-workspace";
+        seed_conversation_meta(conv_id, "", false);
+
+        let resolved = resolve_run_workspace(conv_id, "", "u-workspace-test").unwrap();
+
+        assert_eq!(resolved.replace('\\', "/"), "~/.pointer/workspaces/default");
     }
 
     #[test]
@@ -1201,20 +1215,4 @@ mod workspace_tests {
         );
     }
 
-    #[test]
-    fn workspace_baseline_uses_stored_when_inherit_disabled() {
-        // 库里没有这个会话、也没有存过工作区：inherit_disabled 下基线是空。
-        // 用唯一 id，避免撞上开发库里遗留的 `c1` 之类旧行——空工作区会话现在会被
-        // 回填成该用户的默认工作区（见 conversation_store 的默认项目 reconcile）。
-        let baseline =
-            workspace_baseline_for_ui("conv-baseline-empty", "", true, "user-1", false).unwrap();
-        assert_eq!(baseline, "");
-    }
-
-    #[test]
-    fn workspace_baseline_uses_payload_when_inherit_enabled() {
-        let baseline =
-            workspace_baseline_for_ui("c1", "/projects/foo", false, "user-1", false).unwrap();
-        assert_eq!(baseline, "/projects/foo");
-    }
 }

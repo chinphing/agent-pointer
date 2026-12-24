@@ -59,15 +59,54 @@ export const STREAMING_MERMAID_HOST_HTML =
   `<pre class="md-mermaid-source" hidden></pre>` +
   `</div>\n`
 
+const MERMAID_DIAGRAM_HEADER_RE =
+  /^\s*(?:flowchart|graph|sequenceDiagram|classDiagram(?:-v2)?|stateDiagram(?:-v2)?|erDiagram|gantt|journey|pie|mindmap|timeline|quadrantChart|requirementDiagram|gitGraph|C4(?:Context|Container|Component|Dynamic|Deployment)|sankey-beta|xychart-beta|block-beta|packet-beta|kanban|architecture-beta|radar-beta|treemap-beta|venn-beta)(?=\s|$)/
+
+const MERMAID_DIAGRAM_SEPARATOR_RE = /^\s*[-—–_=]{3,}\s*$/
+
+/**
+ * Mermaid 一次只能解析一张图。一个 fence 里连续写多张图时，按图头拆成
+ * 独立源码，交给多个 host 分别渲染。
+ */
+export function splitMermaidDiagrams(raw: string): string[] {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  const diagrams: string[] = []
+  let current: string[] = []
+  let currentHasHeader = false
+
+  const flush = () => {
+    const trimmed = [...current]
+    while (trimmed.length && MERMAID_DIAGRAM_SEPARATOR_RE.test(trimmed[trimmed.length - 1]!)) {
+      trimmed.pop()
+    }
+    const text = trimmed.join('\n').trim()
+    if (text) diagrams.push(text)
+    current = []
+  }
+
+  for (const line of lines) {
+    const isHeader = MERMAID_DIAGRAM_HEADER_RE.test(line)
+    if (isHeader && currentHasHeader) flush()
+    current.push(line)
+    if (isHeader) currentHasHeader = true
+  }
+  flush()
+  return diagrams
+}
+
 export function mermaidHostHtml(raw: string): string {
-  const encoded = encodeSvgConfigAttr(raw.trim())
-  return (
-    `<div class="md-mermaid group" data-mermaid-config="${encoded}">` +
-    `<div class="md-mermaid-toolbar"></div>` +
-    `<div class="md-mermaid-frame"></div>` +
-    `<pre class="md-mermaid-source" hidden></pre>` +
-    `</div>\n`
-  )
+  return splitMermaidDiagrams(raw)
+    .map(source => {
+      const encoded = encodeSvgConfigAttr(source)
+      return (
+        `<div class="md-mermaid group" data-mermaid-config="${encoded}">` +
+        `<div class="md-mermaid-toolbar"></div>` +
+        `<div class="md-mermaid-frame"></div>` +
+        `<pre class="md-mermaid-source" hidden></pre>` +
+        `</div>\n`
+      )
+    })
+    .join('')
 }
 
 export function isStreamingMermaidStub(raw: string): boolean {

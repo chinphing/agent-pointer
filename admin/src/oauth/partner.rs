@@ -13,7 +13,7 @@ use crate::db::{now_ts, sha256_hex};
 use crate::grants;
 use crate::http::error::{ApiError, ApiResult};
 use crate::oauth::token::{month_prefix, today_string};
-use crate::resources::{self, KIND_PLUGIN, KIND_SKILL};
+use crate::resources::{self, KIND_CONNECTOR, KIND_PLUGIN, KIND_SKILL};
 use crate::sessions;
 use crate::state::Shared;
 use crate::usage;
@@ -419,10 +419,12 @@ pub async fn me(State(state): State<Shared>, headers: HeaderMap) -> ApiResult<Js
 
 // ---- 技能下发 ----
 
-/// 技能与插件共用一套下发逻辑，只是资源类型与 URL 段不同。
+/// 技能、插件与连接器共用一套下发逻辑，只是资源类型与 URL 段不同。
 fn package_path(kind: &str) -> &'static str {
     if kind == KIND_PLUGIN {
         "plugins"
+    } else if kind == KIND_CONNECTOR {
+        "connectors"
     } else {
         "skills"
     }
@@ -483,9 +485,15 @@ async fn list_packages(
             "description": description,
             "pluginId": plugin_id,
             "activation": resource.activation,
-            // Skills only; plugins ignore. Default `org` for older rows.
+            // 通用 scope：技能与连接器按 org/user 落桶；插件忽略（空串）。
+            "scope": if kind == KIND_SKILL || kind == KIND_CONNECTOR {
+                resource.scope.clone()
+            } else {
+                String::new()
+            },
+            // Skills only; plugins/connectors ignore. Older rows may still carry `org`.
             "library": if kind == KIND_SKILL {
-                resource.skill_library.clone()
+                resource.scope.clone()
             } else {
                 String::new()
             },
@@ -509,7 +517,7 @@ async fn list_packages(
                 item["slug"].as_str().unwrap_or_default(),
                 item["version"].as_str().unwrap_or_default(),
                 item["hash"].as_str().unwrap_or_default(),
-                item["library"].as_str().unwrap_or_default()
+                item["scope"].as_str().unwrap_or_default()
             )
         })
         .collect();
@@ -592,6 +600,25 @@ pub async fn download_plugin(
 ) -> ApiResult<Response> {
     let user = bearer_user(&state, &headers).await?;
     download_package(&state, &user, KIND_PLUGIN, &slug, &version).await
+}
+
+/// `GET /auth/partner/connectors`
+pub async fn connectors(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let user = bearer_user(&state, &headers).await?;
+    Ok(Json(list_packages(&state, &user, KIND_CONNECTOR).await?))
+}
+
+/// `GET /auth/partner/connectors/:slug/:version/download`
+pub async fn download_connector(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((slug, version)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let user = bearer_user(&state, &headers).await?;
+    download_package(&state, &user, KIND_CONNECTOR, &slug, &version).await
 }
 
 #[cfg(test)]
@@ -913,6 +940,162 @@ mod tests {
         .await
         .expect("download");
         assert_eq!(response.status(), 200);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn connectors_listing_and_download_use_connector_kind() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-connector");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let connector = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_CONNECTOR,
+            "feishu",
+            "飞书",
+            "企业飞书连接器",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector");
+
+        let zip = versions::build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &connector.id,
+            "1.0.0",
+            &zip,
+            Some(&uid),
+        )
+        .await
+        .expect("version");
+
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        // 未授权：看不到
+        let list = connectors(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        assert!(list.0["connectors"].as_array().expect("arr").is_empty());
+
+        // 授权 + 发布后可见
+        grants::replace_grants(&state.store, &connector.id, &[Principal::All])
+            .await
+            .expect("grant");
+        versions::publish(&state.store, &connector.id, &version.id)
+            .await
+            .expect("publish");
+        let list = connectors(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        let arr = list.0["connectors"].as_array().expect("arr");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["slug"], "feishu");
+        assert_eq!(arr[0]["name"], "飞书");
+        assert_eq!(arr[0]["description"], "企业飞书连接器");
+        assert_eq!(arr[0]["activation"], "optional");
+        assert_eq!(arr[0]["library"], "", "连接器不下发 library");
+        assert_eq!(arr[0]["scope"], "org", "连接器缺省 scope 按 org 下发");
+        assert_eq!(arr[0]["version"], "1.0.0");
+        assert_eq!(arr[0]["sizeBytes"], zip.len() as i64);
+        assert!(arr[0]["hash"].as_str().is_some());
+        assert!(arr[0]["pluginId"].is_null());
+        assert_eq!(
+            arr[0]["url"],
+            "/auth/partner/connectors/feishu/1.0.0/download"
+        );
+        assert!(list.0["catalogHash"].as_str().is_some());
+
+        // 下载拿到原始字节
+        let response = download_connector(
+            State(state.clone()),
+            headers,
+            Path(("feishu".to_string(), "1.0.0".to_string())),
+        )
+        .await
+        .expect("download");
+        assert_eq!(response.status(), 200);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// 连接器 scope 要下发给客户端并计入 `catalogHash`：scope 一变，
+    /// 客户端必须判成「目录变了」，把包重新装到正确的桶。
+    #[tokio::test]
+    async fn connector_scope_is_shipped_and_hashed() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-connector-scope");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let connector = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_CONNECTOR,
+            "feishu",
+            "飞书",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector");
+        let zip = versions::build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &connector.id,
+            "1.0.0",
+            &zip,
+            Some(&uid),
+        )
+        .await
+        .expect("version");
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+        grants::replace_grants(&state.store, &connector.id, &[Principal::All])
+            .await
+            .expect("grant");
+        versions::publish(&state.store, &connector.id, &version.id)
+            .await
+            .expect("publish");
+
+        let org_list = connectors(State(state.clone()), headers.clone())
+            .await
+            .expect("list org");
+        assert_eq!(org_list.0["connectors"][0]["scope"], "org");
+        let org_hash = org_list.0["catalogHash"]
+            .as_str()
+            .expect("hash")
+            .to_string();
+
+        resources::set_scope(&state.store, &connector.id, resources::SCOPE_USER)
+            .await
+            .expect("set user");
+        let user_list = connectors(State(state.clone()), headers)
+            .await
+            .expect("list user");
+        assert_eq!(user_list.0["connectors"][0]["scope"], "user");
+        assert_ne!(
+            user_list.0["catalogHash"].as_str().expect("hash"),
+            org_hash,
+            "连接器 scope 必须计入 catalogHash"
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

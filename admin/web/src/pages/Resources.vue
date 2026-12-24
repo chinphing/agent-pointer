@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api, errText } from '../api'
 import { humanSize, when } from '../lib/format'
+import { canViewVersions, nextPatchVersion } from '../lib/resourceVersions'
 import { can } from '../store'
 import TierMatrix from '../components/TierMatrix.vue'
 import ResourceDrawer from '../components/ResourceDrawer.vue'
@@ -19,6 +20,7 @@ const KINDS = [
   { key: 'model', labelKey: 'kind.model', read: 'model:read' },
   { key: 'skill', labelKey: 'kind.skill', read: 'skill:read' },
   { key: 'plugin', labelKey: 'kind.plugin', read: 'plugin:read' },
+  { key: 'connector', labelKey: 'kind.connector', read: 'connector:read' },
   // MCP 暂不露出：库里能存，但契约和 partner 都没有下发通道，客户端拿不到。
   // 与其摆一个不生效的页签，不如等真接了分发再加回来。
   { key: 'tier_profile', labelKey: 'kind.tier_profile', read: 'model:read' },
@@ -48,7 +50,8 @@ const form = ref({
   secret: '',
   enabled: false,
   activation: 'optional',
-  library: 'org',
+  library: 'user',
+  scope: 'org',
   visibility: 'all' as 'all' | 'specified',
 })
 
@@ -169,12 +172,23 @@ function onDrawerAction(row: any, action: 'edit' | 'grants' | 'versions' | 'togg
 const versionsFor = ref<any>(null)
 const versions = ref<any[]>([])
 const uploadVersion = ref('')
+const versionSuggestion = ref('')
+const versionEdited = ref(false)
 const uploadFile = ref<File | null>(null)
 const uploadBusy = ref(false)
 const versionError = ref('')
 
 const visibleKinds = computed(() => KINDS.filter((k) => can(k.read)))
 const canWrite = computed(() => can(`${kind.value === 'tier_profile' ? 'model' : kind.value}:write`))
+// 版本弹窗按资源 kind 判定权限：插件走 plugin:*，连接器走 connector:*，技能走 skill:*。
+const versionDomain = computed(() => {
+  const k = versionsFor.value?.kind
+  if (k === 'plugin') return 'plugin'
+  if (k === 'connector') return 'connector'
+  return 'skill'
+})
+const canVersionWrite = computed(() => can(`${versionDomain.value}:write`))
+const canVersionPublish = computed(() => can(`${versionDomain.value}:publish`))
 
 async function load() {
   loading.value = true
@@ -213,7 +227,7 @@ function openCreate() {
   editingRow.value = null
   form.value = {
     slug: '', name: '', description: '', payload: '{}', secret: '',
-    enabled: false, activation: 'optional', library: 'org', visibility: 'all',
+    enabled: false, activation: 'optional', library: 'user', scope: 'org', visibility: 'all',
   }
   testResult.value = null
 }
@@ -231,7 +245,8 @@ function openEdit(row: any) {
     secret: row.secretMask || '',
     enabled: row.enabled,
     activation: row.activation || 'optional',
-    library: row.library || 'org',
+    library: row.library || 'user',
+    scope: row.scope || 'org',
     visibility: 'all',
   }
   testResult.value = null
@@ -264,6 +279,7 @@ async function submit() {
         enabled: form.value.enabled,
         activation: form.value.activation,
         library: kind.value === 'skill' ? form.value.library : undefined,
+        scope: kind.value === 'connector' ? form.value.scope : undefined,
       })
       flashNotice('资源已创建')
       // 建完直接给可见范围，省掉「建了但员工看不到」这一步（设计图 07）。
@@ -290,6 +306,9 @@ async function submit() {
       }
       if (kind.value === 'skill') {
         body.library = form.value.library
+      }
+      if (kind.value === 'connector') {
+        body.scope = form.value.scope
       }
       // 密钥规则与 ProviderForm 保持一致，只有一处判断
       const raw = form.value.secret.trim()
@@ -427,15 +446,25 @@ async function openVersions(row: any) {
   versionsFor.value = row
   versions.value = []
   uploadVersion.value = ''
+  versionSuggestion.value = ''
+  versionEdited.value = false
   uploadFile.value = null
   versionError.value = ''
   await loadVersions(row.id)
+}
+
+/** 根据已有版本算下一个 patch 版本号，并预填输入框（用户改过就不覆盖）。 */
+function syncVersionSuggestion() {
+  const names = versions.value.map((v: any) => String(v?.version ?? ''))
+  versionSuggestion.value = nextPatchVersion(names)
+  if (!versionEdited.value) uploadVersion.value = versionSuggestion.value
 }
 
 async function loadVersions(resourceId: string) {
   try {
     const res = await api.get(`/api/admin/resources/${resourceId}/versions`)
     versions.value = res.items
+    syncVersionSuggestion()
   } catch (e) {
     versionError.value = errText(e)
   }
@@ -449,13 +478,12 @@ function pickFile(event: Event) {
 async function doUpload() {
   versionError.value = ''
   const file = uploadFile.value
-  const version = uploadVersion.value.trim()
+  const version =
+    uploadVersion.value.trim() ||
+    versionSuggestion.value ||
+    nextPatchVersion(versions.value.map((v: any) => String(v?.version ?? '')))
   if (!file) {
     versionError.value = '请选择 zip 文件'
-    return
-  }
-  if (!version) {
-    versionError.value = '请填写版本号'
     return
   }
   uploadBusy.value = true
@@ -475,6 +503,7 @@ async function doUpload() {
       throw new Error(message)
     }
     uploadVersion.value = ''
+    versionEdited.value = false
     uploadFile.value = null
     flashNotice(t('resources.publishHint'))
     await loadVersions(versionsFor.value.id)
@@ -651,7 +680,7 @@ onMounted(async () => {
                 <button class="tiny" @click.stop="toggleMenu(row.id)">{{ t('resources.more') }}</button>
                 <div v-if="menuFor === row.id" class="more-menu" @click.stop>
                   <button v-if="canWrite" @click="closeMenu(); openGrants(row)">{{ t('resources.grants') }}</button>
-                  <button v-if="row.kind === 'skill' && can('skill:read')" @click="closeMenu(); openVersions(row)">
+                  <button v-if="canViewVersions(row.kind, can)" @click="closeMenu(); openVersions(row)">
                     版本历史
                   </button>
                   <button v-if="can('provider:reveal') && row.hasSecret" @click="closeMenu(); reveal(row)">
@@ -773,13 +802,16 @@ onMounted(async () => {
         <span class="small">{{ t('resources.enableNow') }}</span>
       </label>
 
-      <label v-if="kind === 'skill' || kind === 'plugin'">{{ t('resources.activation') }}</label>
-      <select v-if="kind === 'skill' || kind === 'plugin'" v-model="form.activation">
+      <label v-if="kind === 'skill' || kind === 'plugin' || kind === 'connector'">{{ t('resources.activation') }}</label>
+      <select v-if="kind === 'skill' || kind === 'plugin' || kind === 'connector'" v-model="form.activation">
         <option value="optional">{{ t('resources.activationOptional') }}</option>
         <option value="default_on">{{ t('resources.activationDefaultOn') }}</option>
       </select>
-      <p v-if="kind === 'skill' || kind === 'plugin'" class="small muted" style="margin: 4px 0 0">
+      <p v-if="kind === 'plugin'" class="small muted" style="margin: 4px 0 0">
         插件即使设为 default_on 也只落盘、不自动激活（插件带工具与 MCP，需显式授权）。
+      </p>
+      <p v-else-if="kind === 'connector'" class="small muted" style="margin: 4px 0 0">
+        {{ t('resources.activationHintConnector') }}
       </p>
 
       <label v-if="kind === 'skill'">{{ t('resources.library') }}</label>
@@ -789,6 +821,15 @@ onMounted(async () => {
       </select>
       <p v-if="kind === 'skill'" class="small muted" style="margin: 4px 0 0">
         {{ t('resources.libraryHint') }}
+      </p>
+
+      <label v-if="kind === 'connector'">{{ t('resources.scope') }}</label>
+      <select v-if="kind === 'connector'" v-model="form.scope">
+        <option value="org">{{ t('resources.scopeOrg') }}</option>
+        <option value="user">{{ t('resources.scopeUser') }}</option>
+      </select>
+      <p v-if="kind === 'connector'" class="small muted" style="margin: 4px 0 0">
+        {{ t('resources.scopeHint') }}
       </p>
 
       <div class="modal-actions">
@@ -894,21 +935,32 @@ onMounted(async () => {
   <div v-if="versionsFor" class="modal-mask" @click.self="versionsFor = null">
     <div class="modal" style="width: 620px">
       <h2>{{ t('resources.versions', { name: versionsFor.name }) }}</h2>
-      <p class="muted small">
+      <p v-if="versionsFor.kind === 'plugin'" class="muted small">
+        {{ t('resources.uploadHintPlugin') }}
+      </p>
+      <p v-else-if="versionsFor.kind === 'connector'" class="muted small">
+        {{ t('resources.uploadHintConnector') }}
+      </p>
+      <p v-else class="muted small">
         {{ t('resources.uploadHint') }} <span class="mono">SKILL.md</span>，
         上限 20 MB，单文件 5 MB。
       </p>
 
       <div v-if="versionError" class="err" style="margin-top: 12px">{{ versionError }}</div>
 
-      <div v-if="can('skill:write')" class="upload-box">
+      <div v-if="canVersionWrite" class="upload-box">
         <div style="flex: 1">
           <label>{{ t('resources.zipFile') }}</label>
           <input type="file" accept=".zip" @change="pickFile" />
         </div>
         <div style="width: 140px">
           <label>{{ t('resources.versionNo') }}</label>
-          <input v-model="uploadVersion" placeholder="1.0.0" class="mono" />
+          <input
+            v-model="uploadVersion"
+            :placeholder="versionSuggestion || '1.0.0'"
+            class="mono"
+            @input="versionEdited = true"
+          />
         </div>
         <button class="primary" style="margin-top: 18px" :disabled="uploadBusy" @click="doUpload">
           {{ uploadBusy ? t('resources.uploading') : t('resources.upload') }}
@@ -935,12 +987,12 @@ onMounted(async () => {
             <td class="num small">{{ humanSize(v.sizeBytes) }}</td>
             <td class="row" style="gap: 6px">
               <button
-                v-if="can('skill:publish') && !v.isCurrent"
+                v-if="canVersionPublish && !v.isCurrent"
                 class="tiny"
                 @click="publishVersion(v)"
               >{{ t('resources.publish') }}</button>
               <button
-                v-if="can('skill:write') && !v.isCurrent"
+                v-if="canVersionWrite && !v.isCurrent"
                 class="tiny danger"
                 @click="removeVersion(v)"
               >{{ t('common.delete') }}</button>

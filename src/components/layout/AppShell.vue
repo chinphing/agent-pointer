@@ -403,7 +403,7 @@ function newTask(project?: Project) {
     ? chat.newConversation(project.id, project.workspaceRoot)
     : chat.newConversation()
   searchQuery.value = ''
-  nextTick(() => listScroller.value?.scrollTo({ top: 0, behavior: 'smooth' }))
+  nextTick(scrollConversationListToTop)
   return conversation
 }
 
@@ -415,7 +415,7 @@ async function newWorktreeTask(project: Project) {
   projectMenuId.value = null
   const conversation = chat.newConversation(project.id, project.workspaceRoot, { forceNew: true })
   searchQuery.value = ''
-  nextTick(() => listScroller.value?.scrollTo({ top: 0, behavior: 'smooth' }))
+  nextTick(scrollConversationListToTop)
   if (!conversation) return
   try {
     await chat.startWorktreeConversation(project.workspaceRoot)
@@ -835,8 +835,44 @@ async function runSidebarSearch(query: string) {
 
 // --- Sidebar infinite scroll (cursor-paginated conversation metas) ---
 const listScroller = ref<HTMLElement | null>(null)
+const sidebarBodyRef = ref<HTMLElement | null>(null)
 const sentinel = ref<HTMLElement | null>(null)
 let observer: IntersectionObserver | null = null
+const SHORT_VIEWPORT_MEDIA_QUERY = '(max-height: 600px)'
+const shortViewport = ref(false)
+let shortViewportMedia: MediaQueryList | null = null
+
+function isShortViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia(SHORT_VIEWPORT_MEDIA_QUERY).matches
+}
+
+function sidebarScrollTarget(): HTMLElement | null {
+  return shortViewport.value ? sidebarBodyRef.value : listScroller.value
+}
+
+function scrollConversationListToTop() {
+  sidebarScrollTarget()?.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function armConversationObserver() {
+  observer?.disconnect()
+  observer = null
+  const root = sidebarScrollTarget()
+  if (!sentinel.value || !root) return
+  observer = new IntersectionObserver(
+    entries => {
+      for (const e of entries) maybeLoadMore(e)
+    },
+    { root, rootMargin: '120px' }
+  )
+  observer.observe(sentinel.value)
+}
+
+function onShortViewportChange(event: MediaQueryListEvent) {
+  shortViewport.value = event.matches
+  nextTick(armConversationObserver)
+}
 
 function maybeLoadMore(entry: IntersectionObserverEntry) {
   if (!entry.isIntersecting) return
@@ -848,37 +884,30 @@ function maybeLoadMore(entry: IntersectionObserverEntry) {
 onMounted(() => {
   document.addEventListener('mousedown', closeProjectMenuOnOutsideClick)
   document.addEventListener('keydown', closeProjectOverlaysOnKeydown)
-  if (!sentinel.value || !listScroller.value) return
-  observer = new IntersectionObserver(
-    entries => {
-      for (const e of entries) maybeLoadMore(e)
-    },
-    { root: listScroller.value, rootMargin: '120px' }
-  )
-  observer.observe(sentinel.value)
+  shortViewport.value = isShortViewport()
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    shortViewportMedia = window.matchMedia(SHORT_VIEWPORT_MEDIA_QUERY)
+    shortViewportMedia.addEventListener('change', onShortViewportChange)
+  }
+  armConversationObserver()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', closeProjectMenuOnOutsideClick)
   document.removeEventListener('keydown', closeProjectOverlaysOnKeydown)
+  shortViewportMedia?.removeEventListener('change', onShortViewportChange)
+  shortViewportMedia = null
   observer?.disconnect()
   observer = null
 })
 
 // When the sidebar expands after being collapsed, the scroll container may
 // re-become interactive; re-arm the observer so a pending next page fires.
-watch(sidebarCollapsed, collapsed => {
-  if (collapsed || !observer || !sentinel.value) return
-  observer.disconnect()
-  if (listScroller.value) {
-    observer = new IntersectionObserver(
-      entries => {
-        for (const e of entries) maybeLoadMore(e)
-      },
-      { root: listScroller.value, rootMargin: '120px' }
-    )
-    observer.observe(sentinel.value)
-  }
+// Short viewports use the sidebar body as the scroll root instead of the
+// recent-list box.
+watch([sidebarCollapsed, shortViewport], ([collapsed]) => {
+  if (collapsed) return
+  nextTick(armConversationObserver)
 })
 
 // Dismiss the inline delete confirmation and rename dialog when the active
@@ -964,7 +993,9 @@ watch(searchQuery, q => {
 
         <div
           v-if="!sidebarCollapsed"
-          class="flex flex-1 flex-col min-h-0 min-w-0"
+          ref="sidebarBodyRef"
+          class="sidebar-body auto-hide-scrollbar flex flex-1 flex-col min-h-0 min-w-0"
+          @scroll.passive="showScrollbarWhileScrolling"
         >
           <!-- C: 项目工作台 -->
           <div class="px-3 py-2 shrink-0 space-y-1">
@@ -2112,5 +2143,25 @@ button.sidebar-project-conversation {
   color: #1f1300;
   border: 1px solid #b45309;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Short viewports (e.g. phone landscape): scroll the whole sidebar body so
+   projects / pinned sections cannot squeeze the recent-conversation list to 0. */
+@media (max-height: 600px) {
+  .sidebar-body {
+    overflow-y: auto;
+  }
+  .sidebar-body .sidebar-project-section,
+  .sidebar-body .sidebar-pinned-section,
+  .sidebar-body .sidebar-conversation-section {
+    flex: none;
+  }
+  .sidebar-body .sidebar-project-section .sidebar-section-scroll,
+  .sidebar-body .sidebar-pinned-section .sidebar-section-scroll,
+  .sidebar-body .sidebar-conversation-section .sidebar-section-scroll {
+    flex: none;
+    max-height: none;
+    overflow-y: visible;
+  }
 }
 </style>

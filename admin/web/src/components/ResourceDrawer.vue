@@ -29,6 +29,7 @@ const KIND_LABEL: Record<string, string> = {
   model: t('kind.model'),
   skill: t('kind.skill'),
   plugin: t('kind.plugin'),
+  connector: t('kind.connector'),
   mcp: 'MCP',
   tier_profile: t('kind.tier_profile'),
 }
@@ -50,7 +51,7 @@ async function load() {
   } catch (e) {
     error.value = errText(e)
   }
-  if (r.kind === 'skill' || r.kind === 'plugin') {
+  if (r.kind === 'skill' || r.kind === 'plugin' || r.kind === 'connector') {
     try {
       const v = await api.get(`/api/admin/resources/${r.id}/versions`)
       versions.value = v.items || []

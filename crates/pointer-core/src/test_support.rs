@@ -55,6 +55,7 @@ pub(crate) fn isolate_app_data_dir() -> AppDataDirGuard {
     let lock = crate::storage::test_app_data_dir_lock();
     let dir = tempfile::tempdir().expect("temp data dir");
     crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
+    crate::user_ctx::clear_cache_for_tests();
     AppDataDirGuard {
         dir: dir.path().to_path_buf(),
         _tmp: dir,

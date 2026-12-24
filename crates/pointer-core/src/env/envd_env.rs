@@ -327,6 +327,13 @@ impl EnvdEnv {
         out
     }
 
+    /// 默认环境里是否已有非空变量（控制台 PTY 判断是否需要补 locale 兜底）。
+    pub(crate) fn default_env_contains(&self, key: &str) -> bool {
+        self.default_env
+            .get(key)
+            .is_some_and(|value| !value.is_empty())
+    }
+
     fn basic_auth(&self) -> Option<String> {
         self.guest_user.as_deref().map(basic_auth_header)
     }
@@ -434,6 +441,9 @@ impl EnvdEnv {
 impl Environment for EnvdEnv {
     fn kind(&self) -> EnvKind {
         self.kind
+    }
+    fn has_default_env(&self, key: &str) -> bool {
+        self.default_env_contains(key)
     }
     fn workspace_root(&self) -> &Path {
         &self.workspace_root
@@ -1778,6 +1788,30 @@ mod tests {
     fn basic_auth_header_encodes_guest_user() {
         assert_eq!(basic_auth_header("pointer"), "Basic cG9pbnRlcjo=");
         assert_eq!(basic_auth_header("root"), "Basic cm9vdDo=");
+    }
+
+    #[test]
+    fn default_env_contains_ignores_missing_and_empty_values() {
+        let mut default_env = BTreeMap::new();
+        default_env.insert("LANG".to_string(), "zh_CN.UTF-8".to_string());
+        default_env.insert("LC_ALL".to_string(), String::new());
+        let env = EnvdEnv::stub_for_tests(EnvdEnvSpec {
+            envd_url: "http://127.0.0.1:9".into(),
+            workspace_root: PathBuf::from("/home/pointer/.pointer/workspaces"),
+            skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
+            home_root: PathBuf::from("/home/pointer"),
+            data_root: PathBuf::from("/home/pointer/.pointer"),
+            path_map: PathMap::new(Vec::new()),
+            kind: EnvKind::Headless,
+            capabilities: Capabilities::headless(),
+            enforce_guest_map: false,
+            guest_os_hint: None,
+            default_env,
+            guest_user: None,
+        });
+        assert!(env.default_env_contains("LANG"));
+        assert!(!env.default_env_contains("LC_ALL"));
+        assert!(!env.default_env_contains("LANGUAGE"));
     }
 
     /// 回归：探测 guest OS 失败必须兜底成 **Linux**，不能回落宿主。

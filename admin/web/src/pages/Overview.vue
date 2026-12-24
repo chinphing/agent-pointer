@@ -17,6 +17,7 @@ const KIND_LABEL: Record<string, string> = {
   model: t('kind.model'),
   skill: t('kind.skill'),
   plugin: t('kind.plugin'),
+  connector: t('kind.connector'),
   mcp: 'MCP',
   tier_profile: t('kind.tier_profile'),
 }

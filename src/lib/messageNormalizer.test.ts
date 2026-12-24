@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { stripWireAttachmentFields, userMessageDisplayContent } from './messageNormalizer'
+import {
+  cronPromptParts,
+  splitCronPromptText,
+  stripWireAttachmentFields,
+  userMessageDisplayContent
+} from './messageNormalizer'
 import type { ChatMessage, MediaAttachment } from '../types/chat'
 
 function att(over: Partial<MediaAttachment>): MediaAttachment {
@@ -148,5 +153,56 @@ describe('userMessageDisplayContent', () => {
         createdAt: 0,
       })
     ).toBe('后台任务已完成。\n\nalready claimed\nbody')
+  })
+})
+
+describe('cronPromptParts', () => {
+  const HINT =
+    '[IMPORTANT: You are running as a scheduled cron job. DELIVERY: report only.]'
+
+  it('splits the fixed cron hint from the job prompt', () => {
+    expect(splitCronPromptText(`${HINT}\n\n检查今天的日报`)).toEqual({
+      fixedPrompt: HINT,
+      taskPrompt: '检查今天的日报',
+    })
+  })
+
+  it('hides the fixed hint from the user bubble and keeps the job prompt', () => {
+    expect(
+      userMessageDisplayContent({
+        id: 'c1',
+        role: 'user',
+        content: `${HINT}\n\n检查今天的日报`,
+        status: 'done',
+        createdAt: 0,
+      })
+    ).toBe('检查今天的日报')
+  })
+
+  it('returns null for ordinary messages and malformed hints', () => {
+    expect(splitCronPromptText('普通消息')).toBeNull()
+    expect(splitCronPromptText(`${HINT}`)).toBeNull()
+    expect(splitCronPromptText(`${HINT}\nno blank line`)).toBeNull()
+    expect(
+      cronPromptParts({
+        id: 'a1',
+        role: 'assistant',
+        content: `${HINT}\n\n检查今天的日报`,
+        status: 'done',
+        createdAt: 0,
+      })
+    ).toBeNull()
+  })
+
+  it('leaves ordinary messages unchanged in the bubble', () => {
+    expect(
+      userMessageDisplayContent({
+        id: 'u9',
+        role: 'user',
+        content: '普通消息',
+        status: 'done',
+        createdAt: 0,
+      })
+    ).toBe('普通消息')
   })
 })

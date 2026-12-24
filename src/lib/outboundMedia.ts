@@ -27,13 +27,15 @@ interface MediaPathSpan {
 
 /** 无引号路径可能带空格：先整段取，取不到再退回首个 token。 */
 function unquotedMediaSpan(rest: string, offset: number): MediaPathSpan | null {
-  const full = trimTrailingPathPunct(rest)
-  if (full) return { path: full, end: offset + full.length }
+  const trimmedStart = rest.trimStart()
+  const lead = rest.length - trimmedStart.length
+  const full = trimTrailingPathPunct(trimmedStart)
+  if (full) return { path: full, end: offset + lead + full.length }
 
-  const token = rest.split(/\s+/)[0]
+  const token = trimmedStart.split(/\s+/)[0]
   if (!token) return null
   const path = trimTrailingPathPunct(token)
-  return path ? { path, end: offset + path.length } : null
+  return path ? { path, end: offset + lead + path.length } : null
 }
 
 /** `MEDIA:` 之后的路径及其跨度：引号、空格只有这一套规则。 */
@@ -59,6 +61,53 @@ function parseMediaPathSpan(afterMarker: string): MediaPathSpan | null {
 /** Path that follows a `MEDIA:` marker (supports spaces; quoted or unquoted). */
 function parseMediaPathAfterMarker(afterMarker: string): string | null {
   return parseMediaPathSpan(afterMarker)?.path ?? null
+}
+
+interface TextRange {
+  start: number
+  end: number
+}
+
+function findClosingBacktickRun(line: string, from: number, len: number): number {
+  let i = from
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i += 1
+      continue
+    }
+    let j = i
+    while (j < line.length && line[j] === '`') j += 1
+    if (j - i === len) return i
+    i = j
+  }
+  return -1
+}
+
+/** Markdown 行内代码 span（`...` / ``...``），里面的 MEDIA: 是正文不是交付标记。 */
+function markdownCodeSpanRanges(line: string): TextRange[] {
+  const ranges: TextRange[] = []
+  let i = 0
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i += 1
+      continue
+    }
+    let j = i
+    while (j < line.length && line[j] === '`') j += 1
+    const len = j - i
+    const close = findClosingBacktickRun(line, j, len)
+    if (close < 0) {
+      i = j
+      continue
+    }
+    ranges.push({ start: i, end: close + len })
+    i = close + len
+  }
+  return ranges
+}
+
+function isInsideRanges(index: number, ranges: TextRange[]): boolean {
+  return ranges.some(r => index >= r.start && index < r.end)
 }
 
 function isMediaLine(trimmed: string): boolean {
@@ -92,8 +141,10 @@ export function extractOutboundMediaPaths(text: string): string[] {
       continue
     }
     mediaRe.lastIndex = 0
+    const codeSpans = markdownCodeSpanRanges(line)
     let match: RegExpExecArray | null
     while ((match = mediaRe.exec(line)) !== null) {
+      if (isInsideRanges(match.index, codeSpans)) continue
       const after = line.slice(match.index + match[0].length)
       const span = parseMediaPathSpan(after)
       if (span) {
@@ -131,11 +182,13 @@ function isFencedMediaLine(trimmed: string): boolean {
 /** 行内 `MEDIA:` / `pointer-media://` 段整段剥掉，路径带空格时也吃干净。 */
 function stripInlineMediaMarkers(line: string): string {
   const markerRe = /\bMEDIA:|pointer-media:\/\//gi
+  const codeSpans = markdownCodeSpanRanges(line)
   let out = ''
   let cursor = 0
   let match: RegExpExecArray | null
   while ((match = markerRe.exec(line)) !== null) {
     const start = match.index
+    if (isInsideRanges(start, codeSpans)) continue
     const span = parseMediaPathSpan(line.slice(start + match[0].length))
     out += line.slice(cursor, start)
     if (!span) {
@@ -188,6 +241,10 @@ export function stripOutboundMediaMarkers(text: string): string {
       continue
     }
     const rest = stripInlineMediaMarkers(line)
+    if (rest === line) {
+      kept.push(line)
+      continue
+    }
     if (!rest.trim()) continue
     kept.push(rest.replace(/[ \t]{2,}/g, ' ').trimEnd())
   }

@@ -147,6 +147,16 @@ pub fn owner_user_id(auth: &PlatformAuthManager) -> Option<String> {
     }
 }
 
+/// 登录态变化钩子（登录 / 登出 / token 刷新后触发；内置连接器等据此重装配）。
+#[derive(Clone)]
+struct SessionHook(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for SessionHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionHook")
+    }
+}
+
 #[derive(Debug)]
 pub struct PlatformAuthManager {
     inner: RwLock<Option<PlatformSession>>,
@@ -167,6 +177,8 @@ pub struct PlatformAuthManager {
     http: reqwest::Client,
     /// 进行中的 `run_platform_login_flow`；`cancel_pending_login` 可中止等待回调。
     login_cancel: RwLock<Option<CancellationToken>>,
+    /// 登录态变化钩子（见 [`Self::add_session_hook`]）。
+    session_hooks: RwLock<Vec<SessionHook>>,
 }
 
 impl Default for PlatformAuthManager {
@@ -189,6 +201,21 @@ impl PlatformAuthManager {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             login_cancel: RwLock::new(None),
+            session_hooks: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// 注册登录态变化钩子：`set_session` / `set_partner_session` / `clear_session*` 后触发。
+    ///
+    /// 钩子在状态写完、内部锁释放后调用，回调里可以安全读取 `session_view()`。
+    pub fn add_session_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.session_hooks.write().push(SessionHook(Arc::new(hook)));
+    }
+
+    fn notify_session_hooks(&self) {
+        let hooks = self.session_hooks.read().clone();
+        for hook in hooks {
+            (hook.0)();
         }
     }
 
@@ -255,6 +282,22 @@ impl PlatformAuthManager {
             .filter(|id| !id.trim().is_empty())
     }
 
+    /// 是否存在平台登录态：内存里有会话，或磁盘上还留有 refresh token（`auth.dat`）。
+    ///
+    /// 桌面端刚启动、内存会话尚未加载（`ensure_access_token()` 还没跑）时，
+    /// `auth.dat` 里的 refresh token 仍代表已登录用户；`pointer-server` 多用户
+    /// 模式关闭了 auth.dat 持久化（`platform_auth_persist_enabled() == false`），
+    /// 该分支恒为 false。
+    pub fn has_session(&self) -> bool {
+        if self.inner.read().is_some() {
+            return true;
+        }
+        matches!(
+            storage::load_platform_refresh_token(),
+            Ok(Some(token)) if !token.trim().is_empty()
+        )
+    }
+
     pub fn access_token(&self) -> Option<String> {
         let g = self.inner.read();
         g.as_ref().and_then(|s| {
@@ -280,6 +323,7 @@ impl PlatformAuthManager {
         // the previous session, so drop it and let the next gate re-fetch.
         *self.balance_cache.write() = None;
         *self.inner.write() = Some(session);
+        self.notify_session_hooks();
     }
 
     /// Partner OAuth exchange on cloud agent instances (no refresh token, not persisted).
@@ -287,6 +331,7 @@ impl PlatformAuthManager {
         *self.balance_cache.write() = None;
         *self.inner.write() = Some(session);
         log::info!("platform_auth: partner session applied (cloud agent)");
+        self.notify_session_hooks();
     }
 
     pub fn clear_session(&self) {
@@ -331,6 +376,7 @@ impl PlatformAuthManager {
             #[allow(clippy::let_underscore_future)]
             let _ = tauri_fire_and_forget_revoke(rt);
         }
+        self.notify_session_hooks();
     }
 
     fn sanitize_media_oss(
@@ -3280,5 +3326,39 @@ mod tests {
             1,
             "backoff must not retry on every request"
         );
+    }
+
+    /// 桌面端刚启动、内存会话尚未加载时，`auth.dat` 里的 refresh token 也算有会话。
+    #[test]
+    fn has_session_reads_auth_dat_when_memory_is_empty() {
+        let _guard = crate::test_support::isolate_app_data_dir();
+        let auth = PlatformAuthManager::new();
+        assert!(!auth.has_session(), "全新目录：既无内存会话也无 auth.dat");
+        assert!(auth.platform_user_id().is_none());
+
+        crate::storage::save_platform_refresh_token("rt-from-disk").unwrap();
+        assert!(
+            auth.platform_user_id().is_none(),
+            "前提：auth.dat 不会自动加载进内存"
+        );
+        assert!(auth.has_session(), "auth.dat 有 refresh token 即算有会话");
+
+        auth.clear_session();
+        assert!(!auth.has_session(), "登出清掉 auth.dat 后应无会话");
+
+        crate::storage::save_platform_refresh_token("   ").unwrap();
+        assert!(!auth.has_session(), "空白 refresh token 不算会话");
+        let _ = crate::storage::clear_platform_refresh_token();
+    }
+
+    /// 内存会话存在即有会话；清会话后无会话（与 auth.dat 无关）。
+    #[test]
+    fn has_session_tracks_memory_session_lifecycle() {
+        let _guard = crate::test_support::isolate_app_data_dir();
+        let auth = PlatformAuthManager::new();
+        auth.set_partner_session(session_fixture());
+        assert!(auth.has_session(), "内存会话存在即有会话");
+        auth.clear_session();
+        assert!(!auth.has_session(), "清会话后无会话");
     }
 }

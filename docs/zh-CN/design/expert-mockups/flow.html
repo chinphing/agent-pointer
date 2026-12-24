@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>专家与技能引用 · 界面流程原型</title>
+<style>
+  :root{
+    --bg:#fafaf8; --panel:#fff; --line:#d3d1c7; --line2:#edebe4;
+    --ink:#2c2c2a; --muted:#5f5e5a; --faint:#888780; --ghost:#b4b2a9;
+    --blue:#185fa5; --blue-bg:#e6f1fb; --blue-ink:#0c447c;
+    --green:#0f6e56; --green-bg:#e1f5ee; --green-ink:#085041;
+    --amber:#6b5316; --amber-bg:#fff7e6; --amber-line:#e0c98a;
+    --soft:#f7f6f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+  .wrap{max-width:1280px;margin:0 auto;padding:24px}
+  h1{font-size:18px;margin:0 0 4px}
+  .sub{color:var(--faint);font-size:12px;margin-bottom:18px}
+  .steps{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+  .step{border:1px solid var(--line);background:var(--panel);border-radius:20px;padding:6px 12px;font-size:12px;cursor:pointer;color:var(--muted)}
+  .step.active{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+  .layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,.9fr);gap:18px;align-items:start}
+  .window{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;min-height:560px;display:flex}
+  .side{width:160px;background:var(--soft);padding:14px 12px;border-right:1px solid var(--line2);flex:0 0 auto}
+  .logo{font-size:12px;font-weight:600;margin-bottom:10px}
+  .side .new{background:#fff;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:11px;margin-bottom:12px}
+  .side .conv{border-radius:8px;padding:7px 8px;font-size:11px;color:var(--faint)}
+  .side .conv.on{background:var(--blue-bg);color:var(--blue-ink)}
+  .side .conv small{display:block;color:var(--blue);font-size:10px;margin-top:2px}
+  .main{flex:1;padding:16px;min-width:0;display:flex;flex-direction:column;gap:12px}
+  .top{display:flex;align-items:center;gap:10px}
+  .avatar{width:34px;height:34px;border-radius:50%;background:var(--blue);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;flex:0 0 auto}
+  .avatar.green{background:var(--green)}
+  .avatar.amber{background:#8a6a16}
+  .who b{font-size:13px}
+  .who span{display:block;font-size:10.5px;color:var(--muted)}
+  .spacer{flex:1}
+  .btn{border:1px solid var(--line);background:#fff;border-radius:8px;padding:5px 10px;font-size:11px;color:var(--muted);cursor:pointer}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  .btn.ghost{border-radius:14px}
+  .banner{border-radius:8px;padding:8px 10px;font-size:11px;line-height:1.5}
+  .banner.green{background:var(--green-bg);border:1px solid var(--green);color:var(--green-ink)}
+  .banner.amber{background:var(--amber-bg);border:1px solid var(--amber-line);color:var(--amber)}
+  .banner.blue{background:var(--blue-bg);color:var(--blue-ink)}
+  .empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--muted);gap:4px;min-height:120px}
+  .empty small{color:var(--faint)}
+  .chips{display:flex;gap:8px;flex-wrap:wrap}
+  .chip{border-radius:16px;padding:5px 12px;font-size:11px;background:var(--blue-bg);color:var(--blue-ink)}
+  .composer{border:1px solid var(--line);border-radius:12px;padding:10px;background:#fff}
+  .composer .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .composer .placeholder{color:var(--ghost);font-size:12px;flex:1;min-width:120px}
+  .role-chip{border:1px solid var(--line);background:var(--soft);border-radius:16px;padding:5px 11px;font-size:11px;color:var(--ink);cursor:pointer}
+  .role-chip.blue{border-color:var(--blue);background:var(--blue-bg);color:var(--blue-ink);font-weight:600}
+  .role-chip.green{border-color:var(--green);background:var(--green-bg);color:var(--green-ink);font-weight:600}
+  .modal{position:relative;background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px;width:min(620px,100%);margin:0 auto}
+  .modal h3{margin:0 0 12px;font-size:15px}
+  .tabs{display:flex;gap:16px;border-bottom:1px solid var(--line2);padding-bottom:8px;margin-bottom:12px;font-size:12px;color:var(--faint)}
+  .tabs b{color:var(--blue);border-bottom:2px solid var(--blue);padding-bottom:7px}
+  .search{border:1px solid #e4e2d9;background:var(--soft);border-radius:8px;padding:8px 10px;font-size:11.5px;color:var(--ghost);margin-bottom:10px}
+  .card{border:1px solid #e4e2d9;background:var(--soft);border-radius:10px;padding:12px;display:flex;gap:10px;align-items:center;margin-bottom:8px}
+  .card.sel{border-color:var(--blue);background:var(--blue-bg)}
+  .card .meta{flex:1;min-width:0}
+  .card .meta b{display:block;font-size:12.5px}
+  .card .meta span{display:block;font-size:10.5px;color:var(--muted)}
+  .card.sel .meta span{color:var(--blue)}
+  .tag{border-radius:12px;padding:3px 9px;font-size:10px;border:1px solid var(--line);background:#fff;color:var(--muted);white-space:nowrap}
+  .tag.blue{border-color:var(--blue);color:var(--blue-ink);background:#fff}
+  .tag.green{border-color:var(--green);color:var(--green-ink);background:#fff}
+  .tag.amber{border-color:var(--amber-line);color:var(--amber);background:var(--amber-bg)}
+  .msg{border-radius:10px;padding:9px 12px;font-size:12px;max-width:82%}
+  .msg.user{align-self:flex-end;background:var(--blue-bg);color:var(--blue-ink)}
+  .msg.bot{align-self:flex-start;background:var(--soft);border:1px solid #e4e2d9}
+  .step-row{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:7px;padding:6px 8px;font-size:11px;background:#fff;margin-bottom:6px}
+  .step-row .grow{flex:1}
+  .menu{border:1px solid var(--line);border-radius:10px;background:#fff;padding:8px;width:300px}
+  .menu .group{font-size:10px;color:var(--faint);padding:4px 6px}
+  .menu .item{border-radius:6px;padding:6px 8px;font-size:11.5px;display:flex;justify-content:space-between;gap:8px}
+  .menu .item.on{background:var(--blue-bg);color:var(--blue-ink);font-weight:600}
+  .menu .item.soft{background:var(--soft)}
+  .menu .item small{color:var(--faint);font-weight:400}
+  .confirm{border:1px solid var(--line);border-radius:10px;padding:14px;background:#fff;width:min(460px,100%);margin:0 auto}
+  .confirm h4{margin:0 0 6px;font-size:13px}
+  .confirm p{margin:0 0 12px;font-size:11.5px;color:var(--muted)}
+  .confirm .actions{display:flex;justify-content:flex-end;gap:8px}
+  .form label{display:block;font-size:11px;color:var(--muted);margin:10px 0 4px}
+  .form input,.form textarea{border:1px solid #e4e2d9;background:var(--soft);border-radius:8px;padding:8px 10px;font-size:12px;width:100%;font-family:inherit}
+  .form .bind{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:11.5px;background:#fff;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px}
+  .form .bind.on{border-color:var(--blue);background:var(--blue-bg);color:var(--blue-ink)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .panel h2{font-size:14px;margin:0 0 10px}
+  .panel .block{border-top:1px solid var(--line2);padding:10px 0}
+  .panel .block:first-of-type{border-top:0;padding-top:0}
+  .panel .label{font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px}
+  .panel .block p{margin:0;font-size:12px;color:var(--muted)}
+  .panel .block ul{margin:4px 0 0;padding-left:18px;font-size:12px;color:var(--muted)}
+  .panel .block li{margin:3px 0}
+  .panel .state{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;background:var(--soft);border-radius:6px;padding:8px;color:var(--ink);white-space:pre-wrap}
+  .hint{font-size:11px;color:var(--faint);margin-top:10px}
+  .arrow{font-size:11px;color:var(--blue);}
+  @media(max-width:900px){.layout{grid-template-columns:1fr}.side{display:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>专家与技能引用 · 界面流程原型</h1>
+  <div class="sub">点击步骤切换，左侧是界面，右侧是这一步的用户操作、界面变化与会话状态。全局启用状态全程不被改写。</div>
+  <div class="steps" id="steps"></div>
+  <div class="layout">
+    <div class="window" id="screen"></div>
+    <div class="panel" id="notes"></div>
+  </div>
+  <div class="hint">对应方案：<code>docs/zh-CN/design/expert-and-skill-reference.md</code> · 单屏稿：<code>docs/zh-CN/design/expert-mockups/</code></div>
+</div>
+
+<script>
+const steps = [
+  {
+    name: '1 新会话',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">新会话</div>
+        <div class="conv">帮我审差旅单</div>
+        <div class="conv">整理项目文档</div>
+      </div>
+      <div class="main">
+        <div class="top"><div class="who"><b>新会话</b><span>未选择专家 · 默认 general</span></div></div>
+        <div class="empty"><b>今天想做什么？</b><small>输入消息开始，或点左下角选择专家</small></div>
+        <div class="composer">
+          <div class="row">
+            <span class="role-chip">通用助手 ▾</span>
+            <span class="placeholder">输入消息…</span>
+            <span class="btn primary">发送</span>
+          </div>
+          <div class="hint">点这里打开专家选择器；默认不选专家时行为与现在完全一致。</div>
+        </div>
+      </div>`,
+    notes: {
+      action: '进入新会话，不选专家。',
+      ui: ['Composer 左下角只有一个角色 chip（默认「通用助手」）', '没有专家身份、没有开场建议语'],
+      state: 'conversation.expertId = null\nleadAgentId = 默认（general）\n技能 = 现有默认启用集合',
+      global: '全局 agentSkillState、插件启用状态不变。'
+    }
+  },
+  {
+    name: '2 选择器',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">新会话</div>
+      </div>
+      <div class="main">
+        <div class="modal">
+          <h3>选择专家</h3>
+          <div class="tabs"><b>专家</b><span>团队</span><span>我的专家</span></div>
+          <div class="search">搜索专家名称、职业或描述</div>
+          <div class="card sel">
+            <div class="avatar">差</div>
+            <div class="meta"><b>差旅报销专家</b><span>财务专家 · 技能型</span><span>引用：trip-reimburse 技能</span></div>
+            <span class="tag blue">预览</span>
+          </div>
+          <div class="card">
+            <div class="avatar green">文</div>
+            <div class="meta"><b>文档排版专家</b><span>文档专家 · 插件型</span><span>绑定插件：docx-plugin</span></div>
+            <span class="tag">选择</span>
+          </div>
+          <div class="card">
+            <div class="avatar amber">研</div>
+            <div class="meta"><b>研发交付团队</b><span>团队 · 4 成员 · lead: coder</span><span>引用：coder / explore / general</span></div>
+            <span class="tag">选择</span>
+          </div>
+          <div class="hint">一个选择器，按专家/团队/我的专家分组；点卡片先预览，不直接生效。</div>
+        </div>
+      </div>`,
+    notes: {
+      action: '点击 Composer 角色 chip，打开专家选择器。',
+      ui: ['专家 / 团队 / 我的专家 三个 Tab', '搜索、来源（内置/企业）、排序', '卡片展示头像、名字、职业、绑定摘要'],
+      state: '尚未改变任何会话字段；只是选择器打开。',
+      global: '无变化。'
+    }
+  },
+  {
+    name: '3 预览确认',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">新会话</div>
+      </div>
+      <div class="main">
+        <div class="modal">
+          <h3>文档排版专家</h3>
+          <div class="top">
+            <div class="avatar green">文</div>
+            <div class="who"><b>文档排版专家</b><span>文档专家 · 插件型</span></div>
+          </div>
+          <div style="margin-top:12px">
+            <div class="hint" style="margin:0 0 6px">绑定对象</div>
+            <div class="card" style="margin-bottom:6px">
+              <div class="meta"><b>插件 docx-plugin</b><span>1 技能 · 3 子智能体 · 2 工具</span></div>
+              <span class="tag amber">未启用 · 仅本会话</span>
+            </div>
+            <div class="banner amber">选中后只为本会话加载；不改全局插件状态，不影响其他会话。</div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+            <span class="btn">取消</span>
+            <span class="btn primary">使用该专家</span>
+          </div>
+        </div>
+      </div>`,
+    notes: {
+      action: '点开「文档排版专家」卡片，查看详情，点「使用该专家」。',
+      ui: ['预览卡列出绑定对象：agent / 技能 / 插件 / 团队', '未启用插件显示黄色提示「仅本会话」', '按钮才真正生效'],
+      state: '点确认前：无变化。\n点确认后：conversation.expertId = 文档排版专家；\n仅当专家声明 agentRef 时 leadAgentId = 指定 agent，否则保持当前 lead。',
+      global: '插件全局启用状态仍为「未启用」；仅本会话 overlay 增加 docx-plugin。'
+    }
+  },
+  {
+    name: '4 专家会话',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">文档排版会话<small>文档排版专家</small></div>
+      </div>
+      <div class="main">
+        <div class="top">
+          <div class="avatar green">文</div>
+          <div class="who"><b>文档排版专家</b><span>文档专家 · 专家模式 · 插件 docx-plugin</span></div>
+          <div class="spacer"></div>
+          <span class="btn ghost">切换专家</span>
+          <span class="btn ghost">退出</span>
+        </div>
+        <div class="banner green">本会话已加载 docx-plugin（1 技能 / 3 子智能体 / 2 工具）· 退出专家或会话结束后卸载</div>
+        <div class="chips">
+          <span class="chip">把这份报告排版成 Word</span>
+          <span class="chip">检查一下格式规范</span>
+        </div>
+        <div class="empty"><small>选一个建议语，或直接输入</small></div>
+        <div class="composer">
+          <div class="row">
+            <span class="role-chip green">文档排版专家 ▾</span>
+            <span class="placeholder">继续问文档排版专家…</span>
+            <span class="btn primary">发送</span>
+          </div>
+        </div>
+      </div>`,
+    notes: {
+      action: '确认使用专家，进入会话。',
+      ui: ['会话头部换成专家头像、名字、职业', '顶部出现「本会话已加载插件」提示', '空会话展示开场建议语', 'Composer 角色 chip 变成专家'],
+      state: 'conversation.expertId = expert.id\nleadAgentId 默认保持当前（仅显式 agentRef 才切）\n本轮技能 = 专家 refs + 原有启用\nactive_plugin_ids = [docx-plugin]',
+      global: '其他会话看不到 docx-plugin；全局插件启用状态不变。'
+    }
+  },
+  {
+    name: '5 对话执行',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">文档排版会话<small>文档排版专家</small></div>
+      </div>
+      <div class="main">
+        <div class="top">
+          <div class="avatar green">文</div>
+          <div class="who"><b>文档排版专家</b><span>专家模式 · 插件 docx-plugin</span></div>
+        </div>
+        <div class="msg user">把这份报告排版成 Word</div>
+        <div class="step-row"><div class="avatar green" style="width:24px;height:24px;font-size:10px">文</div><span>文档排版专家</span><span class="spacer"></span><span class="tag green">docx-plugin</span></div>
+        <div class="step-row"><span>① 加载技能 tdoc-orchestrator</span><span class="spacer"></span><span class="tag green">docx-plugin</span></div>
+        <div class="step-row"><span>② run_subagent doc-writer</span><span class="spacer"></span><span class="tag green">docx-plugin</span></div>
+        <div class="step-row"><span>③ run_subagent doc-formatter</span><span class="spacer"></span><span class="tag green">docx-plugin</span></div>
+        <div class="step-row"><span>④ 输出 报告-排版.docx</span><span class="spacer"></span><span class="tag">文件</span></div>
+        <div class="hint">当前会话 lead = 专家绑定 agent；子智能体是独立会话，结果作为工具输出回传。</div>
+      </div>`,
+    notes: {
+      action: '发送消息，专家开始执行。',
+      ui: ['助手消息用专家身份展示', '技能/子智能体执行行带插件来源徽标', '子智能体在前台/后台执行，结果回到 lead'],
+      state: 'AgentPlan.lead = 会话 lead（专家显式指定时才覆盖）\nallowAgents 包含团队成员 / 插件 agent\n技能正文按需注入；子智能体各自独立 prompt / skills / tools',
+      global: '子智能体不会接管父会话；插件只在当前会话可见。'
+    }
+  },
+  {
+    name: '6 会话中引用',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">文档排版会话<small>文档排版专家</small></div>
+      </div>
+      <div class="main">
+        <div class="top">
+          <div class="avatar green">文</div>
+          <div class="who"><b>文档排版专家</b><span>专家模式</span></div>
+        </div>
+        <div class="msg user"><span class="tag blue">差旅报销 ×</span> 顺便看下这单能报吗</div>
+        <div class="banner blue">已引用技能 trip-reimburse → 注入 SKILL.md · 本轮有效 · 不写默认启用表</div>
+        <div class="composer">
+          <div class="row">
+            <span class="role-chip green">文档排版专家 ▾</span>
+            <span class="role-chip">+ 引用</span>
+            <span class="placeholder">输入消息…</span>
+          </div>
+          <div class="menu" style="margin-top:8px">
+            <div class="group">技能</div>
+            <div class="item on"><span>差旅报销</span><small>trip-reimburse · 未启用</small></div>
+            <div class="group">插件 / 专家 / 子智能体 / 文件</div>
+            <div class="item soft"><span>文档排版专家</span><small>专家</small></div>
+            <div class="item soft"><span>doc-writer</span><small>子智能体 · docx-plugin</small></div>
+            <div class="item soft"><span>报告.md</span><small>文件</small></div>
+          </div>
+        </div>
+      </div>`,
+    notes: {
+      action: '在专家会话里点「+ 引用」，选一个技能/插件/子智能体/文件。',
+      ui: ['单一入口，按类型分组；不区分 / 与 @', '选中变成 chip 进入输入框', '发送后消息带 chip，下面显示注入摘要'],
+      state: '本轮 extra_skill_ids 增加 trip-reimburse；\nconversation.expertId 不变；\n下一轮不带引用自动恢复专家默认。',
+      global: '不写 agentSkillState；不改变其他会话。'
+    }
+  },
+  {
+    name: '7 切换/退出',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv on">文档排版会话<small>文档排版专家</small></div>
+      </div>
+      <div class="main">
+        <div class="top">
+          <div class="avatar green">文</div>
+          <div class="who"><b>文档排版专家</b><span>专家模式 · 插件 docx-plugin</span></div>
+          <div class="spacer"></div>
+          <span class="btn ghost">切换专家</span>
+          <span class="btn ghost">退出</span>
+        </div>
+        <div class="confirm">
+          <h4>退出专家？</h4>
+          <p>退出后，本会话将卸载 docx-plugin 的 1 技能 / 3 子智能体 / 2 工具。历史消息保留，其他会话不受影响。</p>
+          <div class="actions"><span class="btn">取消</span><span class="btn primary">退出</span></div>
+        </div>
+        <div class="hint">切换专家走同一流程：先卸载旧专家能力，再装配新专家；专家不可用时回落 general 并提示。</div>
+      </div>`,
+    notes: {
+      action: '点「退出专家」或「切换专家」。',
+      ui: ['退出前弹确认，列明会卸载什么', '切换专家时打开同一个选择器，当前专家高亮', '退出后回到默认通用会话，历史仍在'],
+      state: '退出：expertId = null；\n若 lead 是专家写入的，恢复为选专家前的 lead，否则不变；\n会话级技能/插件 overlay 清空；\n切换：清空旧 overlay 后按新专家重算。',
+      global: '全局状态始终未被改写；不可用回落 general。'
+    }
+  },
+  {
+    name: '8 我的专家',
+    screen: `
+      <div class="side">
+        <div class="logo">Pointer</div>
+        <div class="new">+ 新会话</div>
+        <div class="conv">我的专家</div>
+      </div>
+      <div class="main">
+        <div class="modal">
+          <h3>新建专家</h3>
+          <div class="form">
+            <label>名称 / 职业</label>
+            <input value="差旅报销专家 · 财务专家">
+            <label>简介</label>
+            <textarea rows="2">核对差旅报销单据，检查发票、行程单与住宿凭证。</textarea>
+            <label>绑定对象</label>
+            <div class="bind on"><span>技能：trip-reimburse</span><span class="tag blue">已选</span></div>
+            <div class="bind"><span>Agent：未选择（默认 general）</span><span class="tag">选择</span></div>
+            <div class="bind"><span>插件：未绑定</span><span class="tag">选择</span></div>
+            <div class="bind"><span>团队：未选择</span><span class="tag">选择</span></div>
+            <label>角色提示词（可空）</label>
+            <textarea rows="2">你是差旅报销专家，按差旅报销规则核对单据…</textarea>
+            <label>开场建议语</label>
+            <input value="帮我审一张差旅报销单">
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+            <span class="btn">保存</span>
+            <span class="btn primary">发布到企业</span>
+          </div>
+        </div>
+      </div>`,
+    notes: {
+      action: '在「我的专家」新建或编辑专家，保存/发布。',
+      ui: ['表单字段：名称、职业、简介、绑定对象、角色提示词、开场语', '绑定对象四选一或组合：技能 / Agent / 插件 / 团队', '管理端可发布到企业'],
+      state: '保存后生成 ExpertDef（source=custom 或 org）；\n前 7 步完全复用同一个解析器。',
+      global: '不改现有内置 agent 与插件；专家只是引用它们。'
+    }
+  }
+];
+
+const stepsEl = document.getElementById('steps');
+const screenEl = document.getElementById('screen');
+const notesEl = document.getElementById('notes');
+let active = 0;
+
+function render(){
+  stepsEl.innerHTML = steps.map((s,i)=>`<button class="step ${i===active?'active':''}" data-i="${i}">${s.name}</button>`).join('');
+  screenEl.innerHTML = steps[active].screen;
+  const n = steps[active].notes;
+  notesEl.innerHTML = `
+    <h2>${steps[active].name} · 这一步发生什么</h2>
+    <div class="block"><div class="label">用户操作</div><p>${n.action}</p></div>
+    <div class="block"><div class="label">界面变化</div><ul>${n.ui.map(x=>`<li>${x}</li>`).join('')}</ul></div>
+    <div class="block"><div class="label">会话状态</div><div class="state">${n.state}</div></div>
+    <div class="block"><div class="label">全局状态</div><p>${n.global}</p></div>
+  `;
+  stepsEl.querySelectorAll('.step').forEach(b=>b.addEventListener('click',()=>{active=Number(b.dataset.i);render();}));
+}
+render();
+</script>
+</body>
+</html>

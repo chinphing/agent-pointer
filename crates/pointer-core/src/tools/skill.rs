@@ -18,11 +18,25 @@ fn runtime_skills(
     ctx: &crate::session_ctx::SessionCtx,
     store: &SkillRegistryStore,
 ) -> anyhow::Result<Arc<SkillRegistry>> {
+    let uid = session_uid(ctx)?;
+    // 会话级召唤的 overlay 优先：专家插件的技能只挂在当前会话上，不能跨会话读到。
+    Ok(store.for_conversation(uid, ctx.conversation_id()))
+}
+
+/// 导入目标：用户基表。会话 overlay 只是回合快照，写进去下一回合就丢了。
+fn runtime_base_skills(
+    ctx: &crate::session_ctx::SessionCtx,
+    store: &SkillRegistryStore,
+) -> anyhow::Result<Arc<SkillRegistry>> {
+    Ok(store.for_user(session_uid(ctx)?))
+}
+
+fn session_uid(ctx: &crate::session_ctx::SessionCtx) -> anyhow::Result<&str> {
     let uid = ctx.user_id().trim();
     if uid.is_empty() {
         anyhow::bail!("技能工具缺少会话身份（session_user_id）：拒绝回落到匿名技能桶");
     }
-    Ok(store.for_user(uid))
+    Ok(uid)
 }
 
 pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
@@ -60,7 +74,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("缺少 path"))?;
                 let resolved = SkillRegistry::resolve_import_source(ctx, path)?;
-                let result = runtime_skills(ctx, &store)?.import_path(ctx.io(), &resolved)?;
+                let result = runtime_base_skills(ctx, &store)?.import_path(ctx.io(), &resolved)?;
                 if result.imported.is_empty() {
                     let detail = if result.skipped.is_empty() {
                         "未导入任何 Skill".to_string()
@@ -103,10 +117,14 @@ mod tests {
 
     /// 显式构造一个会话上下文：身份随 ctx 传进 `runtime_skills`，不再读线程槽。
     fn ctx_for(uid: &str) -> crate::session_ctx::SessionCtx {
+        ctx_for_conversation(uid, "")
+    }
+
+    fn ctx_for_conversation(uid: &str, conversation_id: &str) -> crate::session_ctx::SessionCtx {
         let dir = std::env::temp_dir();
         let session =
             crate::env::SessionEnv::open_roots(uid, &dir, &dir, &dir).expect("test session");
-        crate::session_ctx::SessionCtx::new(session.environment(), uid, "", dir)
+        crate::session_ctx::SessionCtx::new(session.environment(), uid, conversation_id, dir)
     }
 
     fn sample(id: &str, source: &str) -> SkillDef {
@@ -125,6 +143,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         }
     }
 
@@ -152,5 +171,26 @@ mod tests {
             assert!(reg.get("only-a").is_some());
             assert!(reg.get("only-b").is_none());
         }
+    }
+
+    /// 会话召唤的 overlay 优先于用户基表，且只对那一个会话生效。
+    #[test]
+    fn skill_read_resolves_conversation_overlay() {
+        let store = SkillRegistryStore::new();
+        let base = store.for_user("alice");
+        base.register(sample("base-skill", "/host/alice/base"));
+        let overlay = Arc::new(base.fork());
+        overlay.register(sample("expert-skill", "/host/alice/expert"));
+        store.set_conversation_overlay("conv-expert", overlay);
+
+        let summoned = runtime_skills(&ctx_for_conversation("alice", "conv-expert"), &store)
+            .expect("session identity");
+        assert!(summoned.get("expert-skill").is_some());
+        assert!(summoned.get("base-skill").is_some());
+
+        let other = runtime_skills(&ctx_for_conversation("alice", "conv-other"), &store)
+            .expect("session identity");
+        assert!(other.get("expert-skill").is_none());
+        assert!(other.get("base-skill").is_some());
     }
 }

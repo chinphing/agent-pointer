@@ -7,6 +7,25 @@ use tokio::sync::oneshot;
 use super::super::emit::{emit, trace_id_opt};
 use super::types::ToolPassContext;
 
+/// Whether this invocation requires an explicit user approval.
+///
+/// `force_approval` tools (e.g. MCP per-tool `approval_mode=prompt`) prompt even
+/// when global `tool_approval_mode=auto`.
+pub(super) fn tool_requires_user_approval(
+    tools: &crate::tools::ToolRegistry,
+    tool_id: &str,
+    args_value: &serde_json::Value,
+    tool_approval_mode: &str,
+) -> bool {
+    let elevated_terminal =
+        tool_id == "terminal" && crate::tools::terminal::terminal_requests_elevation(args_value);
+    elevated_terminal
+        || tool_id == "video_generate"
+        || tools.tool_forces_approval(tool_id)
+        || (tool_approval_mode == "manual"
+            && tools.tool_invocation_needs_approval(tool_id, args_value))
+}
+
 pub(super) async fn run_approval_gate(
     ctx: &mut ToolPassContext<'_>,
     tc: &ToolCall,
@@ -14,16 +33,12 @@ pub(super) async fn run_approval_gate(
     args_value: &serde_json::Value,
     trace_id: Option<&str>,
 ) -> Result<bool> {
-    let elevated_terminal =
-        tool_id == "terminal" && crate::tools::terminal::terminal_requests_elevation(args_value);
-    let requires_approval = elevated_terminal
-        || tool_id == "video_generate"
-        || (ctx.tool_approval_mode == "manual"
-            && ctx
-                .session
-                .state
-                .tools
-                .tool_invocation_needs_approval(tool_id, args_value));
+    let requires_approval = tool_requires_user_approval(
+        &ctx.session.state.tools,
+        tool_id,
+        args_value,
+        ctx.tool_approval_mode,
+    );
     if !requires_approval {
         return Ok(true);
     }
@@ -116,4 +131,59 @@ pub(super) async fn run_approval_gate(
         &ctx.persist,
     );
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{ToolEntry, ToolHandler, ToolRegistry};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn handler() -> ToolHandler {
+        Arc::new(|_ctx, _args| Ok("ok".to_string()))
+    }
+
+    fn entry(name: &str, requires_approval: bool, force_approval: bool) -> ToolEntry {
+        ToolEntry::new(name, "doc/test.md", "low", requires_approval, "doc", handler())
+            .with_force_approval(force_approval)
+    }
+
+    #[test]
+    fn force_approval_prompts_even_in_auto_mode() {
+        let reg = ToolRegistry::new();
+        reg.register(entry("mcp__srv__danger", true, true));
+        reg.register(entry("mcp__srv__safe", false, false));
+        assert!(tool_requires_user_approval(
+            &reg,
+            "mcp__srv__danger",
+            &json!({}),
+            "auto"
+        ));
+        assert!(!tool_requires_user_approval(
+            &reg,
+            "mcp__srv__safe",
+            &json!({}),
+            "auto"
+        ));
+    }
+
+    #[test]
+    fn auto_mode_keeps_builtin_requires_approval_non_prompting() {
+        let reg = ToolRegistry::new();
+        // requires_approval=true 但未强制：auto 模式下不弹审批（保持既有行为）。
+        reg.register(entry("builtin_tool", true, false));
+        assert!(!tool_requires_user_approval(
+            &reg,
+            "builtin_tool",
+            &json!({}),
+            "auto"
+        ));
+        assert!(tool_requires_user_approval(
+            &reg,
+            "builtin_tool",
+            &json!({}),
+            "manual"
+        ));
+    }
 }

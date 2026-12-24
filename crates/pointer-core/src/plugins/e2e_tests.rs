@@ -546,6 +546,7 @@ done
         env: std::collections::HashMap::new(),
         url: None,
         headers: None,
+        ..Default::default()
     };
     let state = Arc::new(AppState::new());
     state
@@ -601,6 +602,7 @@ async fn global_mcp_conflict_rejects_plugin_enable() {
         env: std::collections::HashMap::new(),
         url: None,
         headers: None,
+        ..Default::default()
     };
     let state = Arc::new(AppState::new());
     state
@@ -643,6 +645,7 @@ done
         env: std::collections::HashMap::new(),
         url: None,
         headers: None,
+        ..Default::default()
     };
 
     // 界面保存（持久化到 user_settings）
@@ -741,6 +744,7 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
         env: std::collections::HashMap::new(),
         url: Some(format!("http://127.0.0.1:{port}/mcp")),
         headers: None,
+        ..Default::default()
     };
     let state = Arc::new(AppState::new());
     state
@@ -801,6 +805,7 @@ done
         env: std::collections::HashMap::new(),
         url: None,
         headers: None,
+        ..Default::default()
     };
     // AppState::new 已 spawn watchdog（2s 周期）
     let state = Arc::new(AppState::new());

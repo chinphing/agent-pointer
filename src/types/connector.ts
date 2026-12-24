@@ -1,0 +1,92 @@
+/**
+ * 连接器（Connector）API 类型。
+ * 对应 Rust `pointer_core::connectors` 的序列化视图。
+ */
+
+export type ConnectorStatus = 'disabled' | 'needs-auth' | 'authorized' | 'enabled'
+
+export interface ConnectorView {
+  connectorId: string
+  /** 市场元数据里的中文展示名；缺失时回退为包 id。 */
+  name: string
+  /** 市场元数据里的中文描述；缺失时为空串。 */
+  description: string
+  /** `mcp-oauth` / `mcp-server-side` / `mcp-stdio-cli` / `cli-only`。 */
+  kind: string
+  /** `oauth` / `server-side` / `cli`。 */
+  authMode: string
+  enabled: boolean
+  status: ConnectorStatus
+  skills: string[]
+  tools: string[]
+  /** 头像文件绝对路径（包内 `avatars/*` / `assets/avatar.png`）；无头像为 null。 */
+  avatar?: string | null
+}
+
+export interface ConnectorAuthorizeStart {
+  connectorId: string
+  authorizeUrl: string
+  state: string
+  /** 端点免 OAuth（initialize 直接成功）：后端已启用，无需打开授权 URL。 */
+  noAuth?: boolean
+}
+
+export type ConnectorCliStatus = 'connected' | 'disconnected' | 'unknown'
+
+export type ConnectorCliActionState = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface ConnectorCliStatusView {
+  status: ConnectorCliStatus
+  versionOk: boolean | null
+  /** CLI 是否已安装可用（版本满足，或无 versionCheck 时安装成功 / 已连接）。 */
+  installed?: boolean
+  /** 后台登录状态。 */
+  authState?: ConnectorCliActionState
+  /** 从登录输出里提取到的授权链接。 */
+  authUrl?: string | null
+  /** 登录流式输出（含 ASCII 二维码）。 */
+  authOutput?: string
+  /** 登录失败原因。 */
+  authError?: string | null
+  /** 后台安装状态。 */
+  installState?: ConnectorCliActionState
+  /** 安装流式输出。 */
+  installOutput?: string
+  /** 安装失败原因。 */
+  installError?: string | null
+}
+
+export interface ConnectorCliActionStarted {
+  started: boolean
+}
+
+export interface ConnectorCliCommandResult {
+  success: boolean
+  exitCode: number
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  /** 失败时的人类可读错误（优先取 CLI JSON 输出的 error.message）。 */
+  message?: string | null
+}
+
+/** 连接器市场中的一个可下载连接器包。 */
+export interface ConnectorMarketItem {
+  slug: string
+  name: string
+  description: string
+  version: string
+  hash: string
+  sizeBytes: number
+  /** `default_on` 表示下载后默认启用。 */
+  activation: string
+  installed: boolean
+  installedVersion: string
+  installedHash: string
+  enabled: boolean
+}
+
+export interface ConnectorMarketCatalog {
+  connectors: ConnectorMarketItem[]
+  catalogHash: string
+}

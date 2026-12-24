@@ -79,6 +79,8 @@ entries! {
     "tools.sessionRead" => "读取会话", "Read chat",
     "tools.webSearch" => "联网搜索", "Web search",
     "tools.webFetch" => "抓取网页", "Fetch page",
+    "tools.toolSearch" => "查找工具", "Search tools",
+    "tools.deferExecute" => "调用延迟工具", "Run deferred tool",
     "tools.mediaUnderstand" => "媒体理解", "Media understanding",
     "tools.imageGenerate" => "生成图片", "Generate image",
     "tools.videoGenerate" => "生成视频", "Generate video",

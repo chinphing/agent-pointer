@@ -155,7 +155,7 @@ Do not pack unrelated work; do not split a tight one-file edit.
 
 Host maps **`goal`** → worker **Assigned task**; **`context`** → **Lead context**.
 
-Write **both in the user's language**: the worker never sees the user's message, and its
+Write **`goal`, `context`, and `title` in the user's language**: the worker never sees the user's message, and its
 reply language follows the **Assigned task** brief — a brief written in another language
 makes the worker answer in that language.
 
@@ -332,7 +332,7 @@ User required a specific path — put it in **`context`**, not **`goal`**:
   Naming **your own** id runs as **`self`** — pass **`self`** directly.
 - **`goal`** (required) — **`What:`** + **`Done when:`**; optional **`Out of scope:`** (≤3 lines, **≤25 words per line**; see **Goal vs context**).
 - **`context`** (optional) — One string; Markdown **`##` blocks** (not JSON). See template above.
-- **`title`** (optional) — Short label for traces.
+- **`title`** (optional) — Short label for traces, in the user's language (same language as the user's message).
 - **`taskId`** (optional) — Reuse only when explicitly continuing the **same logical task**; for new tasks omit it (host assigns a fresh id). Completed results do **not** echo `taskId` back.
 - **`followupInstanceId`** (optional) — `agentInstanceId` of a **finished**
   worker. Same thread continues with its transcript.

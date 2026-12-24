@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onErrorCaptured, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ArrowLeft, Bug, Sparkles, Bot, Cpu, MessageSquare, Clock, Info, Settings, Puzzle, Plug, Gauge, SlidersHorizontal } from 'lucide-vue-next'
+import { ArrowLeft, Bug, Sparkles, Bot, Cpu, MessageSquare, Clock, Info, Settings, Puzzle, Plug, Cable, Gauge, SlidersHorizontal } from 'lucide-vue-next'
 import { useWindowChrome } from '../../composables/useWindowChrome'
 import {
   shouldShowAdminDebugSection,
@@ -26,6 +26,7 @@ import UsageSettingsPanel from './panels/UsageSettingsPanel.vue'
 import SkillsPanel from '../skills/SkillsPanel.vue'
 import PluginsPanel from './panels/PluginsPanel.vue'
 import McpPanel from './panels/McpPanel.vue'
+import ConnectorsPanel from './panels/ConnectorsPanel.vue'
 
 const { t } = useI18n()
 
@@ -89,6 +90,7 @@ const alwaysSectionDefs = [
   { id: 'skills', labelKey: 'settings.sections.skills', descKey: 'settings.sections.skillsDesc', icon: Sparkles },
   { id: 'plugins', labelKey: 'settings.sections.plugins', descKey: 'settings.sections.pluginsDesc', icon: Puzzle },
   { id: 'mcp', labelKey: 'settings.sections.mcp', descKey: 'settings.sections.mcpDesc', icon: Plug },
+  { id: 'connectors', labelKey: 'settings.sections.connectors', descKey: 'settings.sections.connectorsDesc', icon: Cable },
   { id: 'assistant', labelKey: 'settings.sections.assistant', descKey: 'settings.sections.assistantDesc', icon: Bot },
   { id: 'models', labelKey: 'settings.sections.models', descKey: 'settings.sections.modelsDesc', icon: Cpu },
   { id: 'generation', labelKey: 'settings.sections.generation', descKey: 'settings.sections.generationDesc', icon: Settings }
@@ -149,7 +151,7 @@ const sections = computed<SidebarGroup[]>(() => {
 
   const mid: SidebarItem[] = [byId('preferences'), byId('automation')]
   if (canManageChannels.value) mid.push(byId('channels'))
-  mid.push(byId('skills'), byId('plugins'), byId('mcp'))
+  mid.push(byId('skills'), byId('plugins'), byId('mcp'), byId('connectors'))
   groups.push({ items: mid })
 
   const systemItems: SidebarItem[] = []
@@ -285,11 +287,15 @@ onMounted(() => {
             </section>
 
             <section v-else-if="activeSection === 'plugins'" class="min-h-full flex flex-col">
-              <PluginsPanel />
+              <PluginsPanel @summoned="emit('close')" />
             </section>
 
             <section v-else-if="activeSection === 'mcp'" class="min-h-full flex flex-col">
               <McpPanel />
+            </section>
+
+            <section v-else-if="activeSection === 'connectors'" class="min-h-full flex flex-col">
+              <ConnectorsPanel />
             </section>
 
             <section v-else-if="activeSection === 'debug'" class="min-h-full flex flex-col">

@@ -13,9 +13,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Process-wide map: `user_key(uid)` → that user's skill catalog.
+///
+/// `conversation_overlays` holds per-conversation snapshots built at turn start for
+/// session-level summoning (an expert plugin's skills loaded into a fork of the base
+/// catalog). A conversation with no overlay falls back to the user's base catalog.
 #[derive(Default)]
 pub struct SkillRegistryStore {
     inner: RwLock<HashMap<String, Arc<SkillRegistry>>>,
+    conversation_overlays: RwLock<HashMap<String, Arc<SkillRegistry>>>,
 }
 
 impl SkillRegistryStore {
@@ -33,6 +38,43 @@ impl SkillRegistryStore {
         g.entry(key)
             .or_insert_with(|| Arc::new(SkillRegistry::new()))
             .clone()
+    }
+
+    /// Registry for one conversation: the conversation overlay when present, else
+    /// the user's base catalog. `skill_read` resolves through here so a summoned
+    /// expert's skills are readable only inside that conversation.
+    pub fn for_conversation(
+        &self,
+        session_user_id: &str,
+        conversation_id: &str,
+    ) -> Arc<SkillRegistry> {
+        let cid = conversation_id.trim();
+        if !cid.is_empty() {
+            if let Some(overlay) = self.conversation_overlays.read().get(cid).cloned() {
+                return overlay;
+            }
+        }
+        self.for_user(session_user_id)
+    }
+
+    /// Install / replace the overlay for `conversation_id` (turn start rebuilds it).
+    pub fn set_conversation_overlay(&self, conversation_id: &str, registry: Arc<SkillRegistry>) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.conversation_overlays
+            .write()
+            .insert(cid.to_string(), registry);
+    }
+
+    /// Drop the overlay for `conversation_id` (no expert summoned this turn).
+    pub fn clear_conversation_overlay(&self, conversation_id: &str) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.conversation_overlays.write().remove(cid);
     }
 }
 
@@ -57,6 +99,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         }
     }
 
@@ -106,5 +149,41 @@ mod tests {
             b.get("only-b").unwrap().source.as_deref(),
             Some("/guest/bob/skill")
         );
+    }
+
+    #[test]
+    fn conversation_overlay_is_scoped_to_one_conversation() {
+        let store = SkillRegistryStore::new();
+        let base = store.for_user("alice");
+        base.register(sample("base-skill", "/host/alice/base"));
+        let overlay = Arc::new(base.fork());
+        overlay.register(sample("expert-skill", "/host/alice/expert"));
+        store.set_conversation_overlay("conv-1", overlay);
+
+        let summoned = store.for_conversation("alice", "conv-1");
+        assert!(summoned.get("expert-skill").is_some());
+        assert!(summoned.get("base-skill").is_some());
+
+        let other = store.for_conversation("alice", "conv-2");
+        assert!(other.get("expert-skill").is_none());
+        assert!(other.get("base-skill").is_some());
+        // 基表没被 overlay 污染。
+        assert!(base.get("expert-skill").is_none());
+    }
+
+    #[test]
+    fn clearing_overlay_falls_back_to_user_registry() {
+        let store = SkillRegistryStore::new();
+        let base = store.for_user("alice");
+        base.register(sample("base-skill", "/host/alice/base"));
+        let overlay = Arc::new(base.fork());
+        overlay.register(sample("expert-skill", "/host/alice/expert"));
+        store.set_conversation_overlay("conv-1", overlay);
+        assert!(store.for_conversation("alice", "conv-1").get("expert-skill").is_some());
+
+        store.clear_conversation_overlay("conv-1");
+        let reg = store.for_conversation("alice", "conv-1");
+        assert!(reg.get("expert-skill").is_none());
+        assert!(reg.get("base-skill").is_some());
     }
 }

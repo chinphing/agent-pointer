@@ -1,0 +1,352 @@
+// @vitest-environment node
+//
+// 连接器面板的结构约束：设置页必须挂上 connectors 分区，面板必须同时覆盖
+// 列表 / 启停 / OAuth 授权 / CLI 四个动作面，并带轮询与卸载清理。
+import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+
+const panel = readFileSync(new URL('./ConnectorsPanel.vue', import.meta.url), 'utf8')
+const dialog = readFileSync(new URL('../SettingsDialog.vue', import.meta.url), 'utf8')
+
+describe('ConnectorsPanel wiring', () => {
+  it('SettingsDialog registers the connectors section and renders the panel', () => {
+    expect(dialog).toContain("id: 'connectors'")
+    expect(dialog).toContain("settings.sections.connectors")
+    expect(dialog).toContain("activeSection === 'connectors'")
+    expect(dialog).toContain('<ConnectorsPanel')
+  })
+
+  it('covers list, enable/disable, OAuth authorize and CLI actions', () => {
+    for (const fn of [
+      'listConnectors',
+      'enableConnector',
+      'disableConnector',
+      'authorizeConnector',
+      'connectorCliStatus',
+      'connectorCliInstall',
+      'connectorCliAuth',
+      'connectorCliAuthCancel',
+      'connectorCliInstallCancel'
+    ]) {
+      expect(panel, `missing ${fn}`).toContain(fn)
+    }
+    expect(panel).toContain('openExternalUrl')
+  })
+
+  it('polls at ~2s, caps OAuth wait at 180s, and clears timers on unmount', () => {
+    expect(panel).toContain('POLL_INTERVAL_MS = 2000')
+    expect(panel).toContain('OAUTH_WAIT_MS = 180_000')
+    expect(panel).toContain('onUnmounted')
+    expect(panel).toContain('cancelAllPolls')
+  })
+
+  it('treats server-side connectors as OAuth-connectable', () => {
+    expect(panel).toContain("c.authMode === 'oauth' || c.kind === 'mcp-server-side'")
+  })
+
+  it('renders the built-in pointer-admin connector labels', () => {
+    expect(panel).toContain("'builtin-admin': t('settings.connectors.kindBuiltinAdmin')")
+    expect(panel).toContain("platform: t('settings.connectors.authModePlatform')")
+    expect(panel).toContain("if (c.kind === 'builtin-admin') return t('settings.connectors.typeBuiltin')")
+    const zh = JSON.parse(readFileSync(new URL('../../../locales/zh-CN.json', import.meta.url), 'utf8'))
+    const en = JSON.parse(readFileSync(new URL('../../../locales/en.json', import.meta.url), 'utf8'))
+    for (const locale of [zh, en]) {
+      const connectors = locale.settings.connectors
+      expect(connectors.kindBuiltinAdmin).toBeTruthy()
+      expect(connectors.authModePlatform).toBeTruthy()
+      expect(connectors.typeBuiltin).toBeTruthy()
+    }
+  })
+
+  it('opens the custom connector modal from the header button and dashed card', () => {
+    expect(panel).not.toContain('defineEmits')
+    expect(panel).not.toContain("emit('navigate'")
+    expect(dialog).not.toContain('@navigate=')
+    const customIdx = panel.indexOf("t('settings.connectors.customConnector')")
+    expect(customIdx).toBeGreaterThan(-1)
+    const buttonStart = panel.lastIndexOf('<button', customIdx)
+    const button = panel.slice(buttonStart, panel.indexOf('</button>', buttonStart))
+    expect(button).toContain('@click="openCustomModal"')
+    expect(button).toContain(':title="t(\'settings.connectors.customConnector\')"')
+    expect(button).toContain(':aria-label="t(\'settings.connectors.customConnector\')"')
+    expect(button).not.toContain('@click="refresh"')
+
+    const addIdx = panel.indexOf("t('settings.connectors.addCustomConnector')")
+    expect(addIdx).toBeGreaterThan(-1)
+    const addStart = panel.lastIndexOf('<button', addIdx)
+    const addCard = panel.slice(addStart, panel.indexOf('</button>', addStart))
+    expect(addCard).toContain('@click="openCustomModal"')
+    expect(addCard).not.toContain('@click="refresh"')
+  })
+
+  it('implements the custom connector modal with local import and marketplace tabs', () => {
+    for (const fn of [
+      'openCustomModal',
+      'closeCustomModal',
+      'switchCustomTab',
+      'loadMarketCatalog',
+      'pickLocalDir',
+      'submitLocalImport',
+      'submitMarketInstall',
+      'listConnectorMarket',
+      'installConnectorFromMarket',
+      'importConnectorLocal'
+    ]) {
+      expect(panel, `missing ${fn}`).toContain(fn)
+    }
+    expect(panel).toContain('role="dialog"')
+    expect(panel).toContain('aria-modal="true"')
+    expect(panel).toContain('@tauri-apps/plugin-dialog')
+    expect(panel).toContain("customTab === 'local'")
+    expect(panel).toContain("switchCustomTab('market')")
+    expect(panel).toContain('marketInstalled')
+    expect(panel).toContain('marketDownloadEnable')
+    expect(panel).toContain("item.activation === 'default_on'")
+    expect(panel).toContain('localImportFailed')
+    expect(panel).toContain('marketLoadFailed')
+    expect(panel).toContain('marketInstallFailed')
+    expect(panel).toContain('max-h-[90vh]')
+  })
+
+  it('rescans connector packages before refreshing the list', () => {
+    expect(panel).toContain('rescanConnectors')
+    const start = panel.indexOf('async function refresh()')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('onMounted', start))
+    const rescanIdx = body.indexOf('await rescanConnectors()')
+    const listIdx = body.indexOf('await listConnectors()')
+    expect(rescanIdx, 'refresh 应先调用 rescanConnectors()').toBeGreaterThanOrEqual(0)
+    expect(listIdx, '重扫后应继续拉取连接器列表').toBeGreaterThan(rescanIdx)
+    expect(panel).toContain('settings.connectors.rescanFailed')
+  })
+
+  it('surfaces loading, empty, load failure and version-not-ok states', () => {
+    expect(panel).toContain('settings.connectors.loading')
+    expect(panel).toContain('settings.connectors.empty')
+    expect(panel).toContain('settings.connectors.loadFailed')
+    expect(panel).toContain("st.versionOk === false")
+  })
+
+  it('shows streaming CLI auth URL/output, cancel and install state', () => {
+    expect(panel).toContain('CLI_WAIT_MS = 300_000')
+    expect(panel).toContain("st.authState === 'succeeded'")
+    expect(panel).toContain("st.authState === 'failed'")
+    expect(panel).toContain("st.authState === 'cancelled'")
+    expect(panel).toContain("st.installState === 'succeeded'")
+    expect(panel).toContain("st.installState === 'failed'")
+    expect(panel).toContain('st.authUrl')
+    expect(panel).toContain('authOutput')
+    expect(panel).toContain('st.authError')
+    expect(panel).toContain('installOutput')
+    expect(panel).toContain('st.installError')
+    expect(panel).toContain('cliInstalled')
+    expect(panel).toContain('settings.connectors.cliCancelAuth')
+    expect(panel).toContain('settings.connectors.cliAuthUrl')
+    expect(panel).toContain('settings.connectors.cliAuthFailed')
+    expect(panel).toContain('settings.connectors.cliInstallFailed')
+    expect(panel).toContain('openCliAuthUrl')
+    expect(panel).toContain('openedAuthUrl')
+    // 授权输出用可滚动的 <pre> 展示（ASCII 二维码 / 长输出）。
+    expect(panel).toContain('<pre')
+    expect(panel).toContain('overflow-auto')
+  })
+
+  it('sizes the CLI auth modal and QR area to fit an 85-column ASCII QR', () => {
+    // 弹窗宽度 ≥680px，窄屏下收缩并允许纵向滚动。
+    expect(panel).toContain('w-[680px] max-w-[calc(100vw-32px)] overflow-y-auto')
+    expect(panel).toContain('max-h-[90vh]')
+    // 二维码容器 ≥560px，不再把 85 列的 ASCII 二维码裁掉。
+    expect(panel).toContain('w-full max-w-[560px]')
+    expect(panel).not.toContain('w-[240px]')
+    expect(panel).toContain('max-h-[50vh] overflow-auto whitespace-pre font-mono text-[9px] leading-[10px]')
+  })
+
+  it('cancels running CLI auth and clears its auto-open flag', () => {
+    const start = panel.indexOf('async function cancelCliAuth')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function cancelCliInstall', start))
+    expect(body).toContain('autoOpenAuth.delete(c.connectorId)')
+    expect(body).toContain('cliAutoConnect.delete(c.connectorId)')
+  })
+
+  it('only auto-opens the CLI auth URL after an explicit user-initiated login', () => {
+    // applyCliStatus 的 openExternalUrl 必须受 autoOpenAuth 显式标记保护。
+    const applyStart = panel.indexOf('function applyCliStatus')
+    expect(applyStart).toBeGreaterThanOrEqual(0)
+    const applyBody = panel.slice(applyStart, panel.indexOf('async function fetchCliStatus', applyStart))
+    const gateIdx = applyBody.indexOf('autoOpenAuth.has(id)')
+    expect(gateIdx, 'applyCliStatus 应检查 autoOpenAuth').toBeGreaterThanOrEqual(0)
+    expect(gateIdx).toBeLessThan(applyBody.indexOf('openExternalUrl'))
+
+    // 挂载 / 刷新 / 状态查询 / 轮询恢复路径都不设置自动打开标记。
+    const refreshStart = panel.indexOf('async function refresh()')
+    const refreshBody = panel.slice(refreshStart, panel.indexOf('onMounted', refreshStart))
+    expect(refreshBody).not.toContain('autoOpenAuth')
+
+    const fetchStart = panel.indexOf('async function fetchCliStatus')
+    const fetchBody = panel.slice(fetchStart, panel.indexOf('function cliInstalled', fetchStart))
+    expect(fetchBody).not.toContain('autoOpenAuth')
+
+    // 用户主动点击登录成功后才加标记。
+    const runStart = panel.indexOf('async function runCliAuth')
+    expect(runStart).toBeGreaterThanOrEqual(0)
+    const runBody = panel.slice(runStart, panel.indexOf('async function cancelCliAuth', runStart))
+    const authIdx = runBody.indexOf('await connectorCliAuth(c.connectorId)')
+    expect(authIdx).toBeGreaterThanOrEqual(0)
+    expect(runBody.indexOf('autoOpenAuth.add(c.connectorId)')).toBeGreaterThan(authIdx)
+
+    // 取消登录时清理标记。
+    const cancelStart = panel.indexOf('async function cancelCliAuth')
+    const cancelBody = panel.slice(cancelStart, panel.indexOf('async function cancelCliInstall', cancelStart))
+    expect(cancelBody).toContain('autoOpenAuth.delete(c.connectorId)')
+  })
+
+  it('exposes only one connect action per connector (connect / connecting / connected)', () => {
+    // 卡片按钮只有三种状态。
+    expect(panel).toContain("type CardActionKey = 'connect' | 'connecting' | 'connected'")
+    const cardKeyStart = panel.indexOf('function cardActionKey')
+    const cardKeyBody = panel.slice(cardKeyStart, panel.indexOf('function cardActionLabel', cardKeyStart))
+    expect(cardKeyBody).toContain('isConnected(c)')
+    expect(cardKeyBody).toContain('isConnecting(c)')
+    expect(cardKeyBody).not.toContain('oauth-authorize')
+    expect(cardKeyBody).not.toContain('cli-install')
+    expect(cardKeyBody).not.toContain('cli-auth')
+
+    // 文案：连接 / 连接中… / 已连接 / 断开连接 / 未连接。
+    for (const key of ['connect', 'connecting', 'disconnect', 'statusConnected', 'statusNotConnected']) {
+      expect(panel, `missing locale key ${key}`).toContain(`settings.connectors.${key}`)
+    }
+    for (const fn of ['connectConnector', 'cancelConnect', 'disconnectConnector', 'primaryActionLabel', 'onPrimaryAction']) {
+      expect(panel, `missing ${fn}`).toContain(fn)
+    }
+
+    // 不再出现独立的授权 / 启用 / 安装 / 登录 / 退出登录 / 状态按钮文案。
+    for (const key of [
+      'authorize',
+      'authorized',
+      'enable',
+      'disable',
+      'cliStatus',
+      'cliInstall',
+      'cliAuth',
+      'cliLogout',
+      'cliInstalled',
+      'oauthWaiting'
+    ]) {
+      expect(panel, `should not reference settings.connectors.${key}`).not.toContain(
+        `t('settings.connectors.${key}')`
+      )
+    }
+  })
+
+  it('shows connected / connecting / not connected in the detail badge and tabs', () => {
+    expect(panel).toContain('detailStatusLabel')
+    expect(panel).toContain('detailStatusClass')
+    expect(panel).toContain('tabConnected')
+    expect(panel).toContain('tabDisconnected')
+    expect(panel).not.toContain('tabEnabled')
+    expect(panel).not.toContain('tabNeedsAuth')
+    expect(panel).not.toContain("statusFilter.value === 'needs-auth'")
+    expect(panel).toContain("statusFilter.value === 'connected'")
+    expect(panel).toContain("statusFilter.value === 'disconnected'")
+    const badgeStart = panel.indexOf('function detailStatusLabel')
+    const badgeBody = panel.slice(badgeStart, panel.indexOf('function errText', badgeStart))
+    expect(badgeBody).toContain('statusConnected')
+    expect(badgeBody).toContain('statusNotConnected')
+    expect(badgeBody).toContain('connecting')
+  })
+
+  it('derives connected / connecting state from enabled + credentials + CLI status', () => {
+    const connStart = panel.indexOf('function isConnected')
+    expect(connStart).toBeGreaterThanOrEqual(0)
+    const connBody = panel.slice(connStart, panel.indexOf('function detailStatusLabel', connStart))
+    expect(connBody).toContain("cliStatuses[c.connectorId]?.status === 'connected'")
+    expect(connBody).toContain("c.status === 'authorized' || c.status === 'enabled'")
+    expect(connBody).toContain('c.enabled &&')
+
+    const connStart2 = panel.indexOf('function isConnecting')
+    expect(connStart2).toBeGreaterThanOrEqual(0)
+    const connBody2 = panel.slice(connStart2, panel.indexOf('function detailStatusLabel', connStart2))
+    expect(connBody2).toContain('oauthWaiting[c.connectorId]')
+    expect(connBody2).toContain('cliRunning[c.connectorId]')
+    expect(connBody2).toContain("busy[c.connectorId] === 'connect'")
+  })
+
+  it('enables the connector after OAuth authorization succeeds', () => {
+    // 已有 token（authorized 但未启用）：直接启用，不再重新授权。
+    const oauthStart = panel.indexOf('async function connectOAuth')
+    expect(oauthStart).toBeGreaterThanOrEqual(0)
+    const oauthBody = panel.slice(oauthStart, panel.indexOf('function cancelOAuthWait', oauthStart))
+    expect(oauthBody).toContain("c.status === 'authorized' || c.status === 'enabled'")
+    expect(oauthBody).toContain('enableConnectorById')
+    expect(oauthBody).toContain('authorizeConnector')
+
+    // 轮询到 authorized/enabled 后若仍未启用，补一次启用。
+    const pollStart = panel.indexOf('function startOAuthPoll')
+    expect(pollStart).toBeGreaterThanOrEqual(0)
+    const pollBody = panel.slice(pollStart, panel.indexOf('// ---- CLI ----', pollStart))
+    expect(pollBody).toContain("cur.status === 'authorized' || cur.status === 'enabled'")
+    expect(pollBody).toContain('if (cur.enabled)')
+    expect(pollBody).toContain('enableConnectorById(id)')
+    expect(pollBody).toContain('connectSuccess')
+  })
+
+  it('chains CLI install -> auth -> enable from a single connect click', () => {
+    const autoIdx = panel.indexOf('const cliAutoConnect = new Set<string>()')
+    expect(autoIdx).toBeGreaterThanOrEqual(0)
+
+    const connectStart = panel.indexOf('async function connectCli')
+    expect(connectStart).toBeGreaterThanOrEqual(0)
+    const connectBody = panel.slice(connectStart, panel.indexOf('async function runCliInstall', connectStart))
+    expect(connectBody).toContain('cliAutoConnect.add(id)')
+    expect(connectBody).toContain('fetchCliStatus(id, true)')
+    expect(connectBody).toContain("st.status === 'connected'")
+    expect(connectBody).toContain('enableConnectorById(id)')
+    expect(connectBody).toContain('runCliAuth(c)')
+    expect(connectBody).toContain('runCliInstall(c)')
+
+    const pollStart = panel.indexOf('function startCliPoll')
+    const pollBody = panel.slice(pollStart, panel.indexOf('function cliStatusText', pollStart))
+    // 登录成功后自动启用。
+    const authDone = pollBody.indexOf("st.authState === 'succeeded'")
+    expect(authDone).toBeGreaterThanOrEqual(0)
+    const authDoneBody = pollBody.slice(authDone, pollBody.indexOf("st.authState === 'failed'", authDone))
+    expect(authDoneBody).toContain('cliAutoConnect.has(id)')
+    expect(authDoneBody).toContain('enableConnectorById(id)')
+    // 安装完成后自动登录。
+    const installDone = pollBody.indexOf('const done =')
+    expect(installDone).toBeGreaterThanOrEqual(0)
+    const installDoneBody = pollBody.slice(installDone, pollBody.indexOf("st.installState === 'failed'", installDone))
+    expect(installDoneBody).toContain('cliAutoConnect.has(id)')
+    expect(installDoneBody).toContain('runCliAuth(cur)')
+    // 失败 / 取消 / 超时清理串联标记。
+    expect(pollBody).toContain('cliAutoConnect.delete(id)')
+  })
+
+  it('disconnects by disabling the connector and refreshes the view', () => {
+    const start = panel.indexOf('async function disconnectConnector')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function connectConnector', start))
+    expect(body).toContain('disableConnector(c.connectorId)')
+    expect(body).toContain('replaceConnector(updated)')
+    expect(body).toContain('cliAutoConnect.delete(c.connectorId)')
+  })
+
+  it('silently refreshes CLI status when opening the detail dialog', () => {
+    const start = panel.indexOf('function openDetail')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('function closeDetail', start))
+    expect(body).toContain('if (isCli(c)) void fetchCliStatus(c.connectorId, true)')
+  })
+
+  it('renders connector avatars in list, detail and auth modal through connectorAvatarSrc', () => {
+    expect(panel).toContain("import { connectorAvatarSrc } from '../../../lib/summonAvatars'")
+    expect(panel).toContain(':src="connectorAvatarSrc(c.connectorId, c.avatar)"')
+    expect(panel).toContain(
+      ':src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"'
+    )
+    expect(panel).toContain(
+      ':src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"'
+    )
+  })
+})

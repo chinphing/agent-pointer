@@ -75,6 +75,39 @@ export function mediaKindFromFile(
   return 'file'
 }
 
+/** WebView clipboard paste can yield a zero-byte image placeholder. */
+export function isEmptyImageAttachmentFile(
+  file: Pick<File, 'name' | 'size' | 'type'>
+): boolean {
+  return mediaKindFromFile(file) === 'image' && file.size <= 0
+}
+
+export interface PastedImageItem {
+  kind: string
+  type: string
+  getAsFile(): File | null
+}
+
+/** Split pasted image files into usable files and zero-byte placeholders. */
+export function collectPastedImageFiles(items: Iterable<PastedImageItem>): {
+  files: File[]
+  sawEmptyImage: boolean
+} {
+  const files: File[] = []
+  let sawEmptyImage = false
+  for (const item of items) {
+    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
+    const file = item.getAsFile()
+    if (!file) continue
+    if (isEmptyImageAttachmentFile(file)) {
+      sawEmptyImage = true
+      continue
+    }
+    files.push(file)
+  }
+  return { files, sawEmptyImage }
+}
+
 /** Best-effort MIME from filename when desktop path attach skips full-file read. */
 export function mimeTypeFromFileName(fileName: string): string {
   const ext = fileName.split('.').pop()?.toLowerCase() || ''

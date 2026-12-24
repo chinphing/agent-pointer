@@ -1,0 +1,44 @@
+<svg viewBox="0 0 900 540" xmlns="http://www.w3.org/2000/svg" role="img" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">
+  <title>当前基线：只有 agent 选择器，没有专家入口</title>
+  <rect x="0" y="0" width="900" height="540" fill="#FAFAF8"/>
+
+  <rect x="16" y="16" width="868" height="508" rx="14" fill="#FFFFFF" stroke="#D3D1C7"/>
+
+  <!-- sidebar -->
+  <rect x="16" y="16" width="190" height="508" rx="14" fill="#F7F6F2"/>
+  <text x="34" y="46" font-size="13" font-weight="600" fill="#2C2C2A">Pointer</text>
+  <rect x="30" y="62" width="162" height="30" rx="8" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="44" y="82" font-size="12" fill="#2C2C2A">+ 新会话</text>
+  <text x="34" y="122" font-size="11.5" fill="#5F5E5A">今天</text>
+  <text x="34" y="146" font-size="11.5" fill="#888780">帮我审差旅单</text>
+  <text x="34" y="168" font-size="11.5" fill="#888780">整理项目文档</text>
+
+  <!-- main -->
+  <text x="228" y="50" font-size="14" font-weight="600" fill="#2C2C2A">新会话</text>
+  <text x="228" y="70" font-size="11" fill="#888780">未选择专家</text>
+
+  <rect x="228" y="104" width="630" height="270" rx="12" fill="#FAFAF8" stroke="#EDEBE4"/>
+  <text x="543" y="238" text-anchor="middle" font-size="15" fill="#5F5E5A">今天想做什么？</text>
+  <text x="543" y="262" text-anchor="middle" font-size="11.5" fill="#888780">输入消息开始会话</text>
+
+  <!-- composer -->
+  <rect x="228" y="402" width="630" height="92" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="246" y="430" font-size="12" fill="#B4B2A9">输入消息…</text>
+
+  <rect x="244" y="452" width="92" height="28" rx="14" fill="#F1EFE8" stroke="#D3D1C7"/>
+  <text x="290" y="471" text-anchor="middle" font-size="11.5" fill="#2C2C2A">通用 ⌄</text>
+
+  <!-- agent menu -->
+  <rect x="244" y="360" width="150" height="86" rx="8" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="258" y="382" font-size="11" fill="#888780">选择 agent</text>
+  <text x="258" y="404" font-size="12" fill="#2C2C2A">通用</text>
+  <text x="258" y="424" font-size="12" fill="#5F5E5A">编程</text>
+  <text x="258" y="444" font-size="12" fill="#5F5E5A">电脑</text>
+
+  <rect x="376" y="456" width="90" height="28" rx="8" fill="#EDEBE4"/>
+  <text x="421" y="475" text-anchor="middle" font-size="11.5" fill="#888780">发送</text>
+
+  <!-- annotation -->
+  <rect x="632" y="444" width="210" height="34" rx="8" fill="#FFF7E6" stroke="#E0C98A"/>
+  <text x="644" y="466" font-size="11" fill="#6B5316">现状：只有 agent 下拉，没有专家</text>
+</svg>

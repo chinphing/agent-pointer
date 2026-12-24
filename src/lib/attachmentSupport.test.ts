@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { isComposerAttachmentSendable } from './attachmentSupport'
+import {
+  collectPastedImageFiles,
+  isEmptyImageAttachmentFile,
+  isComposerAttachmentSendable
+} from './attachmentSupport'
 
 describe('isComposerAttachmentSendable', () => {
   it('allows a web video after multipart upload', () => {
@@ -66,5 +70,45 @@ describe('isComposerAttachmentSendable', () => {
         storageRelPath: 'conv/a.png'
       })
     ).toBe(true)
+  })
+})
+
+describe('isEmptyImageAttachmentFile', () => {
+  it('flags zero-byte pasted images', () => {
+    expect(
+      isEmptyImageAttachmentFile({ name: 'image.png', type: 'image/png', size: 0 })
+    ).toBe(true)
+  })
+
+  it('keeps non-empty images and zero-byte non-images', () => {
+    expect(
+      isEmptyImageAttachmentFile({ name: 'image.png', type: 'image/png', size: 42 })
+    ).toBe(false)
+    expect(
+      isEmptyImageAttachmentFile({ name: 'empty.txt', type: 'text/plain', size: 0 })
+    ).toBe(false)
+  })
+})
+
+describe('collectPastedImageFiles', () => {
+  const image = (size: number) =>
+    ({ name: 'image.png', type: 'image/png', size }) as File
+
+  it('drops a zero-byte clipboard image placeholder', () => {
+    const result = collectPastedImageFiles([
+      { kind: 'file', type: 'image/png', getAsFile: () => image(0) }
+    ])
+    expect(result.files).toEqual([])
+    expect(result.sawEmptyImage).toBe(true)
+  })
+
+  it('keeps a readable pasted image and ignores non-image items', () => {
+    const readable = image(42)
+    const result = collectPastedImageFiles([
+      { kind: 'string', type: 'text/plain', getAsFile: () => null },
+      { kind: 'file', type: 'image/png', getAsFile: () => readable }
+    ])
+    expect(result.files).toEqual([readable])
+    expect(result.sawEmptyImage).toBe(false)
   })
 })

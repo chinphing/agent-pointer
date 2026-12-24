@@ -1,11 +1,11 @@
 # 企业控制面（管理端）设计
 
-状态：设计稿，未实现。M0 待开工。
-仓库：agent-pointer。产物：`pointer-server` + 同一套 Web 界面。
+状态：已实现（M0–M2 已落地；后续补充了计费/钱包、应用更新、会话查看等能力，见 §13.2）。MCP 尚未接入下发通道。
+仓库：agent-pointer。产物：`pointer-admin`（独立进程）+ 独立前端 `admin/web`。
 
-本文是企业自建控制面的设计方案，不是用户教程。
-「管理端」= 企业管理员使用的后台；「员工端」= 员工使用的 Pointer 界面。
-管理端与员工端**同一个进程、同一份前端**，靠权限与路径区分。
+本文是企业自建控制面的设计与实现记录，不是用户教程。
+「管理端」= 企业管理员使用的后台（`pointer-admin`）；「员工端」= 员工使用的 Pointer 界面（桌面客户端 / `pointer-server`）。
+控制面与员工端是**两个进程、两份前端**；`pointer-server` 与桌面客户端都是控制面的 OAuth 客户端，靠 OAuth 与权限区分。
 
 ## 1. 背景与决策记录
 
@@ -114,7 +114,7 @@ action 取值：`read` / `write` / `publish` / `delete` / `reveal`。
 
 - `PlatformLoginCredentials`（`pointer-contract/src/credentials.rs`）里没有 mcp 字段
 - `admin/src/credentials.rs` 只组装 provider / model / tier，没有读 `kind='mcp'`
-- `admin/src/oauth/partner.rs` 只有 skills / plugins 的 `list-packages` 与 `download-package`
+- `admin/src/oauth/partner.rs` 只有 skills / plugins / connectors 的 `list-packages` 与 `download-package`
 
 技能和插件是通的（客户端 `skills/org_sync.rs` 会去拉），MCP 不通。所以界面上
 留一个 MCP 页签等于让管理员配一个客户端永远收不到的东西 —— 先隐藏，等确定
@@ -397,7 +397,7 @@ M2 需要「不同部门不同档位」时，改成多条 + `resource_grants`，
 档位改动同样参与 `model_catalog_hash`，员工下一轮对话生效。
 
 技能下发复用同一模式（M1）：`resources` 的 `skill` 行 + `dir_hash` + `library`
-（`org` 默认 / `user`）→ 员工端拉取 zip →
+（`user` 默认 / `org`）→ 员工端拉取 zip →
 `library=org` 写入 `{app_data}/org-skills/`（Docker `:ro` 叠挂 guest `skills/org`；
 Local 物化到用户树）→ provenance `Org`；
 `library=user` 写入 `{app_data}/user-skills-dist/` 再物化到 `skills/user`
@@ -455,7 +455,7 @@ Local 物化到用户树）→ provenance `Org`；
 | 语言 | zh + en，`localeParity.test.ts` 强制同键 | zh + en，`locales/localeParity.test.ts` 强制同键 |
 | 主题 | `src/styles/globals.css` | 取值与客户端 token 对齐（zinc 灰阶 + `#0071EB`），见 `admin-mockups/` |
 | 路由 | 无 router，两态 | vue-router hash 路由（刷新任意页不 404） |
-| 页面 | 聊天 / 设置 | 概览 / 成员 / 角色 / 资源 / 用量 / 审计（6 页，档位映射是资源页的一个页签） |
+| 页面 | 聊天 / 设置 | 控制面板 9 页：概览 / 成员 / 角色 / 资源 / 应用更新 / 用量 / 计费 / 会话 / 审计；个人中心 4 页：我的账户 / 账单 / 消费明细 / 设置；另有登录 / 下载 / 无权限 / 404 |
 
 界面线框图在 [`admin-mockups/`](admin-mockups/)（9 张，含登录、概览、资源、角色权限、
 详情抽屉、授权浮层、新建模型服务、档位映射）。**改界面先看图，别自己发挥。**
@@ -498,7 +498,7 @@ M0 之所以多了 4–6 人日：**OAuth + partner 七端点必须一起做**�
 
 ## 11. 明确不做
 
-- 不继承 `pointer-official` 的代码、表与店铺/计费/云主机逻辑；
+- 不继承 `pointer-official` 的代码、表与店铺/云主机逻辑（计费与钱包已在 `admin/src/billing.rs` 内独立实现）；
 - 不做员工自注册、部门树、审批流、组织架构同步；
 - 不做租户切换界面与租户管理页（表与字段保留）；
 - 不做细粒度数据权限（行级、字段级）；
@@ -525,7 +525,7 @@ agent-pointer/
 │   │   ├── main.rs              读配置 → open db → 种子 → 起 axum :8788
 │   │   ├── config.rs            POINTER_ADMIN_*
 │   │   ├── state.rs             AppState（store + config；进程内无跨请求状态）
-│   │   ├── db.rs / schema.rs    连接、迁移（v1→v3）、CREATE TABLE
+│   │   ├── db.rs / schema.rs    连接、建表与迁移（当前 SCHEMA_VERSION = 18）
 │   │   ├── password.rs          argon2id
 │   │   ├── crypto.rs            AES-256-GCM + HKDF(machine_uid)
 │   │   ├── users / sessions / rbac / resources / grants
@@ -616,14 +616,14 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 测试：领域单测就近写在各自 `.rs` 的 `#[cfg(test)]`；端到端用 `admin/scripts/smoke.sh`
 （真起进程、真发 HTTP、真换凭证）。
 
-## 13.2 M0 实现进度（2026-11-07）
+## 13.2 实现进度（2026-12-21 更新）
 
 已落地并可运行（`cargo run -p pointer-admin`）：
 
 | 能力 | 状态 | 入口 |
 | --- | --- | --- |
 | 账号 / 登录 / 会话 | 完成 | `POST /api/admin/auth/login`、`/api/admin/me` |
-| RBAC（4 内置角色、25 权限） | 完成 | `GET /api/admin/roles`、`/api/admin/permissions` |
+| RBAC（4 内置角色、28 权限） | 完成 | `GET /api/admin/roles`、`/api/admin/permissions` |
 | 成员管理 + CSV 导入 | 完成 | `/api/admin/users*`、`POST /api/admin/users/import` |
 | 统一资源（6 类）+ 授权 | 完成 | `/api/admin/resources*` |
 | 密钥查看（单独权限 + 审计） | 完成 | `POST /api/admin/resources/:id/reveal` |
@@ -631,13 +631,19 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 | OAuth 七端点 | 完成 | `/oauth/authorize`、`/auth/app/token`、`/auth/partner/*` |
 | 用量上报 + 配额（warn/block） | 完成 | `POST /auth/partner/token-usage`、`/api/admin/usage*` |
 | 审计流水 | 完成 | `GET /api/admin/audit` |
-| 前端工程 `admin/web/` | **完成**（6 页，hash 路由，产物由进程托管） | `npm run build` → `admin/web/dist` |
+| 计费与钱包 | 完成：模型单价（基准价 × 倍率，按元/百万 token 展示）、新用户默认赠送 10 元、赠送/充值/扣费流水；**未配单价的模型不下发** | `admin/src/billing.rs`、`/api/admin/model-prices*`、`/api/admin/users/:id/wallet*` |
+| 应用更新 | 完成：更新包与安装包上传/发布、`/api/updates/latest` 更新清单、公开下载页 | `admin/src/releases.rs`、`/api/admin/releases*` |
+| 会话查看 | 完成：客户端按轮上报会话快照，按会话 / 线程 / 轮次查看（单独 `conversation:read`） | `admin/src/conversations.rs` |
+| 首页 / 下载 / 法律声明 | 完成 | `admin/src/home.rs`、`admin/src/legal.rs` |
+| 前端工程 `admin/web/` | **完成**（控制面板 9 页 + 个人中心 4 页，hash 路由，产物由进程托管） | `npm run build` → `admin/web/dist` |
 | 技能 zip 版本下发（控制面侧） | **完成**：上传/发布/下载 + 路径穿越校验 | `POST /api/admin/resources/:id/versions`、`GET /auth/partner/skills` |
 | 技能 zip 版本下发（客户端侧） | **完成**：`library=org` → `{app_data}/org-skills`（容器 `:ro` / Local 物化）；`library=user` → `user-skills-dist` → `skills/user` | `crates/pointer-core/src/skills/org_sync.rs` |
 | 按角色下发档位 | **完成**：多条档位映射按「用户直授 > 角色 > 全员」取一条 | `admin/src/credentials.rs` |
 | 配额拦截 | **完成**：`over_action=block` 超限 → `token_quota_exhausted=true`，客户端 `ensure_llm_allowed` 已有 gate | `admin/src/oauth/partner.rs` |
 | 插件包下发（控制面侧） | **完成**：插件资源可传版本 + `GET /auth/partner/plugins` | `admin/src/oauth/partner.rs` |
 | 插件包下发（客户端侧） | **完成**：cache `{app_data}/org-plugins` → 物化 `home/.../plugins/org`（按 `pluginId`），只下发不激活 | `crates/pointer-core/src/skills/org_sync.rs` |
+| 连接器包下发（控制面侧） | **完成**：`kind=connector` 资源可传版本 + `GET /auth/partner/connectors`，zip 根目录需含 `mcp.json` 或 `cli.json` | `admin/src/versions.rs`、`admin/src/oauth/partner.rs` |
+| 连接器包下发（客户端侧） | **完成**：下载安装到 `{app_data}/connectors-marketplace/connectors/<slug>/`，写 `connector.json` 并重扫；`default_on` 自动启用 | `crates/pointer-core/src/connectors/market.rs` |
 
 已知取舍：
 
@@ -661,8 +667,8 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 - 技能另有「落盘库」字段（JSON 字段 `library`；库列 `skill_library`，schema v17 建列、v18 改名）：
   | `library` | 语义 |
   | --- | --- |
-  | `org`（默认） | 企业共享只读桶（容器叠挂 / Local 物化到 `skills/org`） |
-  | `user` | 下发到员工可写个人库 `skills/user` |
+  | `user`（默认） | 下发到员工可写个人库 `skills/user` |
+  | `org` | 企业共享只读桶（容器叠挂 / Local 物化到 `skills/org`） |
   客户端落地：`sync` 写 `.org_policy.json`（`defaultOn` 列表），`manifest_to_skill` 标记
   `defaultEnabled`，`resolve_skill_ids` 在**没有 override** 时把默认启用项补进列表；
   前端 `agentDefaultSkillIds` 用同一规则，保证界面与运行时一致。
@@ -685,8 +691,8 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
   的既有流程。理由：插件带工具、hooks、MCP，「下发即激活」等于把执行能力直接塞给客户端。
 - **插件资源必须带 `pluginId`**（payload 里 `pluginId` / `plugin_id` 均可）。缺了客户端直接拒绝下发，
   因为 `import_plugin_zip` 按插件自身 id 建目录，slug 对不上就无法判断目录归属、也无法安全覆盖/删除。
-- 桌面端按公共客户端处理（无 client_secret，靠 PKCE）；server 是机密客户端。
-- 余额恒为 `0.00`：控制面不接计费，`token_quota_exhausted` 由配额推导。
+- 桌面端与 server 都按公共客户端处理（无 client_secret，靠 PKCE）；差别在回跳地址规则（桌面端 loopback 任意端口，server 按 `POINTER_ADMIN_SERVER_REDIRECT` 白名单）。
+- `token_quota_exhausted` 由「钱包余额 ≤ 0 或配额拦截」推导；余额与用量响应同时带目录哈希，客户端按哈希刷新模型目录。
 - `parentId` 之外的资源字段暂不支持修改（`kind`/`slug` 建后不可变）。
 - PG / MySQL 已在真实实例上验证通过（PostgreSQL 16.15 / MySQL 9.3.0，见 13.1）。
 

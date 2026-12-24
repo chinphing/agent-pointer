@@ -15,7 +15,7 @@ use sqlx::{Any, Row};
 use crate::db::{now_ts, AdminStore, Backend};
 use crate::rbac;
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 20;
 pub const DEFAULT_TENANT: &str = "default";
 
 const DDL_V1: &[&str] = &[
@@ -354,12 +354,35 @@ const DDL_V15: &[&str] = &[
 /// 每次上报都带同一个值，所以先到后到、重试、丢包都不会影响判定。
 ///
 /// 产品决定不做历史兼容，旧表直接丢弃。
-/// v17：技能「落盘库」——`org`（共享只读，默认）/ `user`（员工可写个人库）。
+/// v17：技能「落盘库」——`user`（员工可写个人库，新建默认）/ `org`（共享只读）。
+///
+/// 列默认值保持 `org`：v16 老库补列时不能改动已有行的落盘库；
+/// 新建技能由 `resources::create` 显式写入 `user`。
 ///
 /// 列名不能用 `library`：MySQL 9 把它列进 `information_schema.KEYWORDS`
 /// （`RESERVED = 1`），`ADD COLUMN library …` 直接报 1064 语法错误。
 const DDL_V17: &[&str] = &[
     "ALTER TABLE resources ADD COLUMN skill_library VARCHAR(16) NOT NULL DEFAULT 'org'",
+];
+
+/// v19：API 令牌（控制台之外的脚本 / CI 用 Bearer 调发布接口）。
+///
+/// 库里只存 sha256(明文) 与可辨认的前缀，明文只在创建时返回一次。
+const DDL_V19: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS api_tokens (
+        id           VARCHAR(64) PRIMARY KEY,
+        tenant_id    VARCHAR(64) NOT NULL DEFAULT 'default',
+        user_id      VARCHAR(64) NOT NULL,
+        name         VARCHAR(128) NOT NULL,
+        token_prefix VARCHAR(32) NOT NULL DEFAULT '',
+        token_hash   VARCHAR(64) NOT NULL,
+        scopes       TEXT$1024 NOT NULL DEFAULT '[]',
+        created_at   BIGINT NOT NULL,
+        expires_at   BIGINT,
+        last_used_at BIGINT,
+        CONSTRAINT uq_api_tokens_hash UNIQUE (token_hash),
+        CONSTRAINT fk_api_tokens_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )",
 ];
 
 const DDL_V16: &[&str] = &[
@@ -664,6 +687,31 @@ pub async fn migrate(store: &AdminStore) -> Result<()> {
         write_version(store, 18).await?;
     }
 
+    if read_version(store).await? < 19 {
+        for stmt in DDL_V19 {
+            store
+                .exec(&adapt(stmt, store.backend))
+                .await
+                .with_context(|| format!("apply admin schema v19: {}", first_line(stmt)))?;
+        }
+        write_version(store, 19).await?;
+    }
+
+    if read_version(store).await? < 20 {
+        // v20：`skill_library` 泛化成 `resource_scope`——连接器也要按 org/user 落桶，
+        // 列名不该再带「技能」语义。仍然避开 `library`（MySQL 9 保留字）。
+        //
+        // 按「列是否存在」判定，不吞异常：v17/v18 之后所有库都有 `skill_library`；
+        // 若已经是 `resource_scope`（例如迁移中途失败后重跑），跳过改名。
+        if column_exists(store, "resources", "skill_library").await? {
+            store
+                .exec("ALTER TABLE resources RENAME COLUMN skill_library TO resource_scope")
+                .await
+                .context("apply admin schema v20: rename resources.skill_library -> resource_scope")?;
+        }
+        write_version(store, 20).await?;
+    }
+
     // 私有仓的迁移段：版本号从 9000 起，与开源仓的 1..n 互不干扰。
     migrate_ext(store).await?;
 
@@ -852,7 +900,7 @@ mod tests {
 
     /// v17 最初把技能落盘库列命名为 `library`，而它在 MySQL 9 是保留字，
     /// 那条 DDL 从来没在 MySQL 上跑通过。已经升到 v17 的库（SQLite /
-    /// PostgreSQL）要能被 v18 改名，且不丢数据。
+    /// PostgreSQL）要能被 v18 改名、再被 v20 泛化成 `resource_scope`，且不丢数据。
     #[tokio::test]
     async fn v18_renames_legacy_library_column() {
         let store = store().await;
@@ -870,13 +918,13 @@ mod tests {
         )
         .await
         .expect("create skill");
-        crate::resources::set_library(&store, &skill.id, crate::resources::LIBRARY_USER)
+        crate::resources::set_scope(&store, &skill.id, crate::resources::SCOPE_USER)
             .await
-            .expect("set library");
+            .expect("set scope");
 
         // 退回 v17 的样子：列名改回 `library`，版本号写回 17。
         store
-            .exec("ALTER TABLE resources RENAME COLUMN skill_library TO library")
+            .exec("ALTER TABLE resources RENAME COLUMN resource_scope TO library")
             .await
             .expect("simulate v17 column");
         store
@@ -894,19 +942,99 @@ mod tests {
             "旧列名应当已经被改掉"
         );
         assert!(
-            column_exists(&store, "resources", "skill_library")
+            column_exists(&store, "resources", "resource_scope")
                 .await
                 .expect("check new column"),
-            "新列名应当存在"
+            "泛化后的列名应当存在"
         );
         let reloaded = crate::resources::get(&store, &skill.id)
             .await
             .expect("get")
             .expect("row");
         assert_eq!(
-            reloaded.skill_library,
-            crate::resources::LIBRARY_USER,
+            reloaded.scope,
+            crate::resources::SCOPE_USER,
             "改名后取值不变"
+        );
+    }
+
+    /// v20：已经到 v19 的库（列名 `skill_library`）改名为 `resource_scope`，
+    /// 取值不丢；连接器旧行的默认值 `org` 保持不变。
+    #[tokio::test]
+    async fn v20_generalizes_skill_library_to_resource_scope() {
+        let store = store().await;
+        let skill = crate::resources::create(
+            &store,
+            DEFAULT_TENANT,
+            crate::resources::KIND_SKILL,
+            "v20-skill",
+            "技能",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("create skill");
+        crate::resources::set_scope(&store, &skill.id, crate::resources::SCOPE_ORG)
+            .await
+            .expect("set org");
+        let connector = crate::resources::create(
+            &store,
+            DEFAULT_TENANT,
+            crate::resources::KIND_CONNECTOR,
+            "v20-connector",
+            "连接器",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("create connector");
+
+        // 退回 v19 的样子：列名改回 `skill_library`，版本号写回 19。
+        store
+            .exec("ALTER TABLE resources RENAME COLUMN resource_scope TO skill_library")
+            .await
+            .expect("simulate v19 column");
+        store
+            .exec("UPDATE meta SET meta_value = '19' WHERE meta_key = 'schema_version'")
+            .await
+            .expect("simulate v19 version");
+
+        migrate(&store).await.expect("v19 -> latest");
+
+        assert_eq!(read_version(&store).await.expect("version"), SCHEMA_VERSION);
+        assert!(
+            !column_exists(&store, "resources", "skill_library")
+                .await
+                .expect("check old column"),
+            "旧列名应当已经被改掉"
+        );
+        assert!(
+            column_exists(&store, "resources", "resource_scope")
+                .await
+                .expect("check new column"),
+            "新列名应当存在"
+        );
+        let reloaded_skill = crate::resources::get(&store, &skill.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(
+            reloaded_skill.scope,
+            crate::resources::SCOPE_ORG,
+            "改名后取值不变"
+        );
+        let reloaded_connector = crate::resources::get(&store, &connector.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(
+            reloaded_connector.scope,
+            crate::resources::SCOPE_ORG,
+            "连接器旧行按 org 兼容"
         );
     }
 

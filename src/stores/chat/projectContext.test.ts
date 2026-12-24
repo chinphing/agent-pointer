@@ -99,7 +99,7 @@ describe('chat project context flow', () => {
     const hidden = project('hidden', '/workspace/hidden')
     store.projects = [visible]
     loadProject.mockResolvedValueOnce(hidden)
-    const conversation = store.newConversation(hidden.id, '/workspace/stale')
+    const conversation = store.newConversation(hidden.id)
 
     store.openConversation(conversation.id)
     await vi.waitFor(() => expect(store.projectById(hidden.id)).toMatchObject({
@@ -112,6 +112,22 @@ describe('chat project context flow', () => {
     expect(conversation.workspaceRoot).toBe(hidden.workspaceRoot)
     expect(store.projectById(hidden.id)?.lastActivityAt).toBe(conversation.updatedAt)
     expect(store.projects).toEqual([visible])
+  })
+
+  it('does not overwrite a non-empty conversation workspace when the project loads', async () => {
+    const store = useChatStore()
+    const hidden = project('hidden-worktree', '/workspace/hidden')
+    store.projects = []
+    loadProject.mockResolvedValueOnce(hidden)
+    const conversation = store.newConversation(hidden.id, '/workspace/worktree')
+
+    store.openConversation(conversation.id)
+    await vi.waitFor(() => expect(store.projectById(hidden.id)).toMatchObject({
+      id: hidden.id,
+      workspaceRoot: hidden.workspaceRoot
+    }))
+
+    expect(conversation.workspaceRoot).toBe('/workspace/worktree')
   })
 
   it('keeps each new global blank first when the clock does not advance', () => {
@@ -185,6 +201,33 @@ describe('chat project context flow', () => {
     expect(conversation.pendingProjectId).toBeUndefined()
     expect(conversation.workspaceRoot).toBe(fallback.workspaceRoot)
     expect(store.setConversationProject('other')).toBe(false)
+  })
+
+  it('keeps a user-selected directory on first send without binding the default project', async () => {
+    const store = useChatStore()
+    const fallback = project('default', '/workspace/default', true)
+    store.projects = [fallback]
+    const conversation = store.newConversation()
+    store.setConversationWorkspace('/workspace/raw')
+
+    await store.sendUserMessage('hello')
+
+    expect(conversation.projectId).toBeUndefined()
+    expect(conversation.workspaceRoot).toBe('/workspace/raw')
+    expect(sendChat.mock.calls[0]?.[0]).toMatchObject({ workspaceRoot: '/workspace/raw' })
+  })
+
+  it('keeps a worktree workspace on first send', async () => {
+    const store = useChatStore()
+    const selected = project('selected', '/workspace/selected')
+    store.projects = [selected]
+    const conversation = store.newConversation(selected.id, '/workspace/worktree')
+
+    await store.sendUserMessage('hello')
+
+    expect(conversation.projectId).toBe(selected.id)
+    expect(conversation.workspaceRoot).toBe('/workspace/worktree')
+    expect(sendChat.mock.calls[0]?.[0]).toMatchObject({ workspaceRoot: '/workspace/worktree' })
   })
 
   it('does not append or dispatch a first message when binding persistence fails', async () => {

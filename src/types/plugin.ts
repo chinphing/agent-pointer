@@ -11,6 +11,17 @@ export type PluginStatus =
   | 'needs_reauth'
   | 'degraded'
 
+export interface PluginTag {
+  zh: string
+  en: string
+}
+
+export interface PluginSkill {
+  id: string
+  name: string
+  description: string
+}
+
 export interface PluginView {
   pluginId: string
   name: string
@@ -25,6 +36,18 @@ export interface PluginView {
   isEnabled: boolean
   /** 能力单元清单（skills/agents/rules/hooks/mcp_servers/tools(n)）。 */
   capabilities: string[]
+  /** 是否为 WorkBuddy 转换而来的专家插件（未启用时按钮显示「召唤」）。 */
+  isExpert?: boolean
+  /** 专家头像本地绝对路径（`avatars/*.png` 或 `assets/avatar.png`）。 */
+  avatar?: string | null
+  /** 专家领域标签（WorkBuddy 转换包 metadata.tags）。 */
+  tags?: PluginTag[]
+  /** 专家示例问题（WorkBuddy metadata.quickPrompts）。 */
+  quickPrompts?: PluginTag[]
+  /** 专家召唤时默认填入输入框的示例（WorkBuddy metadata.defaultInitPrompt）。 */
+  defaultInitPrompt?: PluginTag | null
+  /** 专家自带技能摘要（只读，按名称排序；不进入常规技能列表）。 */
+  skills?: PluginSkill[]
 }
 
 /** 插件作用域。`server` = 运维投放在 `{app_data}/server-plugins`，只读。 */

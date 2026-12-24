@@ -74,8 +74,7 @@ npm run tauri:build
 # Option B: export for one run (CI / temporary; key names match pointer.local.env.example)
 POINTER_EDITION=managed \
   POINTER_API_BASE=https://pointer-api.example.com \
-  \
-  VITE_  POINTER_DOWNLOAD_URL=https://pointer.example.com/download \
+  POINTER_DOWNLOAD_URL=https://pointer.example.com/download \
   TAURI_SIGNING_PRIVATE_KEY_PATH=~/.tauri/pointer-updater.key \
   npm run tauri:build
 ```
@@ -124,7 +123,7 @@ src-tauri/target/release/bundle/
 
 - The control-plane address reachable (`POINTER_API_BASE`; internal domains for enterprises).
 - The updater private key. When a `.pub` file sits beside it, this build embeds that public key and does not edit `src-tauri/tauri.conf.json`. Without a `.pub`, the build keeps `plugins.updater.pubkey` from the repository, which must match the private key.
-- Release: the installer + updater archive + `.sig` go through the console's client-release flow.
+- Release: the installer + updater archive + `.sig` go through the console's "App updates" page.
 
 ### 3.6 Local quick start
 
@@ -158,17 +157,15 @@ npm run server:build
 
 # Option B: export for one run (CI / temporary; key names match pointer.local.env.example)
 POINTER_EDITION=managed \
-\
-POINTER_API_BASE=https://pointer-api.example.com \
-\
-VITE_npm run server:build
+  POINTER_API_BASE=https://pointer-api.example.com \
+  npm run server:build
 ```
 
 `server:build` = same-origin Vue build (`VITE_WEB_API_BASE` emptied) → `cargo build -p pointer-server --release` → **verify that both halves share the flavour** → zip; on Linux, add a `.deb` when `dpkg-deb` is available. `--package-only` / `--deb-only` skip recompiling but still verify the existing artifacts.
 
 ### 4.2 Required variables
 
-**Build time** (the 3 domains + flavour from the table above; write them into `pointer.local.env` or export them):
+**Build time** (`POINTER_EDITION` + `POINTER_API_BASE`; write them into `pointer.local.env` or export them):
 
 | Variable | Required | Notes |
 | --- | --- | --- |
@@ -181,7 +178,7 @@ VITE_npm run server:build
 | --- | --- |
 | `[pointer].api_base` | Control-plane API (the `POINTER_API_BASE` environment variable wins). Left empty it falls back to the build-time baked value |
 | ~~`[pointer].oauth_client_secret`~~ | **Removed**: platform login is a PKCE public client (`client_id` + `code_verifier`) and needs no shared secret with the control plane. The key is ignored if left in an old config |
-| `[server].public_url` | Browser-reachable root URL; the OAuth callback `{public_url}/api/auth/oauth/callback` must be registered in the control plane's `POINTER_APP_REDIRECT_URIS` |
+| `[server].public_url` | Browser-reachable root URL; the OAuth callback `{public_url}/api/auth/oauth/callback` must be registered in the control plane's `POINTER_ADMIN_SERVER_REDIRECT` |
 | `[deployment].mode` | Leaving it empty is fine: a bound control plane ⇒ `platform` automatically; `platform` can also be written explicitly |
 | `[license]` | **Not needed**: platform mode skips license verification (log `license: skipped (platform deployment mode)`) |
 

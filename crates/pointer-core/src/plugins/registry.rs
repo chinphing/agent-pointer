@@ -16,7 +16,7 @@
 
 use crate::plugins::manifest::{self, PluginManifest};
 use crate::plugins::{
-    discover_plugin_dirs, fingerprint_plugin_files, load_manifest, sha256_hex, PluginScope,
+    discover_plugin_dirs, load_manifest, sha256_hex, PluginScope,
     USER_PLUGINS_DIR_NAME,
 };
 use anyhow::{anyhow, Result};
@@ -67,6 +67,11 @@ impl PluginRecord {
     /// 兼容视图：前端与 Tauri 命令仍读这个布尔，真相来源是 [`Self::scope`]。
     pub fn is_user_level(&self) -> bool {
         self.scope.is_user_level()
+    }
+
+    /// 是否为 WorkBuddy 转换而来的专家插件（manifest metadata 带来源或 `expertType`）。
+    pub fn is_expert(&self) -> bool {
+        is_expert_manifest(&self.manifest)
     }
 }
 
@@ -529,6 +534,23 @@ impl PluginRegistry {
     }
 }
 
+/// 专家领域标签（WorkBuddy 转换包 metadata.tags，中英双版本）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTagView {
+    pub zh: String,
+    pub en: String,
+}
+
+/// 插件自带技能摘要（只读，供专家详情展示；技能正文仍由会话 overlay 按需加载）。
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSkillView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
 /// 插件列表视图（供 server / Tauri / 前端共用，避免双端重复定义与状态映射漂移）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -547,6 +569,19 @@ pub struct PluginView {
     pub is_enabled: bool,
     /// 能力单元清单（如 `skills`、`agents`、`rules`、`hooks`、`mcp_servers`、`tools(2)`）。
     pub capabilities: Vec<String>,
+    /// 是否为 WorkBuddy 转换而来的专家插件（manifest metadata 带来源或 `expertType`）。
+    pub is_expert: bool,
+    /// 插件头像文件（绝对路径）：优先 `avatars/*.png`，其次 `assets/avatar.png`。
+    /// Web 端走 `/api/plugins/:id/avatar`，桌面端用 `convertFileSrc`。
+    pub avatar: Option<String>,
+    /// 专家领域标签（WorkBuddy 转换包 metadata.tags），最多 3 个。
+    pub tags: Vec<PluginTagView>,
+    /// 专家示例问题（WorkBuddy metadata.quickPrompts），最多 6 条。
+    pub quick_prompts: Vec<PluginTagView>,
+    /// 专家召唤时默认填入输入框的示例（WorkBuddy metadata.defaultInitPrompt）。
+    pub default_init_prompt: Option<PluginTagView>,
+    /// 专家自带技能摘要（按名称排序；不进入常规技能注册表）。
+    pub skills: Vec<PluginSkillView>,
 }
 
 impl PluginView {
@@ -570,7 +605,27 @@ impl PluginView {
             is_authorized: record.authorized,
             is_enabled: record.enabled,
             capabilities: capability_summary(&record.manifest),
+            is_expert: is_expert_manifest(&record.manifest),
+            avatar: plugin_avatar_path(&record.dir)
+                .map(|p| p.to_string_lossy().into_owned()),
+            tags: plugin_tags(&record.manifest),
+            quick_prompts: plugin_prompt_list(&record.manifest, "quickPrompts", 6),
+            default_init_prompt: plugin_prompt_list(&record.manifest, "defaultInitPrompt", 1)
+                .into_iter()
+                .next(),
+            skills: Vec::new(),
         }
+    }
+
+    /// 记录视图 + 专家自带技能摘要（由调用方用已绑定的环境读取）。
+    pub fn from_record_with_skills(
+        record: &PluginRecord,
+        degraded: bool,
+        skills: Vec<PluginSkillView>,
+    ) -> Self {
+        let mut view = Self::from_record_with_degraded(record, degraded);
+        view.skills = skills;
+        view
     }
 
     /// 记录视图 + MCP degraded 叠加。
@@ -584,6 +639,165 @@ impl PluginView {
         }
         view
     }
+}
+
+/// 读取专家插件自带技能摘要（只读）。普通插件返回空，避免改变既有全局技能语义。
+///
+/// 路径按 `env` 翻到当前环境一侧；读不到目录 / 单个 SKILL.md 时跳过并记日志，
+/// 不阻塞插件列表与详情打开。
+pub fn plugin_skill_views(
+    record: &PluginRecord,
+    env: &dyn crate::env::Environment,
+) -> Vec<PluginSkillView> {
+    if !record.is_expert() {
+        return Vec::new();
+    }
+    let Some(dir_ref) = &record.manifest.skills else {
+        return Vec::new();
+    };
+    let root = crate::plugins::plugin_dir_in_env(env, record, &dir_ref.path);
+    if !env.exists(&root) {
+        log::warn!(
+            "plugin {}: skills 目录不存在: {}",
+            record.id,
+            root.display()
+        );
+        return Vec::new();
+    }
+    let entries = match env.list_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!(
+                "plugin {}: 读取 skills 目录失败 {}: {err:#}",
+                record.id,
+                root.display()
+            );
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        if !entry.is_dir {
+            continue;
+        }
+        match crate::skills::external::load_skill_from_dir(env, &entry.path) {
+            Ok(def) => out.push(PluginSkillView {
+                id: def.id,
+                name: def.name,
+                description: def.description,
+            }),
+            Err(err) => log::warn!(
+                "plugin {}: skill 摘要加载失败 {}: {err:#}",
+                record.id,
+                entry.path.display()
+            ),
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+/// 插件头像文件：`avatars/` 下按文件名排序的第一张图片；没有则回退
+/// `assets/avatar.png`（部分专家包把头像放在 assets 下）。
+pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let is_image = |p: &std::path::Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg"))
+            .unwrap_or(false)
+    };
+    let avatars = dir.join("avatars");
+    if let Ok(entries) = std::fs::read_dir(&avatars) {
+        let mut files: Vec<_> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && is_image(p))
+            .collect();
+        files.sort();
+        if let Some(first) = files.into_iter().next() {
+            return Some(first);
+        }
+    }
+    let fallback = dir.join("assets").join("avatar.png");
+    fallback.is_file().then_some(fallback)
+}
+
+/// 判断插件是否来自 WorkBuddy 专家包：metadata 带 `source = "workbuddy-expert"`
+/// 或非空 `expertType`。
+/// 解析专家包的领域标签：`metadata.tags` 可能是 JSON 字符串（TOML 转义）或数组，
+/// 元素可能是 `{zh, en}` 或纯字符串。只取前 3 个用于卡片展示。
+fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
+    plugin_prompt_list(manifest, "tags", 3)
+}
+
+fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Value> {
+    let raw = manifest.metadata.as_ref()?.get(key)?;
+    Some(match raw {
+        serde_json::Value::String(s) => {
+            serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+        }
+        other => other.clone(),
+    })
+}
+
+/// 解析 metadata 中的本地化文本列表（`{zh, en}` 对象或纯字符串），最多 `limit` 条。
+fn plugin_prompt_list(
+    manifest: &PluginManifest,
+    key: &str,
+    limit: usize,
+) -> Vec<PluginTagView> {
+    let Some(parsed) = metadata_value(manifest, key) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match &parsed {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(_) => vec![&parsed],
+        _ => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(PluginTagView {
+                zh: s.trim().to_string(),
+                en: s.trim().to_string(),
+            }),
+            serde_json::Value::Object(map) => {
+                let zh = map
+                    .get("zh")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let en = map
+                    .get("en")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if zh.is_empty() && en.is_empty() {
+                    None
+                } else {
+                    Some(PluginTagView {
+                        zh: if zh.is_empty() { en.clone() } else { zh.clone() },
+                        en: if en.is_empty() { zh.clone() } else { en },
+                    })
+                }
+            }
+            _ => None,
+        })
+        .take(limit)
+        .collect()
+}
+
+fn is_expert_manifest(manifest: &PluginManifest) -> bool {
+    let Some(serde_json::Value::Object(meta)) = manifest.metadata.as_ref() else {
+        return false;
+    };
+    if meta.get("source").and_then(|v| v.as_str()) == Some("workbuddy-expert") {
+        return true;
+    }
+    meta.get("expertType")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.trim().is_empty())
 }
 
 /// 汇总 manifest 声明的能力单元（供 UI 展示「插件提供什么」）。
@@ -642,7 +856,8 @@ fn build_record(
         }
     };
     let manifest_hash = sha256_hex(raw.as_bytes());
-    let fingerprint = fingerprint_plugin_files(env, dir).unwrap_or_default();
+    // 插件升级/文件变化不再要求重新授权：列表扫描不做全量文件指纹。
+    let fingerprint = HashMap::new();
     let mut record = PluginRecord {
         id,
         dir: dir.to_path_buf(),
@@ -792,15 +1007,12 @@ fn resolve_flags(record: &PluginRecord, auth: &AuthStore) -> (PluginStatus, bool
     let Some(entry) = auth.plugins.get(&key) else {
         return (PluginStatus::Discovered, false, false);
     };
-    // 哈希留痕：manifest 或任何能力单元文件变化都触发重新授权。
-    let status =
-        if entry.manifest_hash != record.manifest_hash || entry.fingerprint != record.fingerprint {
-            PluginStatus::NeedsReauth
-        } else if entry.enabled {
-            PluginStatus::Enabled
-        } else {
-            PluginStatus::Disabled
-        };
+    // 已授权插件按启用状态展示；文件/版本变化不触发重新授权，正常升级即可。
+    let status = if entry.enabled {
+        PluginStatus::Enabled
+    } else {
+        PluginStatus::Disabled
+    };
     (status, true, entry.enabled)
 }
 
@@ -910,6 +1122,53 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     }
 
     #[test]
+    fn plugin_skill_views_reads_expert_skill_summaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("com.example.expert");
+        fs::create_dir_all(dir.join("skills/demo-skill")).unwrap();
+        fs::write(
+            dir.join("pointer-plugin.toml"),
+            r#"[plugin]
+id = "com.example.expert"
+name = "Expert"
+version = "1.0.0"
+api_version = "v1"
+
+[skills]
+path = "skills/"
+
+[metadata]
+source = "workbuddy-expert"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("skills/demo-skill/SKILL.md"),
+            "---\nname: demo-skill\ndescription: 专家技能描述\n---\n\n正文\n",
+        )
+        .unwrap();
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let skills = plugin_skill_views(&record, crate::env::process_io().as_ref());
+        assert_eq!(
+            skills,
+            vec![PluginSkillView {
+                id: "demo-skill".to_string(),
+                name: "demo-skill".to_string(),
+                description: "专家技能描述".to_string(),
+            }]
+        );
+        let view = PluginView::from_record_with_skills(&record, false, skills);
+        assert_eq!(view.skills.len(), 1);
+        assert_eq!(view.skills[0].id, "demo-skill");
+    }
+
+    #[test]
     fn build_record_rejected_on_bad_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("com.example.bad");
@@ -930,7 +1189,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         assert!(!record.enabled);
         assert_eq!(record.manifest.plugin.name, "Demo");
         assert!(!record.manifest_hash.is_empty());
-        assert!(record.fingerprint.contains_key("skills/hello.md"));
+        assert!(record.fingerprint.is_empty());
     }
 
     /// degraded 叠加只改 `status`，其余字段与 `from_record` 一致；未 degraded 时
@@ -961,6 +1220,29 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     }
 
     #[test]
+    fn plugin_view_marks_expert_from_manifest_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let expert = format!("{VALID}\n[metadata]\nsource = \"workbuddy-expert\"\nexpertType = \"agent\"\n");
+        let dir = write_plugin(tmp.path(), &expert);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        assert!(PluginView::from_record(&record).is_expert);
+
+        let plain = write_plugin(tmp.path(), VALID);
+        let plain_record = build_record(
+            crate::env::process_io().as_ref(),
+            &plain,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        assert!(!PluginView::from_record(&plain_record).is_expert);
+    }
+
+    #[test]
     fn auth_matching_enabled_resolves_enabled() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
@@ -981,7 +1263,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     }
 
     #[test]
-    fn manifest_change_requires_reauth() {
+    fn manifest_change_keeps_enabled() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
         let record = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &AuthStore::default());
@@ -996,10 +1278,10 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
                 enabled_at_ms: Some(1),
             },
         );
-        // 修改能力单元文件 → fingerprint 变化 → NeedsReauth
+        // 修改能力单元文件后仍保持启用，不要求重新授权
         fs::write(dir.join("skills/hello.md"), "# Changed\n").unwrap();
         let changed = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &auth);
-        assert_eq!(changed.status, PluginStatus::NeedsReauth);
+        assert_eq!(changed.status, PluginStatus::Enabled);
     }
 
     #[test]
@@ -1055,12 +1337,12 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
             PluginStatus::Enabled
         );
 
-        // 修改能力单元文件 → 哈希变化 → NeedsReauth
+        // 修改能力单元文件后仍保持启用（正常升级，不要求重新授权）
         fs::write(dir.join("skills/hello.md"), "# Hello changed\n").unwrap();
         reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
             reg.get(&scope(), "com.example.demo").unwrap().status,
-            PluginStatus::NeedsReauth
+            PluginStatus::Enabled
         );
 
         // 重新授权后再次启用
@@ -1252,7 +1534,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         assert_eq!(resolve_flags(&host_record, &auth).0, PluginStatus::Enabled);
         assert_eq!(resolve_flags(&guest_record, &auth).0, PluginStatus::Enabled);
 
-        // 哈希留痕跨视图依然生效：guest 侧内容被改 → 需重新授权。
+        // 内容变化不再要求重新授权，跨视图仍保持启用。
         fs::write(guest_dir.join("skills/hello.md"), "# Changed\n").unwrap();
         let guest_changed = build_record(
             crate::env::process_io().as_ref(),
@@ -1260,7 +1542,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
             PluginScope::User,
             &auth,
         );
-        assert_eq!(guest_changed.status, PluginStatus::NeedsReauth);
+        assert_eq!(guest_changed.status, PluginStatus::Enabled);
     }
 
     /// 旧格式授权（key = 目录路径，宿主视图）必须继续生效：扫描 guest 视图时按

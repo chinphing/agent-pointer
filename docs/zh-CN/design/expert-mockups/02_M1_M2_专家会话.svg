@@ -1,0 +1,57 @@
+<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" role="img" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">
+  <title>M1/M2 专家会话：头部身份、开场建议语与助手展示</title>
+  <rect x="0" y="0" width="900" height="600" fill="#FAFAF8"/>
+
+  <rect x="16" y="16" width="868" height="568" rx="14" fill="#FFFFFF" stroke="#D3D1C7"/>
+
+  <!-- sidebar -->
+  <rect x="16" y="16" width="190" height="568" rx="14" fill="#F7F6F2"/>
+  <text x="34" y="46" font-size="13" font-weight="600" fill="#2C2C2A">Pointer</text>
+  <rect x="30" y="62" width="162" height="30" rx="8" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="44" y="82" font-size="12" fill="#2C2C2A">+ 新会话</text>
+  <rect x="24" y="106" width="174" height="44" rx="8" fill="#E6F1FB"/>
+  <text x="36" y="126" font-size="11.5" font-weight="600" fill="#0C447C">差旅报销会话</text>
+  <text x="36" y="142" font-size="10.5" fill="#185FA5">差旅报销专家</text>
+
+  <!-- header -->
+  <rect x="228" y="34" width="38" height="38" rx="19" fill="#185FA5"/>
+  <text x="247" y="58" text-anchor="middle" font-size="12" fill="#FFFFFF">差</text>
+  <text x="278" y="50" font-size="14" font-weight="600" fill="#2C2C2A">差旅报销专家</text>
+  <text x="278" y="68" font-size="11" fill="#5F5E5A">财务专家 · 专家模式</text>
+  <rect x="702" y="42" width="84" height="26" rx="13" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="744" y="59" text-anchor="middle" font-size="11" fill="#2C2C2A">切换专家</text>
+  <rect x="794" y="42" width="62" height="26" rx="13" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="825" y="59" text-anchor="middle" font-size="11" fill="#5F5E5A">退出</text>
+  <line x1="228" y1="88" x2="856" y2="88" stroke="#EDEBE4"/>
+
+  <!-- starter prompts -->
+  <text x="228" y="116" font-size="11.5" fill="#888780">差旅报销专家可以帮你</text>
+  <rect x="228" y="128" width="206" height="32" rx="16" fill="#E6F1FB"/>
+  <text x="242" y="149" font-size="11.5" fill="#0C447C">帮我审一张差旅报销单</text>
+  <rect x="446" y="128" width="164" height="32" rx="16" fill="#E6F1FB"/>
+  <text x="460" y="149" font-size="11.5" fill="#0C447C">这张发票能报吗？</text>
+  <rect x="622" y="128" width="190" height="32" rx="16" fill="#E6F1FB"/>
+  <text x="636" y="149" font-size="11.5" fill="#0C447C">差旅住宿标准是多少？</text>
+
+  <!-- user message -->
+  <rect x="436" y="186" width="420" height="54" rx="10" fill="#E6F1FB"/>
+  <text x="450" y="219" font-size="12.5" fill="#0C447C">帮我审一下这张差旅单，看看缺什么</text>
+
+  <!-- assistant message -->
+  <rect x="228" y="260" width="38" height="38" rx="19" fill="#185FA5"/>
+  <text x="247" y="284" text-anchor="middle" font-size="12" fill="#FFFFFF">差</text>
+  <text x="278" y="276" font-size="12.5" font-weight="600" fill="#2C2C2A">差旅报销专家</text>
+  <text x="278" y="294" font-size="10.5" fill="#888780">财务专家</text>
+  <rect x="278" y="304" width="520" height="86" rx="10" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="292" y="328" font-size="12" fill="#444441">已按差旅报销规则核对：</text>
+  <text x="292" y="350" font-size="12" fill="#444441">发票 2 张、行程单 1 张；缺住宿凭证，需补充。</text>
+  <text x="292" y="374" font-size="10.5" fill="#888780">本轮已注入技能：trip-reimburse</text>
+
+  <!-- composer -->
+  <rect x="228" y="452" width="628" height="104" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <rect x="244" y="466" width="140" height="26" rx="13" fill="#E6F1FB" stroke="#185FA5"/>
+  <text x="258" y="484" font-size="11" font-weight="600" fill="#0C447C">差旅报销专家 ⌄</text>
+  <text x="244" y="516" font-size="12" fill="#B4B2A9">继续问差旅报销专家…</text>
+  <rect x="792" y="510" width="48" height="28" rx="8" fill="#185FA5"/>
+  <text x="816" y="529" text-anchor="middle" font-size="11.5" fill="#FFFFFF">发送</text>
+</svg>

@@ -173,11 +173,46 @@ function idleJobPushDisplayLine(message: ChatMessage): string {
   return bubble || IDLE_JOB_PUSH_USER_LINE
 }
 
+/**
+ * Scheduler turns prepend a fixed execution hint to the job's own prompt
+ * (`CRON_USER_HINT` in `crates/pointer-core/src/scheduler.rs`). The hint ends
+ * with `]\n\n`; everything after it is what the user actually scheduled.
+ */
+const CRON_FIXED_PROMPT_PREFIX = '[IMPORTANT: You are running as a scheduled cron job.'
+
+export interface CronPromptParts {
+  fixedPrompt: string
+  taskPrompt: string
+}
+
+/**
+ * Split a scheduled-cron user turn into its fixed system hint and the job's own
+ * prompt. Returns `null` for any other message (including legacy persisted cron
+ * rows with no `uiBindings`) so callers keep the normal rendering path.
+ */
+export function splitCronPromptText(content: string | undefined): CronPromptParts | null {
+  const text = (content ?? '').trimStart()
+  if (!text.startsWith(CRON_FIXED_PROMPT_PREFIX)) return null
+  const end = text.indexOf(']\n\n')
+  if (end < 0) return null
+  const fixedPrompt = text.slice(0, end + 1).trim()
+  const taskPrompt = text.slice(end + 3).trim()
+  if (!fixedPrompt) return null
+  return { fixedPrompt, taskPrompt }
+}
+
+export function cronPromptParts(message: ChatMessage): CronPromptParts | null {
+  if (message.role !== 'user') return null
+  return splitCronPromptText(message.content)
+}
+
 /** Hide model injection blocks from the user bubble (ASR under player, path hints, etc.). */
 export function userMessageDisplayContent(message: ChatMessage): string {
   if (message.uiBindings?.hostKind === IDLE_JOB_PUSH_HOST_KIND) {
     return idleJobPushDisplayLine(message)
   }
+  const cron = cronPromptParts(message)
+  if (cron) return cron.taskPrompt
   const bubble = message.uiBindings?.bubbleText?.trim()
   if (bubble) return bubble
   let content = stripSavedAttachmentHints(message.content?.trim() ?? '')

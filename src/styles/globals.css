@@ -14,6 +14,7 @@
     --accent-muted: 211 80% 96%;
     --accent-foreground: 0 0% 100%;
     --composer-bg: 0 0% 100%;
+    --composer-border: 240 6% 84%;
     --hover: 240 5% 93%;
     --code-bg: 240 5% 94%;
     /* Same fill as --shell-chat (chat canvas). */
@@ -48,7 +49,8 @@
     --accent: 211 100% 58%;
     --accent-muted: 211 40% 16%;
     --accent-foreground: 0 0% 100%;
-    --composer-bg: 240 4% 10%;
+    --composer-bg: 240 4% 13%;
+    --composer-border: 240 4% 28%;
     --hover: 240 4% 16%;
     --code-bg: 240 4% 7%;
     /* Same fill as --shell-chat (chat canvas). */
@@ -224,15 +226,16 @@
       hover:bg-hover cursor-pointer transition-colors;
   }
   .composer-agent-trigger {
-    @apply inline-flex items-center gap-1.5 max-w-none px-1.5 py-1 rounded-lg
-      border border-transparent bg-transparent text-[11px] text-foreground
-      hover:bg-hover hover:border-border/70 cursor-pointer transition-colors;
+    @apply inline-flex h-8 items-center gap-1.5 max-w-none px-2 rounded-lg
+      border border-transparent bg-transparent text-[13px] leading-none text-foreground
+      whitespace-nowrap hover:bg-hover hover:border-border/70 cursor-pointer transition-colors;
   }
   .composer-agent-trigger > * {
     pointer-events: none;
   }
   .composer-shell {
-    @apply py-1.5 md:pb-2 md:pt-[18px] border border-border bg-[hsl(var(--composer-bg))];
+    @apply py-1.5 md:pb-2 md:pt-[18px] border bg-[hsl(var(--composer-bg))];
+    border-color: hsl(var(--composer-border));
   }
   /*
    * Footer (and the inline welcome composer) as a layout boundary. The send
@@ -269,6 +272,11 @@
     position: relative;
     min-height: 36px;
   }
+  @media (min-width: 768px) {
+    .composer-textarea-slot {
+      min-height: 52px;
+    }
+  }
   .composer-textarea-slot > .composer-textarea-frame {
     position: absolute;
     top: 0;
@@ -303,7 +311,7 @@
       text-foreground hover:bg-hover cursor-pointer transition-colors;
   }
   .composer-dropdown-item--compact {
-    @apply gap-1.5 px-2 py-1.5 text-[11px];
+    @apply gap-1.5 px-2 py-1.5 text-[12px];
   }
   .composer-dropdown-item > * {
     pointer-events: none;

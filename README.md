@@ -16,7 +16,7 @@ Build and run digital employees on the computer people already use, and keep the
 
 ## Why Pointer
 
-A digital employee has to work inside a real office setup: a license that allows commercial use, a desktop client and a web app, a small footprint, eyes and a mouse on the screen, and one conversation that can keep going.
+A digital employee has to work inside a real office setup: a license that allows commercial use, a stack that can live entirely on your own network, a desktop client and a web app, a small footprint, eyes and a mouse on the screen, and one conversation that can keep going.
 
 <table>
   <thead>
@@ -28,9 +28,13 @@ A digital employee has to work inside a real office setup: a license that allows
   </thead>
   <tbody>
     <tr>
-      <td>Enterprise Feature</td>
-      <td>Open-source agents are mostly a CLI, priced per seat, and each person keeps their own skills</td>
-      <td><strong><a href="LICENSE">Apache 2.0</a></strong>, free to use and free to customize. <strong>A desktop client and a web app, with the same capabilities.</strong> Skills are managed and developed in one place</td>
+      <td rowspan="2">Enterprise Feature</td>
+      <td>Cloud-only, priced per seat; open-source agents are mostly a CLI, with members and skills managed one by one</td>
+      <td><strong>The whole stack runs on your own network</strong>: control plane, desktop client and server — accounts, model keys, skills and conversation data stay in your environment. <strong><a href="LICENSE">Apache 2.0</a></strong>, free to use and free to customize; a self-hosted control plane manages members and roles, the model catalog and keys, skill/plugin distribution, usage quotas and audit; <strong>a desktop client and a web app, with the same capabilities</strong>; skills are managed and developed in one place</td>
+    </tr>
+    <tr>
+      <td>Tools run directly on the host, with no isolation between users</td>
+      <td><strong>Container isolation</strong>: a server deployment can enable a sandbox runtime so each conversation runs commands, files and browser in its own container (2 cores / 4 GB by default, reclaimed after 30 idle minutes); for mutually untrusted users, envd + Cube gives each user a separate kernel</td>
     </tr>
     <tr>
       <td rowspan="3">Resource use</td>
@@ -79,7 +83,7 @@ Pointer is more than a runtime for Skills. It builds the business system, helps 
 | Skills and extensions | [Skills](docs/en/user/skills.md), [plugins](docs/en/user/plugins.md), and user rules; external tools via [MCP](docs/en/user/mcp.md) |
 | Dispatch and triggers | Scheduled tasks, [webhooks](docs/zh-CN/user/webhook.md), and IM inbound events enter chat through one dispatcher |
 | Entry points | Desktop, web, and [Feishu, DingTalk, WeCom, and WeChat](docs/en/user/im-channels.md) |
-| Model access | OpenAI-compatible APIs. Qwen and DeepSeek are built in; Doubao, Kimi, Zhipu, OpenRouter, and others can be added—no single-vendor lock-in |
+| Model access | OpenAI-compatible APIs. Qwen and DeepSeek are built in; Doubao, Kimi, Zhipu, OpenRouter, and others can be added—no single-vendor lock-in. An enterprise control plane can configure models and keys centrally and deliver them per role |
 
 ### What was added for Skill development and testing
 
@@ -164,8 +168,9 @@ Flavour (`POINTER_EDITION`) and runtime form (client / server) matter when you a
 | --- | --- |
 | Run a client locally, or hand a self-built client to colleagues | [standalone × client](docs/en/deploy/README.md#standalone-client) |
 | Stand up a server for your team | [standalone × server](docs/en/deploy/README.md#standalone-server) |
+| Enterprise: deploy the internal control plane (accounts, permissions, models and skills) | [Enterprise internal deployment](docs/en/deploy/enterprise.md) |
 | Enterprise: client bound to your internal control plane | [managed × client](docs/en/deploy/README.md#managed-client) |
-| Enterprise: deploy the control-plane server | [managed × server](docs/en/deploy/README.md#managed-server) |
+| Enterprise: server (model gateway) bound to your internal control plane | [managed × server](docs/en/deploy/README.md#managed-server) |
 
 All four — build command, variables, artifacts, verification, dependencies: [docs/en/deploy/README.md](docs/en/deploy/README.md).
 Platform packaging (Windows / macOS / Linux): [docs/en/deploy/platforms.md](docs/en/deploy/platforms.md).

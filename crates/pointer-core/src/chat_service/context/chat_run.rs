@@ -16,8 +16,6 @@ pub struct ChatRunRequest {
     pub agent_skill_state: crate::models::AgentSkillState,
     pub tool_rounds_used_single_start: u32,
     pub workspace_root: String,
-    /// Frontend override; when `Some(true)` skip inheriting another conversation's workspace.
-    pub workspace_inherit_disabled: Option<bool>,
     pub run_id: String,
     /// Set for dispatcher-driven runs (webhook/cron); `None` for interactive chat.
     pub trigger_source: Option<TriggerSource>,

@@ -1,0 +1,68 @@
+<svg viewBox="0 0 900 620" xmlns="http://www.w3.org/2000/svg" role="img" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">
+  <title>M2 插件 agent 与团队专家：可作会话 lead，也可被委托</title>
+  <rect x="0" y="0" width="900" height="620" fill="#FAFAF8"/>
+
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#2C2C2A">M2：插件里的 agent 与团队专家</text>
+
+  <!-- left plugin card -->
+  <rect x="24" y="54" width="410" height="420" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="44" y="86" font-size="14" font-weight="600" fill="#2C2C2A">docx-plugin</text>
+  <rect x="348" y="68" width="66" height="24" rx="12" fill="#E1F5EE" stroke="#0F6E56"/>
+  <text x="381" y="85" text-anchor="middle" font-size="11" fill="#085041">已启用</text>
+
+  <text x="44" y="116" font-size="11.5" fill="#888780">插件自带技能</text>
+  <rect x="44" y="128" width="370" height="34" rx="8" fill="#F7F6F2"/>
+  <text x="58" y="150" font-size="12" fill="#2C2C2A">tdoc-orchestrator</text>
+  <text x="240" y="150" font-size="11" fill="#888780">编排技能</text>
+
+  <text x="44" y="190" font-size="11.5" fill="#888780">插件自带子智能体</text>
+  <rect x="44" y="202" width="370" height="34" rx="8" fill="#E6F1FB"/>
+  <text x="58" y="224" font-size="12" fill="#0C447C">doc-writer</text>
+  <text x="190" y="224" font-size="11" fill="#185FA5">文档撰写</text>
+  <rect x="350" y="208" width="54" height="22" rx="11" fill="#FFFFFF" stroke="#185FA5"/>
+  <text x="377" y="223" text-anchor="middle" font-size="10.5" fill="#0C447C">可作 lead</text>
+
+  <rect x="44" y="244" width="370" height="34" rx="8" fill="#F7F6F2"/>
+  <text x="58" y="266" font-size="12" fill="#2C2C2A">doc-formatter</text>
+  <text x="190" y="266" font-size="11" fill="#888780">格式整理</text>
+  <rect x="350" y="250" width="54" height="22" rx="11" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="377" y="265" text-anchor="middle" font-size="10.5" fill="#5F5E5A">可委托</text>
+
+  <rect x="44" y="286" width="370" height="34" rx="8" fill="#F7F6F2"/>
+  <text x="58" y="308" font-size="12" fill="#2C2C2A">doc-converter</text>
+  <text x="190" y="308" font-size="11" fill="#888780">格式转换</text>
+  <rect x="350" y="292" width="54" height="22" rx="11" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="377" y="307" text-anchor="middle" font-size="10.5" fill="#5F5E5A">可委托</text>
+
+  <rect x="44" y="340" width="370" height="54" rx="8" fill="#FFF7E6" stroke="#E0C98A"/>
+  <text x="58" y="362" font-size="11.5" fill="#6B5316">插件可声明：</text>
+  <text x="58" y="382" font-size="11.5" fill="#6B5316">默认 lead agent、可被专家绑定、可被 run_subagent 委托</text>
+
+  <text x="44" y="424" font-size="11.5" fill="#888780">插件启用时注册到 AgentRegistry；当前会话仍是 lead，</text>
+  <text x="44" y="444" font-size="11.5" fill="#888780">只有专家绑定或用户选择时才成为会话 lead。</text>
+
+  <!-- right team card -->
+  <rect x="456" y="54" width="420" height="420" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="476" y="86" font-size="14" font-weight="600" fill="#2C2C2A">研发交付团队（专家）</text>
+  <text x="476" y="108" font-size="11.5" fill="#888780">团队型专家：lead + members</text>
+
+  <rect x="476" y="124" width="380" height="58" rx="8" fill="#E1F5EE" stroke="#0F6E56"/>
+  <text x="490" y="148" font-size="12" font-weight="600" fill="#085041">lead：coder</text>
+  <text x="490" y="168" font-size="11" fill="#085041">负责拆任务、派活、汇总结果</text>
+
+  <text x="476" y="210" font-size="11.5" fill="#888780">members（可被 run_subagent 委托）</text>
+  <rect x="476" y="222" width="380" height="34" rx="8" fill="#F7F6F2"/>
+  <text x="490" y="244" font-size="12" fill="#2C2C2A">explore</text>
+  <text x="580" y="244" font-size="11" fill="#888780">代码探索</text>
+  <rect x="476" y="264" width="380" height="34" rx="8" fill="#F7F6F2"/>
+  <text x="490" y="286" font-size="12" fill="#2C2C2A">general</text>
+  <text x="580" y="286" font-size="11" fill="#888780">通用执行</text>
+  <rect x="476" y="306" width="380" height="34" rx="8" fill="#F7F6F2"/>
+  <text x="490" y="328" font-size="12" fill="#2C2C2A">doc-writer</text>
+  <text x="580" y="328" font-size="11" fill="#888780">来自插件 docx-plugin</text>
+
+  <rect x="476" y="360" width="380" height="86" rx="8" fill="#E6F1FB"/>
+  <text x="490" y="384" font-size="11.5" font-weight="600" fill="#0C447C">会话中发生什么</text>
+  <text x="490" y="406" font-size="11.5" fill="#0C447C">1. 会话 lead 切到 coder</text>
+  <text x="490" y="426" font-size="11.5" fill="#0C447C">2. coder 通过 run_subagent 调 explore / doc-writer</text>
+</svg>

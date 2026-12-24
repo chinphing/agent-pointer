@@ -67,10 +67,25 @@ pub struct McpServersDecl {
     pub server: Vec<McpServerDecl>,
 }
 
+/// MCP 工具级策略（`[[mcp_servers.server.tools.<tool>]]` / 连接器 `tools.<tool>`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToolPolicy {
+    /// `prompt` / `approve` / `manual` / `required` / `always` 需要审批；
+    /// `auto` / `never` / `off` 不需要；未知值按 auto 并告警。
+    #[serde(default, alias = "approvalMode", skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    /// `low` / `medium` / `high`；覆盖 annotations 推断。
+    #[serde(default, alias = "riskLevel", skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<String>,
+    /// `false` = 从工具面剔除该工具。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
 /// MCP server 声明 `[[mcp_servers.server]]`（P2 接入；P1 解析校验但不启动）。
 /// `transport=stdio` 时用 `command/args/env` 启动本地进程；
 /// `transport=http`（streamable HTTP）时用 `url` 连接远程服务（客户端场景）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerDecl {
     pub name: String,
     #[serde(default = "default_transport_stdio")]
@@ -87,6 +102,24 @@ pub struct McpServerDecl {
     /// http 传输：附加请求头（如 Authorization: Bearer ...）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
+    /// 工具白名单（MCP 原始工具名；非空时只保留名单内工具）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_tools: Vec<String>,
+    /// 工具黑名单（MCP 原始工具名）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
+    /// server 默认审批模式（per-tool 未指定时使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tools_approval_mode: Option<String>,
+    /// per-tool 策略（MCP 原始工具名 → 策略）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tools: HashMap<String, McpToolPolicy>,
+    /// 工具输出 token 上限（约 4 字符/token，超限截断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_token_limit: Option<usize>,
+    /// tools/call 超时（毫秒）；缺省 60s。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
 }
 
 fn default_transport_stdio() -> String {
@@ -350,6 +383,52 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let exec = m.tools.tool[0].exec.as_ref().unwrap();
         assert_eq!(exec.command, "bin/demo-tool");
         assert_eq!(exec.transport, "sidecar");
+    }
+
+    #[test]
+    fn parses_mcp_tool_filter_policy_and_limits() {
+        let raw = r#"
+[plugin]
+id = "com.example.policy"
+name = "Policy"
+version = "1.0.0"
+api_version = "v1"
+
+[[mcp_servers.server]]
+name = "demo"
+transport = "stdio"
+command = "bin/demo-mcp"
+enabled_tools = ["echo", "write"]
+disabled_tools = ["drop"]
+default_tools_approval_mode = "prompt"
+output_token_limit = 2000
+timeout = 15000
+
+[mcp_servers.server.tools.echo]
+approval_mode = "auto"
+risk_level = "medium"
+enabled = true
+
+[mcp_servers.server.tools.write]
+approval_mode = "prompt"
+risk_level = "high"
+enabled = false
+"#;
+        let m = parse(raw).unwrap();
+        let s = &m.mcp_servers.server[0];
+        assert_eq!(s.enabled_tools, vec!["echo".to_string(), "write".to_string()]);
+        assert_eq!(s.disabled_tools, vec!["drop".to_string()]);
+        assert_eq!(s.default_tools_approval_mode.as_deref(), Some("prompt"));
+        assert_eq!(s.output_token_limit, Some(2000));
+        assert_eq!(s.timeout, Some(15000));
+        let echo = s.tools.get("echo").unwrap();
+        assert_eq!(echo.approval_mode.as_deref(), Some("auto"));
+        assert_eq!(echo.risk_level.as_deref(), Some("medium"));
+        assert_eq!(echo.enabled, Some(true));
+        let write = s.tools.get("write").unwrap();
+        assert_eq!(write.approval_mode.as_deref(), Some("prompt"));
+        assert_eq!(write.risk_level.as_deref(), Some("high"));
+        assert_eq!(write.enabled, Some(false));
     }
 
     #[test]

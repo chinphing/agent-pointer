@@ -59,7 +59,11 @@ pub struct ActiveAgentExecutionState<'a> {
     pub system_prompt: &'a str,
     pub skill_ids: &'a [String],
     pub skill_prompts: &'a [String],
+    /// 本轮模型可见的 allowed 列表（`非 deferred ∪ 已加载 deferred`）。
     pub allowed_tools: &'a [String],
+    /// 完整 allow 列表（含未加载的 deferred）：`ToolSearch` / `DeferExecuteTool`
+    /// 判断内层工具权限与子智能体快照使用。
+    pub full_allowed_tools: &'a [String],
 }
 
 pub struct LeadToolPassConfig<'a> {

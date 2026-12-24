@@ -587,6 +587,16 @@ impl AgentRegistry {
             .insert(agent.def().id.clone(), Arc::new(agent));
     }
 
+    /// 复制一份注册表快照（共享同一批 executor）。
+    ///
+    /// 会话级召唤（专家插件 agent）加载到副本里，不动用户的基表。
+    pub fn fork(&self) -> AgentRegistry {
+        let g = self.inner.read();
+        AgentRegistry {
+            inner: RwLock::new(g.clone()),
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<dyn AgentExecutor>> {
         self.inner.read().get(id.trim()).cloned()
     }
@@ -1338,17 +1348,49 @@ pub fn resolve_tools(
     session_tools: &[String],
     tools: &ToolRegistry,
 ) -> Vec<String> {
+    let available: HashSet<_> = tools.list_defs().into_iter().map(|t| t.name).collect();
+    // 技能 `allowed-tools` 不能把 agent 的基础工具（terminal/file_* 等）删掉：
+    // 市场技能常只声明 MCP 工具，正文仍会调用终端脚本。
+    // policy 为空时沿用 session_tools（别名映射成 Pointer 工具名，保留 Bash(pattern)）。
+    // policy 非空时保留 policy；仅当技能显式给了 `Bash(pattern)` 时收窄 terminal 的命令范围。
+    let skill_entries = crate::tools::skill_allowed_tool_entries(session_tools, &available);
     let mut names = if policy.allow_tools.is_empty() {
-        session_tools.to_vec()
+        crate::tools::map_skill_tool_entries(session_tools)
     } else {
         policy.allow_tools.clone()
     };
+    let terminal_patterns: Vec<String> = skill_entries
+        .iter()
+        .filter_map(|entry| {
+            let (mapped, pattern) = crate::tools::parse_skill_tool_entry(entry);
+            match pattern {
+                Some(pat)
+                    if mapped == "terminal"
+                        && pat.trim() != "*"
+                        && !pat.trim().is_empty() =>
+                {
+                    Some(format!("terminal({})", pat.trim()))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    if !terminal_patterns.is_empty() {
+        names.retain(|n| crate::tools::parse_skill_tool_entry(n).0 != "terminal");
+        names.extend(terminal_patterns);
+    }
     // 全局 MCP 工具默认对所有 agent 可见（用户主动添加的外部服务，注册即生效；
     // 可通过 denyTools 排除）。
     names.extend(tools.global_mcp_tool_names());
+    // 连接器 MCP 工具按当前会话用户过滤（多用户隔离：只暴露该用户启用的连接器工具）。
+    if let Some(uid) = crate::session_user_env::current_identity() {
+        names.extend(tools.connector_tool_names_for(&uid));
+    }
+    // MCP 工具默认是 deferred（不进模型工具列表）；allowlist 里出现 deferred 时
+    // 自动补上 ToolSearch / DeferExecuteTool，让模型能按需加载。
+    crate::tools::ensure_deferred_executor_tools(&mut names, tools);
     names.sort();
     names.dedup();
-    let available: HashSet<_> = tools.list_defs().into_iter().map(|t| t.name).collect();
     let deny: HashSet<_> = policy.deny_tools.iter().cloned().collect();
     names.retain(|name| {
         !deny.contains(name)
@@ -1359,6 +1401,7 @@ pub fn resolve_tools(
     });
     names = crate::tools::expand_family_allow_names(&names, &available);
     crate::tools::normalize_allowed_tool_names(&mut names, &available);
+    crate::tools::strip_unrestricted_terminal_allow(&mut names);
     names
 }
 
@@ -1550,6 +1593,50 @@ mod builtin_agent_tests {
         assert!(
             !names.contains(&"response".to_string()),
             "response must not appear in resolved tool list"
+        );
+    }
+
+    #[test]
+    fn resolve_tools_includes_connector_mcp_tools_by_default() {
+        let _user = crate::session_user_env::SessionUserIdGuard::enter("alice".into());
+        let tools = crate::tools::ToolRegistry::new();
+        let handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
+        tools.register_connector_tool(
+            crate::tools::ToolEntry::new(
+                "mcp__getnote__search_notes",
+                "connector:getnote:mcp:getnote:search_notes",
+                "low",
+                false,
+                "search notes",
+                handler,
+            )
+            .with_plugin_id(crate::connectors::runtime::connector_session_key("getnote")),
+            "alice",
+        );
+        // 默认 agent（allow_tools 为空）与显式白名单都应包含连接器工具。
+        let names = resolve_tools(&AccessPolicy::default(), &[], &tools);
+        assert!(
+            names.contains(&"mcp__getnote__search_notes".to_string()),
+            "连接器工具应默认可见，got: {names:?}"
+        );
+        let policy = AccessPolicy {
+            allow_tools: vec!["terminal".into()],
+            ..Default::default()
+        };
+        let names = resolve_tools(&policy, &[], &tools);
+        assert!(names.contains(&"mcp__getnote__search_notes".to_string()));
+        // mcp_tool_meta 能解析连接器 doc_source。
+        let meta = tools.mcp_tool_meta("mcp__getnote__search_notes").expect("meta");
+        assert_eq!(meta.plugin_id, "getnote");
+        assert_eq!(meta.server, "getnote");
+        assert_eq!(meta.tool, "search_notes");
+        assert_eq!(
+            tools.connector_tool_names_for("alice"),
+            vec!["mcp__getnote__search_notes".to_string()]
+        );
+        assert!(
+            tools.connector_tool_names_for("bob").is_empty(),
+            "B 用户不应看到 A 的连接器工具"
         );
     }
 
@@ -2907,5 +2994,124 @@ mod builtin_agent_tests {
                 "{family:?} 场景不该出现滚动量词"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod skill_allowlist_tests {
+    use super::*;
+
+    fn builtin_registry() -> crate::tools::ToolRegistry {
+        let tools = crate::tools::ToolRegistry::new();
+        let store = std::sync::Arc::new(crate::task_board::TaskBoardStore::new());
+        crate::tools::builtin::register_all(&tools, store);
+        tools
+    }
+
+    #[test]
+    fn resolve_tools_narrows_policy_with_skill_allowed_tools() {
+        let tools = builtin_registry();
+        let policy = AccessPolicy {
+            allow_tools: vec![
+                "terminal".into(),
+                "file_read".into(),
+                "file_write".into(),
+            ],
+            ..Default::default()
+        };
+        let session_tools = vec![
+            "skill_import".into(),
+            "skill_read".into(),
+            "Read".into(),
+            "Bash(browser-use:*)".into(),
+        ];
+        let names = resolve_tools(&policy, &session_tools, &tools);
+        assert!(names.contains(&"file_read".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"terminal(browser-use:*)".to_string()),
+            "Bash(pattern) 约束要保留: {names:?}"
+        );
+        assert!(
+            names.contains(&"file_write".to_string()),
+            "技能 allowed-tools 不能删掉基础工具: {names:?}"
+        );
+        assert!(
+            !names.contains(&"terminal".to_string()),
+            "裸 terminal 会放行任意命令，应被 pattern 条目替换: {names:?}"
+        );
+        // 技能工具绝不追加进 policy。
+        assert!(!names.contains(&"skill_read".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn resolve_tools_keeps_base_tools_when_skill_allowed_tools_are_mcp_only() {
+        let tools = builtin_registry();
+        crate::tools::builtin::register_skill_tools(
+            &tools,
+            std::sync::Arc::new(crate::skills::SkillRegistryStore::new()),
+        );
+        let policy = AccessPolicy {
+            allow_tools: vec![
+                "skill_read".into(),
+                "skill_import".into(),
+                "terminal".into(),
+                "file_read".into(),
+            ],
+            ..Default::default()
+        };
+        let session_tools = vec![
+            "skill_import".into(),
+            "skill_read".into(),
+            "mcp__qcc-company__get_company_profile".into(),
+            "ToolSearch".into(),
+            "DeferExecuteTool".into(),
+        ];
+        let names = resolve_tools(&policy, &session_tools, &tools);
+        assert!(names.contains(&"skill_read".to_string()), "{names:?}");
+        assert!(names.contains(&"skill_import".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"terminal".to_string()),
+            "技能只声明 MCP 工具时不能删掉 terminal: {names:?}"
+        );
+        assert!(names.contains(&"file_read".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn resolve_tools_keeps_policy_when_skill_declares_no_tools() {
+        let tools = builtin_registry();
+        let policy = AccessPolicy {
+            allow_tools: vec!["terminal".into(), "file_read".into()],
+            ..Default::default()
+        };
+        let names = resolve_tools(
+            &policy,
+            &["skill_import".into(), "skill_read".into()],
+            &tools,
+        );
+        assert_eq!(names, vec!["file_read".to_string(), "terminal".to_string()]);
+    }
+
+    #[test]
+    fn resolve_tools_maps_skill_aliases_when_policy_empty() {
+        let tools = builtin_registry();
+        let policy = AccessPolicy::default();
+        let session_tools = vec![
+            "skill_import".into(),
+            "skill_read".into(),
+            "Read".into(),
+            "Bash(browser-use:*)".into(),
+        ];
+        let names = resolve_tools(&policy, &session_tools, &tools);
+        assert!(names.contains(&"file_read".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"terminal(browser-use:*)".to_string()),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"Read".to_string()), "{names:?}");
+        assert!(!names.contains(&"Bash(browser-use:*)".to_string()), "{names:?}");
+        assert!(
+            !names.contains(&"terminal".to_string()),
+            "裸 terminal 不应与 pattern 并存: {names:?}"
+        );
     }
 }

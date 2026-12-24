@@ -68,6 +68,7 @@ const RESOURCE_READ_PERMS = [
   'model:read',
   'skill:read',
   'plugin:read',
+  'connector:read',
   'mcp:read',
 ]
 
@@ -123,6 +124,13 @@ export const ROUTES: AdminRoute[] = [
     component: () => import('./pages/me/Settings.vue'),
     section: 'account',
     order: 40,
+  },
+  {
+    path: '/me/tokens',
+    titleKey: 'nav.meTokens',
+    component: () => import('./pages/me/Tokens.vue'),
+    section: 'account',
+    order: 50,
   },
   {
     path: '/admin/overview',

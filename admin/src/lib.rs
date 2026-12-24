@@ -35,6 +35,7 @@ pub mod schema;
 pub mod seed;
 pub mod sessions;
 pub mod state;
+pub mod tokens;
 pub mod trace;
 pub mod usage;
 pub mod users;

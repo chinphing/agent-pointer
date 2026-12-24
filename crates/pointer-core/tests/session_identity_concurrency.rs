@@ -115,6 +115,7 @@ fn sample_skill(id: &str, body: &str) -> SkillDef {
         mutable: false,
         plugin_id: None,
         default_enabled: false,
+        ..Default::default()
     }
 }
 

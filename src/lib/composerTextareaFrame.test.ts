@@ -41,7 +41,26 @@ describe('composer textarea frame paint', () => {
     expect(style.textContent).toContain('rgb(4, 5, 6)')
     expect(style.textContent).toContain('background:rgb(7, 8, 9)')
     expect(style.textContent).toContain('padding:3px 12px 8px')
+    expect(style.textContent).toContain('min-height:52px')
     expect(doc.documentElement.style.colorScheme).toBe('dark')
+  })
+
+  it('uses the compact mobile textarea height', () => {
+    const doc = document.implementation.createHTMLDocument('frame')
+    const style = doc.createElement('style')
+    style.id = COMPOSER_TEXTAREA_FRAME_PAINT_ID
+    doc.head.appendChild(style)
+    applyComposerTextareaFramePaint(doc, {
+      color: 'black',
+      placeholderColor: 'gray',
+      backgroundColor: 'white',
+      fontFamily: 'sans-serif',
+      colorScheme: 'light',
+      desktop: false
+    })
+    expect(style.textContent).toContain('padding:8px')
+    expect(style.textContent).toContain('line-height:20px')
+    expect(style.textContent).toContain('min-height:36px')
   })
 
   it('warns once when the paint style is missing', () => {

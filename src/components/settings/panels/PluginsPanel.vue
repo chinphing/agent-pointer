@@ -1,12 +1,22 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+
+const emit = defineEmits<{ (e: 'summoned'): void }>()
 
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { RefreshCw, Plus, Power, Trash2, Upload, FolderOpen, Download, ChevronDown, FileArchive } from 'lucide-vue-next'
+import { RefreshCw, Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal } from 'lucide-vue-next'
+import PanelHeader from '../PanelHeader.vue'
+import PanelGlyph from '../PanelGlyph.vue'
+import PanelSearch from '../PanelSearch.vue'
+import PanelTabs from '../PanelTabs.vue'
 import { isTauriRuntime } from '../../../lib/runtime'
+import { expertAvatarSrc } from '../../../lib/summonAvatars'
+import { localizedPrompt } from '../../../lib/summonCatalog'
+import { showScrollbarWhileScrolling } from '../../../lib/autoHideScrollbar'
 import { useSkillsStore } from '../../../stores/skills'
+import { useChatStore } from '../../../stores/chat'
 import {
   listPlugins,
   listOrgPlugins,
@@ -17,9 +27,10 @@ import {
   importPlugin,
   importPluginZip,
   probeExternalPlugins,
-  importExternalPlugin
+  importExternalPlugin,
+  setConversationSummons
 } from '../../../lib/api'
-import type { PluginView, OrgPluginView, ExternalPluginsProbeResult, ImportReport } from '../../../types/plugin'
+import type { PluginView, PluginTag, OrgPluginView, ExternalPluginsProbeResult, ImportReport } from '../../../types/plugin'
 
 const plugins = ref<PluginView[]>([])
 const loading = ref(false)
@@ -31,13 +42,60 @@ const importing = ref(false)
 const external = ref<ExternalPluginsProbeResult | null>(null)
 const probingExternal = ref(false)
 const skillsStore = useSkillsStore()
+const chat = useChatStore()
 const zipInput = ref<HTMLInputElement | null>(null)
 /** 当前展开详情的插件 id（空 = 全部收起）。 */
 const expandedId = ref('')
+const openMenuId = ref('')
+const q = ref('')
+const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 
 function toggleDetails(id: string) {
-  expandedId.value = expandedId.value === id ? '' : id
+  openMenuId.value = ''
+  expandedId.value = id
 }
+
+function toggleCardMenu(id: string) {
+  openMenuId.value = openMenuId.value === id ? '' : id
+}
+
+/** 会话级召唤：新建会话、写入 expertId，并关闭设置回到对话。 */
+async function summonExpert(p: PluginView, promptOverride?: string) {
+  if (busyId.value) return
+  busyId.value = p.pluginId
+  message.value = ''
+  try {
+    const conv = chat.newConversation()
+    await setConversationSummons(conv.id, { expertId: p.pluginId, skillIds: [] })
+    let prompt = (promptOverride ?? localizedPrompt(p.defaultInitPrompt, locale.value)).trim()
+    if (!prompt) prompt = localizedPrompt(p.quickPrompts?.[0], locale.value)
+    if (prompt) chat.composerPrefill = prompt
+    expandedId.value = ''
+    openMenuId.value = ''
+    emit('summoned')
+  } catch (err: unknown) {
+    message.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busyId.value = ''
+  }
+}
+
+const detailPlugin = computed(
+  () => plugins.value.find(p => p.pluginId === expandedId.value) ?? null
+)
+const detailQuickPrompts = computed(() => {
+  const p = detailPlugin.value
+  if (!p) return []
+  return (p.quickPrompts ?? [])
+    .map(item => localizedPrompt(item, locale.value))
+    .filter(Boolean)
+})
+const detailPluginSkills = computed(() => {
+  const p = detailPlugin.value
+  if (!p || !p.isExpert) return []
+  return p.skills ?? []
+})
+
 
 const STATUS_LABEL = computed(() => ({
   discovered: t('settings.plugins.statusDiscovered'),
@@ -49,15 +107,78 @@ const STATUS_LABEL = computed(() => ({
 }))
 
 const enabledCount = computed(() => plugins.value.filter(p => p.isEnabled).length)
+const hasNonExpertPlugins = computed(() => plugins.value.some(p => !p.isExpert))
+
+const statusTabs = computed(() => [
+  { id: 'all', label: t('settings.plugins.tabAll'), count: plugins.value.length },
+  { id: 'enabled', label: t('settings.plugins.tabEnabled'), count: enabledCount.value },
+  { id: 'disabled', label: t('settings.plugins.tabDisabled'), count: plugins.value.length - enabledCount.value }
+])
+
+const filteredPlugins = computed(() => {
+  const keyword = q.value.trim().toLowerCase()
+  return plugins.value.filter(p => {
+    if (statusFilter.value === 'enabled' && !p.isEnabled) return false
+    if (statusFilter.value === 'disabled' && p.isEnabled) return false
+    if (!keyword) return true
+    return `${p.name} ${p.description} ${p.pluginId}`.toLowerCase().includes(keyword)
+  })
+})
+
+function pluginSource(p: PluginView): string {
+  if (p.isUserLevel) return t('settings.plugins.sourceUser')
+  if (p.scope === 'server') return t('settings.plugins.sourceServer')
+  return t('settings.plugins.sourceWorkspace')
+}
+
+function pluginSourceClass(p: PluginView): string {
+  if (p.isUserLevel) return 'bg-hover text-muted'
+  if (p.scope === 'server') return 'bg-hover text-muted'
+  return 'bg-primary/10 text-primary'
+}
+
+function pluginPath(p: PluginView): string {
+  if (p.scope === 'server') return `server-plugins/${p.pluginId}`
+  if (p.isUserLevel) return `~/.pointer/plugins/${p.pluginId}`
+  return `.pointer/plugins/${p.pluginId}`
+}
+
+/** 能力标签用产品文案，不直接暴露 manifest 字段名。 */
+function capabilityLabel(cap: string): string {
+  if (cap === 'skills') return t('settings.plugins.capSkills')
+  if (cap === 'agents') return t('settings.plugins.capAgents')
+  if (cap === 'rules') return t('settings.plugins.capRules')
+  if (cap === 'hooks') return t('settings.plugins.capHooks')
+  const mcp = /^mcp_servers\((\d+)\)$/.exec(cap)
+  if (mcp) return t('settings.plugins.capMcp', { count: Number(mcp[1]) })
+  const tools = /^tools\((\d+)\)$/.exec(cap)
+  if (tools) return t('settings.plugins.capTools', { count: Number(tools[1]) })
+  return cap
+}
+
+function expertTagLabel(tag: PluginTag): string {
+  const isZh = locale.value.toLowerCase().startsWith('zh')
+  return (isZh ? tag.zh || tag.en : tag.en || tag.zh).trim()
+}
+
+/** 卡片优先展示专家领域标签；老包没有领域标签时退回能力标签。 */
+function cardTags(p: PluginView): string[] {
+  const tags = (p.tags ?? []).map(expertTagLabel).filter(Boolean)
+  if (tags.length) return tags
+  return p.capabilities.map(capabilityLabel)
+}
 
 const isDesktop = isTauriRuntime()
 
 /** Desktop import menu: folder + zip. */
 const importMenuOpen = ref(false)
 const importTriggerRef = ref<HTMLButtonElement | null>(null)
+/** 菜单打开时刻：打开瞬间的布局/滚动事件不能把菜单立刻关掉。 */
+const importMenuOpenedAt = ref(0)
 
 /** 滚动时关闭菜单（fixed 菜单不跟随滚动，避免漂移/遮挡感）。 */
 const onGlobalScroll = () => {
+  if (Date.now() - importMenuOpenedAt.value < 300) return
   importMenuOpen.value = false
 }
 
@@ -77,6 +198,7 @@ onUnmounted(() => {
 
 function toggleImportMenu() {
   importMenuOpen.value = !importMenuOpen.value
+  if (importMenuOpen.value) importMenuOpenedAt.value = Date.now()
 }
 
 function closeImportMenu() {
@@ -84,15 +206,20 @@ function closeImportMenu() {
 }
 
 function onGlobalClick(event: MouseEvent) {
-  if (!importMenuOpen.value) return
   const target = event.target as Element
-  if (!target.closest('.plugin-import-trigger, .plugin-import-panel')) {
+  if (importMenuOpen.value && !target.closest('.plugin-import-trigger, .plugin-import-panel')) {
     importMenuOpen.value = false
+  }
+  if (openMenuId.value && !target.closest('.plugin-card-menu-trigger, .plugin-card-menu-panel')) {
+    openMenuId.value = ''
   }
 }
 
 function onGlobalKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') importMenuOpen.value = false
+  if (event.key === 'Escape') {
+    importMenuOpen.value = false
+    openMenuId.value = ''
+  }
 }
 
 /** 菜单尺寸：宽度自适应内容（w-max），估算高度与防右溢出上限（px）。 */
@@ -323,83 +450,77 @@ async function dismissExternal() {
 
 <template>
   <div class="space-y-5">
-    <div class="flex items-start justify-end gap-4">
-      <div class="flex shrink-0 items-center gap-2">
-        <button
-          type="button"
-          class="h-9 rounded-lg border border-border bg-card px-3 text-sm text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-          :disabled="loading"
-          @click="refresh"
+    <PanelHeader :title="t('settings.plugins.title')" :subtitle="t('settings.plugins.subtitle')">
+      <PanelSearch v-model="q" :placeholder="t('settings.plugins.searchPlaceholder')" />
+      <button
+        type="button"
+        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-muted hover:bg-hover hover:text-foreground cursor-pointer transition-colors disabled:opacity-50"
+        :disabled="loading"
+        :title="t('settings.plugins.refreshTitle')"
+        :aria-label="t('settings.plugins.refreshTitle')"
+        @click="refresh"
+      >
+        <RefreshCw class="h-4 w-4" aria-hidden="true" />
+      </button>
+      <button
+        v-if="isDesktop"
+        ref="importTriggerRef"
+        type="button"
+        class="plugin-import-trigger inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+        :disabled="importing"
+        :aria-expanded="importMenuOpen"
+        aria-haspopup="menu"
+        @click.stop="toggleImportMenu"
+      >
+        <Plus class="h-4 w-4" aria-hidden="true" />
+        {{ t('settings.plugins.importPlugin') }}
+        <ChevronDown
+          class="h-3.5 w-3.5 transition-transform"
+          :class="importMenuOpen ? 'rotate-180' : ''"
+          aria-hidden="true"
+        />
+      </button>
+      <button
+        v-else
+        type="button"
+        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+        :disabled="importing"
+        @click="pickAndImport"
+      >
+        <Plus class="h-4 w-4" aria-hidden="true" />
+        {{ t('settings.plugins.importPlugin') }}
+      </button>
+      <Teleport to="body">
+        <div
+          v-if="importMenuOpen && isDesktop"
+          class="plugin-import-panel fixed z-[310] w-max min-w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
+          :style="importMenuStyle"
+          role="menu"
+          :aria-label="t('settings.plugins.importPlugin')"
         >
-          <span class="inline-flex items-center gap-1.5">
-            <RefreshCw class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            {{ t('workspace.refresh') }}
-          </span>
-        </button>
-        <button
-          v-if="isDesktop"
-          ref="importTriggerRef"
-          type="button"
-          class="plugin-import-trigger h-9 rounded-lg border border-border bg-card px-3 text-sm text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-          :disabled="importing"
-          :aria-expanded="importMenuOpen"
-          aria-haspopup="menu"
-          @click="toggleImportMenu"
-        >
-          <span class="inline-flex items-center gap-1.5">
-            <Upload class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            {{ t('settings.plugins.importPlugin') }}
-            <ChevronDown
-              class="h-3.5 w-3.5 text-muted transition-transform"
-              :class="importMenuOpen ? 'rotate-180' : ''"
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-        <button
-          v-else
-          type="button"
-          class="h-9 rounded-lg border border-border bg-card px-3 text-sm text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-          :disabled="importing"
-          @click="pickAndImport"
-        >
-          <span class="inline-flex items-center gap-1.5">
-            <Plus class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            {{ t('settings.plugins.import') }}
-          </span>
-        </button>
-        <Teleport to="body">
-          <div
-            v-if="importMenuOpen && isDesktop"
-            class="plugin-import-panel fixed z-[310] w-max min-w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
-            :style="importMenuStyle"
-            role="menu"
-            :aria-label="t('settings.plugins.importPlugin')"
+          <button
+            type="button"
+            role="menuitem"
+            class="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-foreground hover:bg-hover transition-colors cursor-pointer disabled:opacity-50"
+            :disabled="importing"
+            @click="closeImportMenu(); pickAndImport()"
           >
-            <button
-              type="button"
-              role="menuitem"
-              class="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-foreground hover:bg-hover transition-colors cursor-pointer disabled:opacity-50"
-              :disabled="importing"
-              @click="closeImportMenu(); pickAndImport()"
-            >
-              <FolderOpen class="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
-              {{ t('settings.plugins.importDir') }}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-foreground hover:bg-hover transition-colors cursor-pointer disabled:opacity-50"
-              :disabled="importing"
-              @click="closeImportMenu(); pickZipAndImport()"
-            >
-              <FileArchive class="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
-              {{ t('settings.plugins.importZip') }}
-            </button>
-          </div>
-        </Teleport>
-      </div>
-    </div>
+            <FolderOpen class="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
+            {{ t('settings.plugins.importDir') }}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-foreground hover:bg-hover transition-colors cursor-pointer disabled:opacity-50"
+            :disabled="importing"
+            @click="closeImportMenu(); pickZipAndImport()"
+          >
+            <FileArchive class="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
+            {{ t('settings.plugins.importZip') }}
+          </button>
+        </div>
+      </Teleport>
+    </PanelHeader>
 
     <div v-if="message" class="rounded-xl border border-border bg-accent-muted/50 px-3 py-2 text-sm text-foreground whitespace-pre-line">
       {{ message }}
@@ -487,32 +608,39 @@ async function dismissExternal() {
       </div>
     </div>
 
+    <PanelTabs v-if="hasNonExpertPlugins" v-model="statusFilter" :tabs="statusTabs" />
+
     <div v-if="loading" class="py-8 text-center text-sm text-muted">{{ t('settings.automation.loading') }}</div>
 
     <!-- 企业提供但还没安装的插件：点了才下载，避免几十个包占满磁盘。
          注意：这一段与下面的本地插件列表是**并列**的，不能串成 v-if/v-else 链——
          否则企业只要下发了一个还没安装的插件，员工本地已装的插件就整段不渲染了。 -->
-    <div v-if="orgPlugins.length" class="mb-3 space-y-2">
-      <p class="text-xs font-medium uppercase tracking-wide text-muted">企业提供（按需安装）</p>
-      <div
-        v-for="p in orgPlugins"
-        :key="p.slug"
-        class="flex items-center justify-between gap-3 rounded-xl border border-border panel px-4 py-3"
-      >
-        <div class="min-w-0">
-          <div class="truncate text-sm font-medium text-foreground">{{ p.name }}</div>
-          <div class="text-xs text-muted">
-            v{{ p.version }} · {{ (p.sizeBytes / 1024 / 1024).toFixed(1) }} MB
-          </div>
-        </div>
-        <button
-          type="button"
-          class="h-8 shrink-0 rounded-lg bg-accent px-3 text-xs font-medium text-accent-foreground hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
-          :disabled="orgInstalling === p.slug"
-          @click="installOrgPluginFromCatalog(p.slug)"
+    <div v-if="orgPlugins.length" class="space-y-3">
+      <p class="text-[13px] font-medium text-muted">企业提供（按需安装）</p>
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div
+          v-for="p in orgPlugins"
+          :key="p.slug"
+          class="flex items-center justify-between gap-3 rounded-[14px] border border-border bg-card p-4"
         >
-          {{ orgInstalling === p.slug ? '安装中…' : '安装' }}
-        </button>
+          <div class="flex min-w-0 items-center gap-3">
+            <PanelGlyph :name="p.name" :seed="p.slug" size="md" />
+            <div class="min-w-0">
+              <div class="truncate text-[15px] font-semibold text-foreground">{{ p.name }}</div>
+              <div class="mt-0.5 text-[11.5px] text-muted">
+                v{{ p.version }} · {{ (p.sizeBytes / 1024 / 1024).toFixed(1) }} MB
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="inline-flex h-[26px] shrink-0 items-center rounded-full border border-border bg-card px-3 text-[11.5px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
+            :disabled="orgInstalling === p.slug"
+            @click="installOrgPluginFromCatalog(p.slug)"
+          >
+            {{ orgInstalling === p.slug ? t('settings.plugins.importing') : t('settings.plugins.import') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -524,88 +652,266 @@ async function dismissExternal() {
     </div>
 
     <div v-if="plugins.length" class="space-y-3">
-      <div class="flex items-center justify-between text-xs text-muted">
-        <span>{{ t('settings.plugins.summary', { total: plugins.length, enabled: enabledCount }) }}</span>
-      </div>
-      <div
-        v-for="p in plugins"
-        :key="p.pluginId"
-        class="rounded-2xl border border-border panel p-4"
-      >
-        <div class="flex items-start justify-between gap-3">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
-              <h4 class="truncate text-sm font-semibold text-foreground">{{ p.name }}</h4>
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div
+          v-for="p in filteredPlugins"
+          :key="p.pluginId"
+          :data-plugin-card="p.pluginId"
+          class="group relative flex cursor-pointer flex-col rounded-2xl border bg-card p-4 transition-colors hover:bg-hover/20"
+          :class="expandedId === p.pluginId ? 'border-primary/40' : 'border-border'"
+          @click="toggleDetails(p.pluginId)"
+        >
+          <div class="flex items-center gap-3">
+            <img
+              v-if="expertAvatarSrc(p.pluginId, p.avatar)"
+              :src="expertAvatarSrc(p.pluginId, p.avatar)!"
+              alt=""
+              class="h-9 w-9 shrink-0 rounded-full object-cover"
+              draggable="false"
+              aria-hidden="true"
+            />
+            <span
+              v-else
+              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <Sparkles class="h-4 w-4" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <h4 class="truncate text-[15px] font-semibold leading-5 text-foreground">{{ p.name }}</h4>
               <span
-                class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
-                :class="p.isEnabled ? 'bg-accent-muted text-accent' : 'bg-[hsl(var(--code-bg))] text-muted'"
+                v-if="!p.isUserLevel"
+                class="mt-1 inline-flex rounded px-1 py-0.5 text-[10px] font-medium"
+                :class="pluginSourceClass(p)"
               >
-                {{ STATUS_LABEL[p.status] ?? p.status }}
+                {{ pluginSource(p) }}
               </span>
-              <span v-if="!p.isUserLevel" class="shrink-0 rounded-full bg-[hsl(var(--code-bg))] px-2 py-0.5 text-[10px] text-muted">{{ p.scope === 'server' ? t('settings.plugins.serverScope') : t('workspace.title') }}</span>
             </div>
-            <p class="mt-1 text-xs text-muted">{{ p.description || t('settings.plugins.noDesc') }}</p>
-            <p class="mt-1 font-mono text-[11px] text-muted">{{ p.pluginId }} · v{{ p.version }}</p>
-            <p v-if="p.statusReason" class="mt-1 text-[11px] text-danger">{{ p.statusReason }}</p>
+            <div class="flex shrink-0 items-center gap-1">
+              <button
+                v-if="p.isExpert"
+                type="button"
+                class="inline-flex h-7 items-center rounded-lg bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary opacity-0 pointer-events-none transition-[opacity,background-color] hover:bg-primary/15 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                :disabled="busyId === p.pluginId || p.status === 'rejected' || p.scope === 'server'"
+                @click.stop="summonExpert(p)"
+              >
+                {{ t('common.summon') }}
+              </button>
+              <button
+                type="button"
+                class="plugin-card-menu-trigger inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
+                :aria-expanded="openMenuId === p.pluginId"
+                :aria-label="t('common.more')"
+                :title="t('common.more')"
+                @click.stop="toggleCardMenu(p.pluginId)"
+              >
+                <MoreHorizontal class="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
           </div>
-          <div class="flex shrink-0 items-center gap-1.5">
+
+          <div
+            v-if="openMenuId === p.pluginId"
+            class="plugin-card-menu-panel absolute right-3 top-11 z-30 w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
+            @click.stop
+          >
             <button
               type="button"
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground hover:bg-hover cursor-pointer transition-colors"
-              :aria-expanded="expandedId === p.pluginId"
+              class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
               @click="toggleDetails(p.pluginId)"
             >
-              <ChevronDown
-                class="h-3.5 w-3.5 transition-transform"
-                :class="expandedId === p.pluginId ? 'rotate-180' : ''"
-                aria-hidden="true"
-              />
               {{ t('settings.plugins.details') }}
             </button>
             <button
+              v-if="!p.isExpert"
               type="button"
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-              :disabled="busyId === p.pluginId || p.status === 'rejected' || p.scope === 'server'"
-              @click="toggle(p)"
+              class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
+              @click="toggle(p); openMenuId = ''"
             >
-              <Power class="h-3.5 w-3.5" aria-hidden="true" />
-              {{ p.isEnabled ? t('common.disable') : (p.status === 'rejected' || p.scope === 'server' ? t('settings.plugins.cannotEnable') : t('common.enable')) }}
+              {{ p.isEnabled ? t('common.disable') : t('common.enable') }}
             </button>
             <button
               type="button"
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground hover:bg-danger/10 hover:text-danger cursor-pointer transition-colors disabled:opacity-50"
+              class="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs text-danger transition-colors hover:bg-danger/10 cursor-pointer disabled:opacity-50"
               :disabled="busyId === p.pluginId || p.scope === 'server'"
-              @click="onUninstall(p)"
+              @click="onUninstall(p); openMenuId = ''"
+            >
+              {{ t('settings.plugins.uninstall') }}
+            </button>
+          </div>
+
+          <p class="mt-2.5 line-clamp-2 min-h-[36px] text-[12.5px] leading-[18px] text-muted">
+            {{ p.description || t('settings.plugins.noDesc') }}
+          </p>
+          <div class="mt-2 flex flex-wrap gap-1.5">
+            <span
+              v-for="tag in cardTags(p)"
+              :key="tag"
+              class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
+            >
+              {{ tag }}
+            </span>
+            <span v-if="!cardTags(p).length" class="text-[10.5px] text-muted">
+              {{ t('settings.plugins.noCapabilities') }}
+            </span>
+          </div>
+
+        </div>
+      </div>
+      <div v-if="!filteredPlugins.length" class="py-10 text-center text-sm text-muted">
+        {{ t('settings.plugins.noMatch') }}
+      </div>
+    </div>
+
+    <Teleport to="body">
+      <div
+        v-if="detailPlugin"
+        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4"
+        @click.self="expandedId = ''"
+      >
+        <div class="max-h-[82vh] w-full max-w-[520px] overflow-y-auto rounded-2xl border border-border bg-card shadow-2xl">
+          <div class="flex items-start gap-4 p-6 pb-4">
+            <img
+              v-if="expertAvatarSrc(detailPlugin.pluginId, detailPlugin.avatar)"
+              :src="expertAvatarSrc(detailPlugin.pluginId, detailPlugin.avatar)!"
+              alt=""
+              class="h-14 w-14 shrink-0 rounded-full object-cover"
+              draggable="false"
+              aria-hidden="true"
+            />
+            <span
+              v-else
+              class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <Sparkles class="h-6 w-6" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <h3 class="truncate text-[18px] font-semibold leading-6 text-foreground">{{ detailPlugin.name }}</h3>
+              <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
+                <span
+                  v-if="!detailPlugin.isUserLevel"
+                  class="inline-flex rounded px-1.5 py-0.5 text-[10.5px] font-medium"
+                  :class="pluginSourceClass(detailPlugin)"
+                >
+                  {{ pluginSource(detailPlugin) }}
+                </span>
+                <span class="tabular-nums">v{{ detailPlugin.version }}</span>
+                <span
+                  v-if="!detailPlugin.isExpert"
+                  class="rounded-full px-2 py-0.5 font-medium"
+                  :class="detailPlugin.isEnabled ? 'bg-accent-muted text-accent' : 'bg-hover text-muted'"
+                >
+                  {{ STATUS_LABEL[detailPlugin.status] ?? detailPlugin.status }}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
+              :aria-label="t('common.close')"
+              @click="expandedId = ''"
+            >
+              <X class="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="px-6">
+            <p class="text-[13px] leading-5 text-muted">
+              {{ detailPlugin.description || t('settings.plugins.noDesc') }}
+            </p>
+            <div class="mt-3 flex flex-wrap gap-1.5">
+              <span
+                v-for="tag in cardTags(detailPlugin)"
+                :key="tag"
+                class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
+              >
+                {{ tag }}
+              </span>
+            </div>
+
+            <div v-if="detailPlugin.isExpert && detailPluginSkills.length" class="mt-4">
+              <div class="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                <span>{{ t('settings.plugins.includedSkills') }}</span>
+                <span class="text-[11px] font-normal tabular-nums text-muted">{{ detailPluginSkills.length }}</span>
+              </div>
+              <div class="auto-hide-scrollbar mt-2 max-h-[220px] space-y-1.5 overflow-y-auto pr-1" @scroll.passive="showScrollbarWhileScrolling">
+                <div
+                  v-for="skill in detailPluginSkills"
+                  :key="skill.id"
+                  class="flex items-center gap-2.5 rounded-xl bg-hover/50 px-3 py-2"
+                >
+                  <PanelGlyph :name="skill.name || skill.id" :seed="skill.id" size="sm" />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate text-[12.5px] font-medium leading-4 text-foreground">{{ skill.name || skill.id }}</div>
+                    <p v-if="skill.description" class="mt-0.5 truncate text-[11px] leading-4 text-muted">
+                      {{ skill.description }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="detailPlugin.isExpert && detailQuickPrompts.length" class="mt-4">
+              <div class="text-[12px] font-medium text-foreground">{{ t('settings.plugins.tryAsking') }}</div>
+              <div class="mt-2 space-y-1.5">
+                <button
+                  v-for="(prompt, idx) in detailQuickPrompts"
+                  :key="idx"
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-xl bg-hover/60 px-3 py-2 text-left text-[12.5px] leading-5 text-foreground transition-colors hover:bg-hover cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="busyId === detailPlugin.pluginId || detailPlugin.status === 'rejected' || detailPlugin.scope === 'server'"
+                  @click="summonExpert(detailPlugin, prompt)"
+                >
+                  <span class="min-w-0 flex-1">{{ prompt }}</span>
+                  <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div class="mt-4 rounded-xl border border-border bg-[hsl(var(--code-bg))]/40 p-3 text-[11px] text-muted">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono">{{ detailPlugin.pluginId }}</span>
+                <span v-if="!detailPlugin.isUserLevel" class="rounded-full bg-[hsl(var(--code-bg))] px-2 py-0.5">
+                  {{ detailPlugin.scope === 'server' ? t('settings.plugins.serverScope') : t('workspace.title') }}
+                </span>
+              </div>
+              <p v-if="detailPlugin.statusReason" class="mt-2 text-danger">{{ detailPlugin.statusReason }}</p>
+              <p class="mt-2">
+                {{ t('settings.plugins.location') }}
+                <code class="rounded bg-[hsl(var(--code-bg))] px-1 py-0.5">{{ pluginPath(detailPlugin) }}</code>
+                · {{ detailPlugin.isAuthorized ? t('settings.plugins.authYes') : t('settings.plugins.authNo') }}
+              </p>
+            </div>
+          </div>
+
+          <div class="mt-4 flex items-center justify-end gap-2 border-t border-border p-4">
+            <button
+              type="button"
+              class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs text-foreground hover:bg-danger/10 hover:text-danger cursor-pointer transition-colors disabled:opacity-50"
+              :disabled="busyId === detailPlugin.pluginId || detailPlugin.scope === 'server'"
+              @click="onUninstall(detailPlugin)"
             >
               <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
               {{ t('settings.plugins.uninstall') }}
             </button>
-          </div>
-        </div>
-
-        <!-- details -->
-        <div
-          v-if="expandedId === p.pluginId"
-          class="mt-3 rounded-xl border border-border bg-[hsl(var(--code-bg))]/40 p-3"
-        >
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="text-[11px] font-medium text-muted">{{ t('settings.plugins.capabilities') }}</span>
-            <span
-              v-for="cap in p.capabilities"
-              :key="cap"
-              class="rounded-full bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent"
+            <button
+              type="button"
+              class="inline-flex h-9 items-center rounded-lg bg-foreground px-4 text-[13px] font-medium text-background transition-opacity hover:opacity-90 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="busyId === detailPlugin.pluginId || detailPlugin.status === 'rejected' || detailPlugin.scope === 'server'"
+              @click="detailPlugin.isExpert ? summonExpert(detailPlugin) : toggle(detailPlugin)"
             >
-              {{ cap }}
-            </span>
-            <span v-if="!p.capabilities.length" class="text-[11px] text-muted">{{ t('settings.plugins.noCapabilities') }}</span>
+              {{
+                detailPlugin.isExpert
+                  ? (detailPlugin.status === 'rejected' || detailPlugin.scope === 'server'
+                      ? t('settings.plugins.cannotEnable')
+                      : t('common.summon'))
+                  : (detailPlugin.isEnabled ? t('common.disable') : t('common.enable'))
+              }}
+            </button>
           </div>
-          <p class="mt-2 text-[11px] text-muted">
-            {{ t('settings.plugins.location') }}<code class="rounded bg-[hsl(var(--code-bg))] px-1 py-0.5">{{ p.scope === 'server' ? 'server-plugins' : (p.isUserLevel ? '~/.pointer/plugins' : `${t('settings.plugins.workspace')} .pointer/plugins`) }}/{{ p.pluginId }}</code>
-            · {{ p.isAuthorized ? t('settings.plugins.authYes') : t('settings.plugins.authNo') }}
-            · {{ t('settings.plugins.status') }} {{ STATUS_LABEL[p.status] ?? p.status }}
-          </p>
         </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>

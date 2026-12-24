@@ -539,6 +539,15 @@ pub fn user_tier_is_local(session_user_id: &str) -> bool {
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
+    /// 后端默认进程环境里是否已有某个变量（例如 envd 的 `default_env` 里的
+    /// `LANG`）。local / 没有默认环境的后端返回 `false`。
+    ///
+    /// 控制台 PTY 用它判断是否还需要补 `LANG=C.UTF-8`：容器镜像已经带了
+    /// locale 就不要再覆盖；Remote 等默认环境为空的后端仍保留兜底。
+    fn has_default_env(&self, _key: &str) -> bool {
+        false
+    }
+
     /// **便宜**的存活检查：后端资源还在不在（容器类后端 = 容器还在跑）。
     ///
     /// 只做一次 `docker inspect`（5 秒缓存），**不发任何网络请求**。执行前检查与
@@ -2287,6 +2296,7 @@ mod tests {
         ("agents/prompt_profile.rs", System, "`POINTER_SYSTEM_PROMPT_FILE` 指定的绝对路径", "提示词覆盖文件由进程环境变量给出，属于启动配置而不是会话内文件", "", 1),
         ("client_env.rs", System, "宿主 OS（`sw_vers` / `/etc/os-release`）", "描述的是宿主，不是会话", "", 4),
         ("console_session.rs", UserVolume, "运维 / CLI 指定的任意绝对目录（控制台 cwd）", "**保留项**：控制台会话的目录由运维在宿主 CLI / 控制台上指定，是宿主上的任意绝对目录；会话环境只看得见该用户的 `home` / `data`，答不了「宿主上这个目录在哪」——而且它不属于任何用户卷", "保留项：目录来自宿主 UI / CLI 参数，不是用户文件；要迁得先让控制台会话只接受会话内路径（产品口径变更）", 3),
+        ("connectors/", System, "`{app_data}/connectors-marketplace/connectors`（org 桶软链目标）与本地导入源目录", "连接器模块内已无 `std::fs` / `process_io` 直连（处数 0）：双桶（`{home}/.pointer/connectors/{user,org}`）与状态目录全部走调用方传入的 `&dyn Environment`；共享市场包目录与宿主文件选择器给出的本地导入源是系统共享资源，统一走 `registry::marketplace_io()`（唯一一处 `host_env()`，见 `HOST_ENV_CALLERS`）", "", 0),
         ("conversation_snapshot.rs", System, "`{app_data}/token_usage_archives/{conversation_id}_{agent_instance_id}.zip`", "会话快照归档落在应用数据", "", 1),
         ("conversation_store/db.rs", System, "`{app_data}/conversations` 目录", "会话库文件目录", "", 1),
         ("conversation_store/migrate.rs", System, "`{app_data}/conversations/*.json`（+ `.bak` / `.deprecated`）", "旧版 JSON 会话库迁移", "", 11),
@@ -2947,6 +2957,11 @@ mod tests {
         (
             "pointer-core/src/chat_service/app_state.rs",
             "插件导入源：宿主文件选择器给出的原文件（可能在用户主目录之外），会话环境只看得见该用户 home/data；导入目标仍走 `env`",
+            1,
+        ),
+        (
+            "pointer-core/src/connectors/registry.rs",
+            "共享连接器市场包目录（`{app_data}/connectors-marketplace/connectors`，org 桶软链源）与宿主文件选择器给出的本地导入源：系统共享资源，不在任何用户卷内；`marketplace_io()` 是模块内唯一入口，双桶与状态目录全部走调用方传的 env",
             1,
         ),
         (

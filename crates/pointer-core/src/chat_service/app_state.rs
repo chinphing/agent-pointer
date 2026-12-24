@@ -596,7 +596,8 @@ fn restart_global_mcp_session(
     }
 }
 
-/// 把当前 Enabled 插件的注册技能幂等合并进 general 的 agentSkillState（落盘）。
+/// 把当前 Enabled 的**普通插件**技能幂等合并进 general 的 agentSkillState（落盘）。
+/// 专家自带技能只在会话召唤时加载，不参与这里的自动启用。
 /// 独立自由函数：`AppState::new` 阶段实例尚未构造完成，可直接基于 registry 调用。
 fn reconcile_enabled_plugin_skills(
     skills: &crate::skills::SkillRegistry,
@@ -606,7 +607,10 @@ fn reconcile_enabled_plugin_skills(
     let enabled_ids: Vec<String> = plugins
         .list(scope)
         .iter()
-        .filter(|r| r.status == crate::plugins::registry::PluginStatus::Enabled)
+        // 专家技能只在召唤会话的 overlay 里加载，不自动并入 general。
+        .filter(|r| {
+            r.status == crate::plugins::registry::PluginStatus::Enabled && !r.is_expert()
+        })
         .map(|r| r.id.clone())
         .collect();
     if enabled_ids.is_empty() {
@@ -695,6 +699,82 @@ pub struct GlobalMcpView {
     pub enabled: bool,
 }
 
+/// 连接器 CLI 后台动作（登录 / 安装）状态表：`<user-key>:<connector-id>` → 运行时状态。
+pub type ConnectorCliActionMap = Mutex<
+    HashMap<String, Arc<Mutex<crate::connectors::cli::CliActionRuntime>>>,
+>;
+
+/// CLI 运行态 map 的 key：带用户维度，避免多用户互相覆盖 / 取消对方的登录安装。
+fn connector_cli_action_key(session_user_id: &str, connector_id: &str) -> String {
+    format!("{}:{connector_id}", crate::user_key::user_key(session_user_id))
+}
+
+/// 会话级召唤：按会话生效的专家插件 + 技能选择（内存态，不落库，不改全局插件启用状态）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummons {
+    /// 被召唤的专家插件 id（`None` = 本会话不召唤专家）。
+    #[serde(default)]
+    pub expert_id: Option<String>,
+    /// 本会话额外注入的技能 id（用户选中的技能）。
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+}
+
+impl SessionSummons {
+    /// 去空白 / 去重后的规范化形态；空字符串视作未设置。
+    fn normalized(mut self) -> Self {
+        self.expert_id = self
+            .expert_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self.skill_ids = self
+            .skill_ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.skill_ids.sort();
+        self.skill_ids.dedup();
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.expert_id.is_none() && self.skill_ids.is_empty()
+    }
+}
+
+/// 本回合生效的会话召唤：回合专用注册表 + 专家 lead + 要注入的技能。
+pub struct TurnSummons {
+    pub skills: Arc<SkillRegistry>,
+    pub agents: Arc<crate::agents::AgentRegistry>,
+    /// 专家插件只有一个可用 worker agent 时，本回合 lead 用它（覆盖 request/global lead）。
+    pub lead_agent_id: Option<String>,
+    /// 写入本回合 lead 的 `On` 开关的技能（专家插件技能 + 会话选中技能）。
+    pub skill_ids: Vec<String>,
+}
+
+impl TurnSummons {
+    /// 把召唤技能写成 lead 的 `On` 开关，交给 `build_plan` 解析并注入提示词。
+    pub fn apply_skill_toggles(
+        &self,
+        agent_skill_state: &mut crate::models::AgentSkillState,
+        lead_agent_id: Option<&str>,
+    ) {
+        if self.skill_ids.is_empty() {
+            return;
+        }
+        let lead = lead_agent_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(crate::agents::DEFAULT_LEAD_AGENT_ID);
+        let toggles = agent_skill_state.entry(lead.to_string()).or_default();
+        for id in &self.skill_ids {
+            toggles.insert(id.clone(), crate::models::SkillToggle::On);
+        }
+    }
+}
+
 pub struct AppState {
     pub tools: Arc<ToolRegistry>,
     /// Per-user skill catalogs (keyed by `user_key`). Prefer [`Self::skills_for`] /
@@ -702,6 +782,8 @@ pub struct AppState {
     pub skill_store: Arc<crate::skills::SkillRegistryStore>,
     /// Per-user agent catalogs (builtins seeded per bucket).
     pub agent_store: Arc<crate::agents::AgentRegistryStore>,
+    /// 会话级召唤（conversation_id → 专家插件 + 技能选择）；内存态，不落库。
+    pub session_summons: Mutex<HashMap<String, SessionSummons>>,
     pub computer_state: Arc<crate::agents::computer::ComputerState>,
     pub platform_auth: SharedPlatformAuth,
     pub platform_config: SharedPlatformConfig,
@@ -757,6 +839,16 @@ pub struct AppState {
     pub mcp_sessions: Arc<crate::plugins::mcp::McpSessionManager>,
     /// P2b 全局（非插件）MCP 配置（来自 pointer-server.toml；热重载由管理 API 驱动）。
     pub global_mcp: Arc<RwLock<GlobalMcpConfig>>,
+    /// 连接器注册表（连接器包扫描结果；启用状态按用户落盘在 `connector-states.json`）。
+    pub connectors: Arc<crate::connectors::registry::ConnectorRegistry>,
+    /// 连接器 CLI 登录后台状态（连接器 id → 运行时状态；CLI 是宿主本机进程）。
+    /// 已完成连接器会话装配的用户（进程内去重；重启后为空，首个入口补装）。
+    connectors_synced_users: RwLock<HashSet<String>>,
+    /// 串行化首次补装，避免并发首回合重复注销/重连 MCP。
+    connectors_sync_gate: Mutex<()>,
+    pub connector_cli_auth: ConnectorCliActionMap,
+    /// 连接器 CLI 安装后台状态（连接器 id → 运行时状态）。
+    pub connector_cli_install: ConnectorCliActionMap,
     /// Background `run_subagent` / (later) terminal jobs. Does not hold the session lane.
     pub jobs: super::job_supervisor::JobSupervisor,
     /// Parks token `finalize_run` until background jobs for that `run_id` finish.
@@ -764,6 +856,58 @@ pub struct AppState {
     /// 进程入口形态：桌面壳恒为本地管理员。入口在启动时声明一次，构造时捕获，
     /// 之后只读——判定不必每次再读进程级标记，测试也能按实例注入。
     pub entry: crate::process_entry::ProcessEntry,
+}
+
+/// 内置 `pointer-admin` 连接器是否应视为「有平台会话」。
+///
+/// - 内存里已有平台用户（`platform_user_id()` 有值，access token 过期但 refresh
+///   token 可刷新时也算）：直接 true；
+/// - 仅剩 `auth.dat` 里的 refresh token（内存会话尚未加载）时，还必须有控制面
+///   地址（`request_base()` 非空）。开源 standalone 构建没有控制面，但本机数据
+///   目录可能残留之前 managed 构建的 `auth.dat`，不能因此误显示。
+fn builtin_admin_session_present(auth: &crate::platform_auth::PlatformAuthManager) -> bool {
+    if auth.platform_user_id().is_some() {
+        return true;
+    }
+    auth.has_session() && !auth.request_base().trim().is_empty()
+}
+
+/// 按平台登录态同步内置 `pointer-admin` 连接器：包存在性 + 工具注册/注销。
+///
+/// 只要平台会话存在（`builtin_admin_session_present`）就注入合成包；用户启用时
+/// 注册 `admin_*` 工具（真正发请求时再由 `ensure_access_token()` 刷新）。只有
+/// 登出 / 清会话（或 standalone 仅有残留 auth.dat）才移除合成包并注销工具。
+fn sync_builtin_admin_session(
+    connectors: &crate::connectors::registry::ConnectorRegistry,
+    tools: &crate::tools::ToolRegistry,
+    auth: &Arc<crate::platform_auth::PlatformAuthManager>,
+) {
+    // 内置 admin 工具名固定；平台会话是单例，登出 / 换人时先清掉旧工具。
+    for name in ["admin_help", "admin_api", "admin_publish_package"] {
+        tools.unregister(name);
+    }
+    if !builtin_admin_session_present(auth) {
+        connectors.remove_builtin_admin();
+        return;
+    }
+    // 只有 auth.dat 里的 refresh token（内存会话尚未加载）时先注入合成包，
+    // 等 `sync_connector_sessions(session_user_id)` 拿到用户后再注册工具。
+    connectors.ensure_builtin_admin();
+    let Some(uid) = auth.platform_user_id() else {
+        return;
+    };
+    let Ok(user) = crate::user_ctx::get_or_create(&uid) else {
+        return;
+    };
+    let env = user.io_arc();
+    let store = crate::connectors::registry::ConnectorStateStore::for_env(env);
+    let key = crate::connectors::runtime::connector_session_key_for(
+        &uid,
+        crate::connectors::admin::BUILTIN_ADMIN_ID,
+    );
+    if store.is_active(crate::connectors::admin::BUILTIN_ADMIN_ID) {
+        crate::connectors::admin::register_tools(tools, &key, auth.clone());
+    }
 }
 
 impl AppState {
@@ -788,6 +932,15 @@ impl AppState {
         }
 
         let tools = Arc::new(ToolRegistry::new());
+        {
+            // 会话被删除时清理该会话的 deferred 已加载集合（store 层拿不到 AppState）。
+            let weak = Arc::downgrade(&tools);
+            crate::tools::register_conversation_cleanup_hook(Arc::new(move |cid| {
+                if let Some(reg) = weak.upgrade() {
+                    reg.clear_loaded_for_conversation(cid);
+                }
+            }));
+        }
         let task_board_store = match crate::task_board::open_default_persistence() {
             Some(db) => {
                 std::sync::Arc::new(crate::task_board::TaskBoardStore::with_persistence(db))
@@ -867,6 +1020,12 @@ impl AppState {
         // P2b：全局（非插件）MCP——pointer-server.toml 装配；不绑定插件状态。
         let global_mcp = Arc::new(RwLock::new(GlobalMcpConfig::from_server_config()));
         sync_global_mcp_sessions(&tools, &global_mcp, &mcp_sessions);
+        // 连接器注册表：扫描 `{app_data}/connectors-marketplace/connectors`；
+        // 构造期没有用户身份，启用状态的装配留给 `sync_connector_sessions`。
+        let connectors = Arc::new(crate::connectors::registry::ConnectorRegistry::new());
+        if let Err(err) = connectors.scan() {
+            log::warn!("connector scan failed: {err:#}");
+        }
         // 注意：启动时的插件技能兜底（reconcile）由 server/Tauri 启动流程调用
         // `init_launch` 完成，避免 AppState::try_new 写入
         // user_settings（保持构造无副作用，测试隔离契约）。
@@ -878,6 +1037,7 @@ impl AppState {
             tools,
             skill_store,
             agent_store,
+            session_summons: Mutex::new(HashMap::new()),
             computer_state,
             platform_auth,
             platform_config,
@@ -905,11 +1065,27 @@ impl AppState {
             plugins,
             mcp_sessions,
             global_mcp,
+            connectors,
+            connectors_synced_users: RwLock::new(HashSet::new()),
+            connectors_sync_gate: Mutex::new(()),
+            connector_cli_auth: Mutex::new(HashMap::new()),
+            connector_cli_install: Mutex::new(HashMap::new()),
             jobs: super::job_supervisor::JobSupervisor::new(),
             deferred_token_finalize:
                 super::deferred_token_finalize::DeferredTokenFinalizeStore::new(),
             entry: crate::process_entry::current(),
         };
+        // 内置 pointer-admin 连接器：登录 / 登出 / token 刷新时自动注入或注销。
+        {
+            let weak = Arc::downgrade(&state.platform_auth);
+            let tools = state.tools.clone();
+            let connectors = state.connectors.clone();
+            state.platform_auth.add_session_hook(move || {
+                if let Some(auth) = weak.upgrade() {
+                    sync_builtin_admin_session(&connectors, &tools, &auth);
+                }
+            });
+        }
         state.spawn_mcp_watchdog();
         let consoles = state.console_sessions.clone();
         crate::conversation_execution::set_console_closer(move |cid| {
@@ -957,6 +1133,125 @@ impl AppState {
         match self.runtime_settings_user_id() {
             Some(uid) => self.agents_for(&uid),
             None => self.agents_for(""),
+        }
+    }
+
+    /// 读一个会话的召唤状态（没有记录 → 空）。
+    pub fn session_summons(&self, conversation_id: &str) -> SessionSummons {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return SessionSummons::default();
+        }
+        self.session_summons
+            .lock()
+            .get(cid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 写一个会话的召唤状态；规范化后为空等价清除。返回落库后的值。
+    pub fn set_session_summons(
+        &self,
+        conversation_id: &str,
+        summons: SessionSummons,
+    ) -> SessionSummons {
+        let cid = conversation_id.trim();
+        let normalized = summons.normalized();
+        if cid.is_empty() {
+            return normalized;
+        }
+        let mut g = self.session_summons.lock();
+        if normalized.is_empty() {
+            g.remove(cid);
+        } else {
+            g.insert(cid.to_string(), normalized.clone());
+        }
+        normalized
+    }
+
+    /// 清除一个会话的召唤状态。
+    pub fn clear_session_summons(&self, conversation_id: &str) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.session_summons.lock().remove(cid);
+    }
+
+    /// 按会话召唤构造**本回合专用**的 skills / agents 注册表。
+    ///
+    /// - 没有召唤专家 → 原样返回基表，并清掉该会话的 skill overlay；
+    /// - 命中专家插件 → fork 基表后只加载该插件的 skills / agents（不改全局注册表、
+    ///   不改插件启用状态），并把该快照登记为会话 overlay 供 `skill_read` 读取。
+    /// - 插件只有一个可用 worker agent 时，把它作为本回合 lead。
+    /// - 注入技能 = 插件技能 + 会话选中的 `skill_ids`。
+    pub fn apply_session_summons(
+        &self,
+        conversation_id: &str,
+        base_skills: Arc<SkillRegistry>,
+        base_agents: Arc<crate::agents::AgentRegistry>,
+        env: &Arc<dyn crate::env::Environment>,
+    ) -> TurnSummons {
+        let summons = self.session_summons(conversation_id);
+        let fallback = |skills: Arc<SkillRegistry>, agents: Arc<crate::agents::AgentRegistry>| {
+            self.skill_store.clear_conversation_overlay(conversation_id);
+            TurnSummons {
+                skills,
+                agents,
+                lead_agent_id: None,
+                skill_ids: summons.skill_ids.clone(),
+            }
+        };
+        let Some(expert_id) = summons.expert_id.clone() else {
+            return fallback(base_skills, base_agents);
+        };
+        let scope = self.plugin_scope();
+        let Some(record) = self.plugins.get(&scope, &expert_id) else {
+            log::warn!(
+                "session summons: expert plugin {expert_id} not found conversation_id={conversation_id} scope={scope}"
+            );
+            return fallback(base_skills, base_agents);
+        };
+        let skills = Arc::new(base_skills.fork());
+        let agents = Arc::new(base_agents.fork());
+        if let Err(err) =
+            crate::plugins::activation::activate_plugin_catalog(&skills, &agents, &record, env)
+        {
+            log::warn!("session summons: load expert plugin {expert_id} failed: {err:#}");
+        }
+        let mut skill_ids: Vec<String> = skills
+            .list()
+            .into_iter()
+            .filter(|skill| skill.plugin_id.as_deref() == Some(expert_id.as_str()))
+            .map(|skill| skill.id)
+            .collect();
+        let plugin_agent_ids: Vec<String> = agents
+            .list()
+            .into_iter()
+            .filter(|agent| {
+                agent.plugin_id.as_deref() == Some(expert_id.as_str())
+                    && agent.enabled
+                    && agent.role == "worker"
+            })
+            .map(|agent| agent.id)
+            .collect();
+        let lead_agent_id = if plugin_agent_ids.len() == 1 {
+            plugin_agent_ids.into_iter().next()
+        } else {
+            None
+        };
+        for id in &summons.skill_ids {
+            if !skill_ids.iter().any(|existing| existing == id) {
+                skill_ids.push(id.clone());
+            }
+        }
+        self.skill_store
+            .set_conversation_overlay(conversation_id, skills.clone());
+        TurnSummons {
+            skills,
+            agents,
+            lead_agent_id,
+            skill_ids,
         }
     }
 
@@ -1073,6 +1368,13 @@ impl AppState {
             &scope,
             Some(&env),
         );
+        if let Err(err) = self.cleanup_expert_skill_overrides(&scope, env.as_ref()) {
+            log::warn!("plugins: cleanup stale expert skill overrides failed: {err:#}");
+        }
+        // 服务重启后连接器不会随进程恢复：登录出口按用户补装已启用连接器的 MCP / 技能。
+        if let Err(err) = self.ensure_connector_sessions_synced(uid) {
+            log::warn!("connectors: assemble after login failed user={uid}: {err:#}");
+        }
         Ok(scanned)
     }
 
@@ -1137,6 +1439,41 @@ impl AppState {
             env.kind()
         );
         Ok((env, crate::env::EnvironmentGuard::enter(session)))
+    }
+
+    /// 连接器用的用户执行环境（`user_ctx` 缓存优先；拿不到就报错、不回落宿主）。
+    ///
+    /// 连接器用户目录是 `env.home_root()/.pointer/connectors`，与 skill / plugin 一致；
+    /// 不额外按 `user_key` 分桶（隔离由环境本身保证）。
+    fn connector_user_env(
+        &self,
+        session_user_id: &str,
+    ) -> anyhow::Result<Arc<dyn crate::env::Environment>> {
+        let uid = session_user_id.trim();
+        if uid.is_empty() {
+            anyhow::bail!("连接器操作需要用户身份：当前没有登录用户");
+        }
+        Ok(crate::user_ctx::get_or_create(uid)?.io_arc())
+    }
+
+    /// 连接器状态存储（走当前用户环境）。
+    fn connector_state_store(
+        &self,
+        session_user_id: &str,
+    ) -> anyhow::Result<crate::connectors::registry::ConnectorStateStore> {
+        Ok(crate::connectors::registry::ConnectorStateStore::for_env(
+            self.connector_user_env(session_user_id)?,
+        ))
+    }
+
+    /// 连接器凭据存储（走当前用户环境）。
+    fn connector_creds_store(
+        &self,
+        session_user_id: &str,
+    ) -> anyhow::Result<crate::connectors::credentials::ConnectorCredentialsStore> {
+        Ok(crate::connectors::credentials::ConnectorCredentialsStore::for_env(
+            self.connector_user_env(session_user_id)?,
+        ))
     }
 
     /// P2③：MCP 健康检查 watchdog。周期探测已启用插件的 MCP 会话：崩溃 /
@@ -1262,12 +1599,12 @@ impl AppState {
         Ok(count)
     }
 
-    /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillState。
+    /// 遍历当前 Enabled 的普通插件，把其注册技能幂等合并进 general 的 agentSkillState。
     fn reconcile_enabled_plugin_skills(&self) -> anyhow::Result<()> {
         reconcile_enabled_plugin_skills(&self.skills(), &self.plugins, &bound_plugin_scope())
     }
 
-    /// 授权并启用插件（一次性完成授权 + enable + 装配 + 自动启用其技能）。
+    /// 授权并启用插件（一次性完成授权 + enable + 装配；普通插件自动启用其技能，专家技能仅召唤时加载）。
     /// 粒度化：只装配目标插件，避免全量重装配影响其他插件。
     ///
     /// 返回**装配后的插件记录**：调用方（命令层 / HTTP 层）用返回值构造视图，
@@ -1316,16 +1653,28 @@ impl AppState {
             &env,
         )?;
         sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
-        self.auto_enable_plugin_skills(id)?;
+        self.auto_enable_plugin_skills(id, record.is_expert())?;
         Ok(record)
     }
 
-    /// 插件启用后，把该插件注册的技能自动加入通用助手的启用列表并落盘，
+    /// 普通插件启用后，把其注册的技能自动加入通用助手的启用列表并落盘，
     /// 使技能面板显示「已启用」且会话默认加载。
-    /// 插件技能只能由插件 enable/disable 生命周期管理（UI 不可手动切换），
+    /// 专家自带技能不走这里（只在会话召唤时进入回合 overlay）。
+    /// 普通插件技能只能由插件 enable/disable 生命周期管理（UI 不可手动切换），
     /// 因此这里只追加不删除；卸载时由 `remove_plugin_skills_from_overrides` 清理。
     /// 幂等：仅追加不删除；插件技能未启用时也允许（如只有工具/规则）。
-    fn auto_enable_plugin_skills(&self, plugin_id: &str) -> anyhow::Result<()> {
+    fn auto_enable_plugin_skills(
+        &self,
+        plugin_id: &str,
+        is_expert: bool,
+    ) -> anyhow::Result<()> {
+        if is_expert {
+            log::info!(
+                "plugin {}: 专家自带技能不并入 general（仅召唤时加载）",
+                plugin_id
+            );
+            return Ok(());
+        }
         let skill_ids: Vec<String> = self
             .skills()
             .list()
@@ -1368,6 +1717,17 @@ impl AppState {
     ) -> anyhow::Result<crate::plugins::registry::PluginRecord> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let scope = bound_plugin_scope();
+        let expert_skill_ids = self
+            .plugins
+            .get(&scope, id)
+            .filter(|r| r.is_expert())
+            .map(|r| {
+                crate::plugins::registry::plugin_skill_views(&r, env.as_ref())
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         self.plugins.disable(env.as_ref(), &scope, id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
@@ -1378,24 +1738,1141 @@ impl AppState {
             id,
         );
         sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
+        if !expert_skill_ids.is_empty() {
+            self.remove_plugin_skills_from_overrides(id, &expert_skill_ids)?;
+        }
         // 仍在 guard 有效期内取记录：禁用只改状态，记录本身保留。
         self.plugins
             .get(&scope, id)
             .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))
     }
 
+    /// 平台会话是否存在（内置 `pointer-admin` 连接器只在此状态下可见/可用）。
+    ///
+    /// 用 `builtin_admin_session_present` 而非 `session_view().logged_in`：
+    /// access token 过期但 refresh token 仍在、或桌面端刚启动内存会话尚未加载
+    /// （只有 `auth.dat` 且有控制面地址）时用户仍是已登录，连接器不应凭空消失；
+    /// 真正发请求时由 `ensure_access_token()` 刷新。
+    fn builtin_admin_logged_in(&self) -> bool {
+        builtin_admin_session_present(&self.active_platform_auth())
+    }
+
+    /// 按平台登录态注入或移除内置 `pointer-admin` 合成包，返回当前是否存在。
+    fn reconcile_builtin_admin_package(&self) -> bool {
+        if self.builtin_admin_logged_in() {
+            self.connectors.ensure_builtin_admin();
+            true
+        } else {
+            self.connectors.remove_builtin_admin();
+            false
+        }
+    }
+
+    /// 连接器：启用/禁用一个连接器（写用户状态 + 合并 `mcp.json`），并立即同步会话。
+    ///
+    /// 仅处理连接器本身的状态与工具装配；OAuth 登录、CLI 安装/登录由调用方按需触发。
+    pub fn connector_set_enabled(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        self.reconcile_builtin_admin_package();
+        let env = self.connector_user_env(session_user_id)?;
+        if self.connectors.get_for(env.as_ref(), connector_id).is_none() {
+            return Err(anyhow::anyhow!("连接器 {connector_id} 不存在"));
+        }
+        let store = crate::connectors::registry::ConnectorStateStore::for_env(env.clone());
+        store.set_enabled(connector_id, enabled)?;
+        crate::connectors::registry::write_merged_mcp_config(
+            env.as_ref(),
+            &store,
+            &self.connectors,
+        )?;
+        self.sync_connector_sessions(session_user_id)?;
+        log::info!(
+            "connector {connector_id}: 用户 {session_user_id} {}",
+            if enabled { "启用" } else { "禁用" }
+        );
+        Ok(())
+    }
+
+    /// 连接器：按用户启用状态装配 MCP 会话与连接器技能
+    /// （先注销旧的 `connector:<id>` 工具、会话与技能）。
+    ///
+    /// - 只处理 `is_active()`（enabled 且未被 userDisabled）的连接器；
+    /// - 连接器 `skills/` 加载失败只 warn，不影响 MCP 装配；禁用时按
+    ///   `connector:<id>` 注销；
+    /// - `preAuth: "cli"` 的 stdio 连接器在 CLI 状态非 Connected 时跳过装配（不自动登录）；
+    /// - 过期 OAuth token 有 `refresh_token` 时自动刷新并落盘；无 refresh 或刷新
+    ///   失败则记录日志并跳过装配（绝不发送明显过期的 token）；
+    /// - 占位符缺密钥时 fail closed（跳过该 server，不发送未解析值）；
+    /// - CLI-only 连接器不注册 MCP 工具。
+    pub fn sync_connector_sessions(&self, session_user_id: &str) -> anyhow::Result<()> {
+        self.reconcile_builtin_admin_package();
+        let env = self.connector_user_env(session_user_id)?;
+        let store = crate::connectors::registry::ConnectorStateStore::for_env(env.clone());
+        let states = store.load();
+        let skills = self.skills_for(session_user_id);
+        let builtin_key = crate::connectors::runtime::connector_session_key_for(
+            session_user_id,
+            crate::connectors::admin::BUILTIN_ADMIN_ID,
+        );
+        // 内置连接器工具不是 MCP 工具，`unregister_mcp_by_plugin` 不会命中，单独注销。
+        self.tools.unregister_by_plugin(&builtin_key);
+        let packages = self.connectors.list_for(env.as_ref());
+        for pkg in &packages {
+            let key = crate::connectors::runtime::connector_session_key_for(session_user_id, &pkg.id);
+            self.tools.unregister_connector_by_user(session_user_id, &pkg.id);
+            self.mcp_sessions.shutdown_plugin(&key);
+            crate::connectors::runtime::forget_connector_clients(&key);
+            let skill_key = crate::connectors::runtime::connector_session_key(&pkg.id);
+            skills.unregister_by_plugin(&skill_key);
+        }
+        let creds = crate::connectors::credentials::ConnectorCredentialsStore::for_env(env.clone());
+        // 覆盖目录模式（测试 / 配置）下包在宿主路径上，技能文件也要按宿主读。
+        let override_io = self
+            .connectors
+            .packages_dir()
+            .map(|_| crate::connectors::registry::marketplace_io());
+        let pkg_io: &dyn crate::env::Environment = override_io.as_deref().unwrap_or(env.as_ref());
+        for pkg in &packages {
+            let Some(state) = states.states.get(&pkg.id) else {
+                continue;
+            };
+            if !state.is_active() {
+                continue;
+            }
+            let key = crate::connectors::runtime::connector_session_key_for(session_user_id, &pkg.id);
+            if pkg.kind == crate::connectors::ConnectorKind::BuiltinAdmin {
+                if self.builtin_admin_logged_in() {
+                    crate::connectors::admin::register_tools(
+                        &self.tools,
+                        &key,
+                        self.active_platform_auth(),
+                    );
+                }
+                continue;
+            }
+            // 连接器技能：加载失败只 warn，不影响 MCP 装配。
+            // 技能注册表按用户隔离，plugin_id 沿用不带用户维度的 `connector:<id>`。
+            let skill_key = crate::connectors::runtime::connector_session_key(&pkg.id);
+            crate::connectors::registry::load_connector_skills_into(
+                pkg_io,
+                &skills,
+                pkg,
+                &skill_key,
+            );
+            if pkg.mcp.is_none() {
+                continue;
+            }
+            if pkg.needs_cli_pre_auth() {
+                if let Some(cli) = &pkg.cli {
+                    let platform = crate::connectors::cli::current_platform();
+                    match crate::connectors::cli::check_status(
+                        env.as_ref(),
+                        cli,
+                        platform,
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        Ok(crate::connectors::cli::CliStatus::Connected) => {}
+                        Ok(other) => {
+                            log::info!(
+                                "connector {}: CLI 状态 {other:?}，跳过 MCP 装配",
+                                pkg.id
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "connector {}: CLI 状态检查失败，跳过 MCP 装配: {e:#}",
+                                pkg.id
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+            let token = match crate::connectors::oauth::ensure_fresh_token(
+                &creds,
+                &pkg.id,
+                std::time::Duration::from_secs(10),
+            ) {
+                Ok(Some(t)) => Some(t.access_token),
+                Ok(None) => None,
+                Err(e) => {
+                    log::warn!("connector {}: {e:#}，跳过 MCP 装配", pkg.id);
+                    continue;
+                }
+            };
+            let resolver = crate::connectors::runtime::StorePlaceholderResolver {
+                session_user_id,
+                connector_id: &pkg.id,
+                header_overrides: &state.header_overrides,
+                env_overrides: &state.env_overrides,
+            };
+            let clients = crate::connectors::runtime::activate_connector_mcp(
+                &self.tools,
+                session_user_id,
+                &pkg,
+                &resolver,
+                token.as_deref(),
+                &env,
+            );
+            if !clients.is_empty() {
+                self.mcp_sessions.register(&key, clients);
+            }
+        }
+        self.connectors_synced_users
+            .write()
+            .insert(session_user_id.trim().to_string());
+        Ok(())
+    }
+
+    /// 进程内首次使用时补装连接器会话（服务重启后已启用连接器不会自动装配）。
+    ///
+    /// 登录出口（`apply_plugins_for_user`）、首回合与连接器面板都走这里；
+    /// 装配成功后记入 `connectors_synced_users`，后续调用为 O(1) 跳过。
+    pub fn ensure_connector_sessions_synced(&self, session_user_id: &str) -> anyhow::Result<()> {
+        let uid = session_user_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        if self.connectors_synced_users.read().contains(uid) {
+            return Ok(());
+        }
+        let _gate = self.connectors_sync_gate.lock();
+        if self.connectors_synced_users.read().contains(uid) {
+            return Ok(());
+        }
+        self.sync_connector_sessions(uid)
+    }
+
+    /// 连接器：重新扫描当前用户的双桶（`user` → `org`），发现运行期间新导入的连接器包。
+    ///
+    /// 包缓存按环境维度；运行中新导入的包需要显式重扫才能进入该用户缓存；
+    /// 返回本次扫描到的连接器数量。
+    pub fn connector_rescan(&self, session_user_id: &str) -> anyhow::Result<usize> {
+        let env = self.connector_user_env(session_user_id)?;
+        let count = self.connectors.scan_for(env.as_ref())?;
+        self.reconcile_builtin_admin_package();
+        log::info!("连接器重扫完成（用户 {session_user_id}）：{count} 个");
+        Ok(count)
+    }
+
+    /// 连接器市场：拉取远端目录并叠加当前用户的安装/启用状态。
+    ///
+    /// 拉取成功后写目录缓存；网络失败时回退上次同步的目录缓存（没有缓存才报错）。
+    pub async fn connector_market_catalog(
+        &self,
+        session_user_id: &str,
+    ) -> anyhow::Result<crate::connectors::market::ConnectorMarketCatalog> {
+        let auth = self.active_platform_auth();
+        let remote = match crate::connectors::market::fetch_catalog(&auth).await {
+            Ok(remote) => {
+                if let Err(err) = crate::connectors::sync::write_catalog_cache(&remote) {
+                    log::warn!("connector market: 写目录缓存失败: {err:#}");
+                }
+                remote
+            }
+            Err(err) => match crate::connectors::sync::read_catalog_cache() {
+                Some(cached) => {
+                    log::warn!("connector market: 拉取目录失败，回退目录缓存: {err:#}");
+                    cached
+                }
+                None => return Err(err),
+            },
+        };
+        let env = self.connector_user_env(session_user_id)?;
+        let store = self.connector_state_store(session_user_id)?;
+        let states = store.load();
+        Ok(crate::connectors::market::build_catalog(
+            env.as_ref(),
+            &remote,
+            &self.connectors,
+            &states,
+        ))
+    }
+
+    /// 连接器：后台同步一次（拉目录写缓存 → 按 scope 下载 → default_on 自动启用）。
+    ///
+    /// 只在确实安装/升级了已启用连接器或新启用了 `default_on` 时，才重写合并
+    /// `mcp.json` 并按需同步会话；不无条件重建所有会话，也不做 OAuth / CLI 授权。
+    pub async fn connector_sync_once(
+        &self,
+    ) -> anyhow::Result<crate::connectors::sync::SyncReport> {
+        let auth = self.active_platform_auth();
+        let uid = crate::platform_auth::owner_user_id(&auth)
+            .ok_or_else(|| anyhow::anyhow!(crate::platform_auth::PlatformLoginRequired))?;
+        let env = self.connector_user_env(&uid)?;
+        let store = crate::connectors::registry::ConnectorStateStore::for_env(env.clone());
+        let states = store.load();
+        let report =
+            crate::connectors::sync::sync(&auth, env.as_ref(), &self.connectors, &states)
+                .await?;
+        if report.installed.is_empty() && report.enable.is_empty() {
+            return Ok(report);
+        }
+        for id in &report.enable {
+            store.set_enabled(id, true)?;
+        }
+        let sessions_changed =
+            !report.enable.is_empty() || report.installed.iter().any(|id| store.is_active(id));
+        if sessions_changed {
+            crate::connectors::registry::write_merged_mcp_config(
+                env.as_ref(),
+                &store,
+                &self.connectors,
+            )?;
+            self.sync_connector_sessions(&uid)?;
+        }
+        Ok(report)
+    }
+
+    /// 连接器市场：按 slug 安装远端包（落盘 + 写 `connector.json` + 重扫）。
+    ///
+    /// `activation == "default_on"` 时自动启用（写状态 + 合并 MCP + 同步会话）；
+    /// `optional` 只落盘不启用，但若该连接器此前已启用（升级场景）会重新同步会话。
+    pub async fn connector_market_install(
+        &self,
+        session_user_id: &str,
+        slug: &str,
+    ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
+        let auth = self.active_platform_auth();
+        let env = self.connector_user_env(session_user_id)?;
+        let meta = crate::connectors::market::install_remote(
+            &auth,
+            slug,
+            env.as_ref(),
+            &self.connectors,
+        )
+        .await?;
+        let store = crate::connectors::registry::ConnectorStateStore::for_env(env.clone());
+        let was_active = store.is_active(&meta.id);
+        if meta.activation == crate::connectors::market::DEFAULT_ON_ACTIVATION {
+            self.connector_set_enabled(session_user_id, &meta.id, true)?;
+        } else if was_active {
+            crate::connectors::registry::write_merged_mcp_config(
+                env.as_ref(),
+                &store,
+                &self.connectors,
+            )?;
+            self.sync_connector_sessions(session_user_id)?;
+        }
+        log::info!(
+            "connector {}: 市场安装完成（version={}）",
+            meta.id,
+            meta.version
+        );
+        self.connector_view(session_user_id, &meta.id)
+    }
+
+    /// 连接器：导入本地目录包（目录名作 id，复制到包目录并写 `connector.json`）。
+    ///
+    /// 目标已存在一律拒绝；成功后重扫注册表并返回连接器视图（不自动启用）。
+    pub fn connector_import_local(
+        &self,
+        session_user_id: &str,
+        path: &str,
+    ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
+        let env = self.connector_user_env(session_user_id)?;
+        let meta = crate::connectors::market::import_local_dir(
+            std::path::Path::new(path),
+            env.as_ref(),
+            &self.connectors,
+        )?;
+        log::info!("connector {}: 本地导入完成（{path}）", meta.id);
+        self.connector_view(session_user_id, &meta.id)
+    }
+
+    /// 连接器：当前用户的连接器视图列表（`GET /api/connectors`）。
+    pub fn connector_views(
+        &self,
+        session_user_id: &str,
+    ) -> anyhow::Result<Vec<crate::connectors::registry::ConnectorView>> {
+        self.reconcile_builtin_admin_package();
+        if let Err(err) = self.ensure_connector_sessions_synced(session_user_id) {
+            log::warn!("connectors: ensure sync for view failed user={session_user_id}: {err:#}");
+        }
+        let env = self.connector_user_env(session_user_id)?;
+        let store = self.connector_state_store(session_user_id)?;
+        let states = store.load();
+        let creds = self.connector_creds_store(session_user_id)?;
+        let mut out = Vec::new();
+        for pkg in self.connectors.list_for(env.as_ref()) {
+            out.push(self.connector_view_from(session_user_id, env.as_ref(), &pkg, &states, &creds));
+        }
+        Ok(out)
+    }
+
+    /// 连接器：单个连接器视图。
+    pub fn connector_view(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
+        self.reconcile_builtin_admin_package();
+        let env = self.connector_user_env(session_user_id)?;
+        let pkg = self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
+        let store = self.connector_state_store(session_user_id)?;
+        let states = store.load();
+        let creds = self.connector_creds_store(session_user_id)?;
+        Ok(self.connector_view_from(session_user_id, env.as_ref(), &pkg, &states, &creds))
+    }
+
+    fn connector_view_from(
+        &self,
+        session_user_id: &str,
+        env: &dyn crate::env::Environment,
+        pkg: &crate::connectors::manifest::ConnectorPackage,
+        states: &crate::connectors::registry::ConnectorStatesFile,
+        creds: &crate::connectors::credentials::ConnectorCredentialsStore,
+    ) -> crate::connectors::registry::ConnectorView {
+        let active = states
+            .states
+            .get(&pkg.id)
+            .map(crate::connectors::registry::ConnectorState::is_active)
+            .unwrap_or(false);
+        let auth_mode = match pkg.kind {
+            crate::connectors::ConnectorKind::McpOAuth => "oauth",
+            crate::connectors::ConnectorKind::McpServerSide => "server-side",
+            crate::connectors::ConnectorKind::BuiltinAdmin => "platform",
+            _ => "cli",
+        };
+        let has_token = crate::connectors::oauth::load_token(creds, &pkg.id)
+            .ok()
+            .flatten()
+            .is_some();
+        // server-side 连接器只在存在 HTTP MCP 端点时走 OAuth 授权（端点可能 401 发现，
+        // 如 qcc-company / fbs-connector）；没有 HTTP 端点的保持 `enabled`。
+        let has_http_mcp = pkg.mcp_servers().into_iter().any(|(_, s)| {
+            s.is_http()
+                && s.url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+        });
+        // 探测到免 OAuth 的端点（`initialize` 直接成功）不再要求授权。
+        let no_auth = states
+            .states
+            .get(&pkg.id)
+            .map(|s| s.no_auth)
+            .unwrap_or(false);
+        let needs_oauth = !no_auth
+            && (pkg.kind == crate::connectors::ConnectorKind::McpOAuth
+                || (pkg.kind == crate::connectors::ConnectorKind::McpServerSide
+                    && has_http_mcp));
+        let needs_platform_login = pkg.kind == crate::connectors::ConnectorKind::BuiltinAdmin
+            && !self.builtin_admin_logged_in();
+        // OAuth 已拿到 token 即视为 authorized，不因尚未启用而被 `disabled` 覆盖
+        // （前端据此区分「未连接」与「已授权但未启用」）。
+        let status = if needs_oauth && has_token {
+            "authorized"
+        } else if !active {
+            "disabled"
+        } else if needs_platform_login || needs_oauth {
+            "needs-auth"
+        } else {
+            "enabled"
+        };
+        crate::connectors::registry::ConnectorView {
+            connector_id: pkg.id.clone(),
+            name: pkg.name.clone(),
+            description: pkg.description.clone(),
+            kind: pkg.kind.as_str().to_string(),
+            auth_mode: auth_mode.to_string(),
+            enabled: active,
+            status: status.to_string(),
+            skills: {
+                let override_io = self
+                    .connectors
+                    .packages_dir()
+                    .map(|_| crate::connectors::registry::marketplace_io());
+                let pkg_io: &dyn crate::env::Environment =
+                    override_io.as_deref().unwrap_or(env);
+                crate::connectors::registry::connector_skill_ids(pkg_io, pkg)
+            },
+            tools: self
+                .tools
+                .connector_tool_names_for_connector(session_user_id, &pkg.id),
+            avatar: crate::connectors::registry::connector_avatar_path(&pkg.dir)
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// 连接器头像文件路径（包内 `avatars/*` 图片，回退 `assets/avatar.png`）。
+    pub fn connector_avatar_path(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        self.reconcile_builtin_admin_package();
+        let env = self.connector_user_env(session_user_id)?;
+        Ok(self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .and_then(|pkg| crate::connectors::registry::connector_avatar_path(&pkg.dir)))
+    }
+
+    /// 连接器 OAuth：取 HTTP MCP 端点 URL 与已解析请求头（占位符缺失时 fail closed）。
+    fn connector_mcp_http_target(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<(String, std::collections::HashMap<String, String>)> {
+        let env = self.connector_user_env(session_user_id)?;
+        let pkg = self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
+        let (_, server) = pkg
+            .mcp_servers()
+            .into_iter()
+            .find(|(_, s)| s.is_http() && s.url.as_deref().is_some_and(|u| !u.trim().is_empty()))
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 没有可用的 HTTP MCP 端点"))?;
+        let url = server.url.clone().unwrap_or_default();
+        let state_store = self.connector_state_store(session_user_id)?;
+        let state = state_store.get(connector_id);
+        let resolver = crate::connectors::runtime::StorePlaceholderResolver {
+            session_user_id,
+            connector_id,
+            header_overrides: &state.header_overrides,
+            env_overrides: &state.env_overrides,
+        };
+        // 发现请求带静态头 + 已解析的动态头；占位符缺失时 fail closed。
+        let mut header_map = server.static_headers.clone();
+        for (k, v) in &server.headers {
+            header_map.insert(k.clone(), v.clone());
+        }
+        let headers = crate::connectors::runtime::resolve_map(&header_map, &resolver)
+            .map_err(|e| anyhow::anyhow!("解析连接器 {connector_id} 请求头失败: {e:#}"))?;
+        Ok((url, headers))
+    }
+
+    /// 连接器 OAuth：发起授权（发现 → 绑定 loopback → 复用/动态注册客户端 → 拼授权 URL）。
+    ///
+    /// 返回的 [`crate::connectors::oauth::PendingAuthorization`] 持有 loopback 监听器，
+    /// 必须交给 [`Self::connector_authorize`] 或 `complete_authorization` 收尾。
+    pub async fn connector_authorize_start(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::oauth::PendingAuthorization> {
+        let (url, headers) = self.connector_mcp_http_target(session_user_id, connector_id)?;
+        let creds = self.connector_creds_store(session_user_id)?;
+        let scopes: Vec<String> = Vec::new();
+        let req = crate::connectors::oauth::ConnectorAuthorizeRequest {
+            connector_id,
+            mcp_url: &url,
+            headers: &headers,
+            scopes: &scopes,
+            resource: None,
+            client_name: "Pointer",
+            timeout: crate::connectors::oauth::default_http_timeout(),
+            callback_timeout_secs: 180,
+        };
+        crate::connectors::oauth::start_authorization(&req, &creds).await
+    }
+
+    /// 连接器 OAuth：完整授权（打开浏览器 → 等 loopback 回调 → 换 token → 保存 → 自动启用）。
+    ///
+    /// 供 Tauri / 本地入口使用；服务端 API 用 [`Self::connector_authorize_spawn`]
+    /// 避免阻塞请求（普通路由有 30s 超时）。
+    pub async fn connector_authorize(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::oauth::OAuthToken> {
+        let pending = self
+            .connector_authorize_start(session_user_id, connector_id)
+            .await?;
+        crate::platform_auth::open_url_in_browser(&pending.authorize_url)
+            .map_err(|e| anyhow::anyhow!("打开浏览器失败: {e:#}"))?;
+        let creds = self.connector_creds_store(session_user_id)?;
+        let token =
+            crate::connectors::oauth::complete_authorization(pending, &creds).await?;
+        self.apply_authorized_connector(session_user_id, connector_id)?;
+        Ok(token)
+    }
+
+    /// 授权成功后自动启用该连接器（写状态 + 合并 `mcp.json` + 同步会话）。
+    ///
+    /// 启用失败只记录日志并退回到仅同步会话，避免丢失已保存的 token。
+    fn apply_authorized_connector(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<()> {
+        match self.connector_set_enabled(session_user_id, connector_id, true) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log::warn!("connector {connector_id}: 授权后自动启用失败: {e:#}");
+                self.sync_connector_sessions(session_user_id)
+            }
+        }
+    }
+
+    /// 连接器 OAuth：发起授权并后台等待回调（服务端 API 用，立即返回授权 URL + state）。
+    pub async fn connector_authorize_spawn(
+        self: &Arc<Self>,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::oauth::ConnectorAuthorizeStart> {
+        // 先探测 MCP 端点：免 OAuth 的端点直接启用，避免把 200/202 误报成「未返回 401」。
+        let (url, headers) = self.connector_mcp_http_target(session_user_id, connector_id)?;
+        let probe = {
+            let url = url.clone();
+            let headers = headers.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::connectors::oauth::probe_mcp_endpoint(
+                    &url,
+                    &headers,
+                    crate::connectors::oauth::default_http_timeout(),
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("MCP 端点探测任务失败: {e}"))?
+        };
+        match probe {
+            crate::connectors::oauth::McpEndpointProbe::Open => {
+                let store = self.connector_state_store(session_user_id)?;
+                store.set_no_auth(connector_id, true)?;
+                self.connector_set_enabled(session_user_id, connector_id, true)?;
+                log::info!("connector {connector_id}: MCP 端点免 OAuth，已直接启用");
+                return Ok(crate::connectors::oauth::ConnectorAuthorizeStart {
+                    connector_id: connector_id.to_string(),
+                    authorize_url: String::new(),
+                    state: String::new(),
+                    no_auth: true,
+                });
+            }
+            crate::connectors::oauth::McpEndpointProbe::NeedsOAuth { .. } => {
+                // 之前可能误标为免 OAuth；重新探测要求授权时清除，恢复“需授权”状态。
+                self.connector_state_store(session_user_id)?
+                    .set_no_auth(connector_id, false)?;
+            }
+            crate::connectors::oauth::McpEndpointProbe::Failed { status, body } => {
+                self.connector_state_store(session_user_id)?
+                    .set_no_auth(connector_id, false)?;
+                return Err(anyhow::anyhow!(
+                    "MCP 端点不可用（status={}）：{}",
+                    status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "网络错误".to_string()),
+                    body.chars().take(200).collect::<String>()
+                ));
+            }
+        }
+        let pending = self
+            .connector_authorize_start(session_user_id, connector_id)
+            .await?;
+        let start = pending.start_info();
+        let creds = self.connector_creds_store(session_user_id)?;
+        let core = self.clone();
+        let uid = session_user_id.to_string();
+        let cid = connector_id.to_string();
+        tokio::spawn(async move {
+            match crate::connectors::oauth::complete_authorization(pending, &creds).await {
+                Ok(_) => {
+                    let core2 = core.clone();
+                    let uid2 = uid.clone();
+                    let cid2 = cid.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        core2.apply_authorized_connector(&uid2, &cid2)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            log::info!("connector {cid}: OAuth 授权完成并已自动启用");
+                        }
+                        Ok(Err(e)) => {
+                            log::warn!("connector {cid}: 授权后自动启用失败: {e:#}");
+                        }
+                        Err(e) => log::warn!("connector {cid}: 授权后启用任务失败: {e}"),
+                    }
+                }
+                Err(e) => log::warn!("connector {cid}: OAuth 授权失败: {e:#}"),
+            }
+        });
+        Ok(start)
+    }
+
+    /// 连接器 CLI：取连接器包里的 `cli.json` 配置（不存在时报错）。
+    fn connector_cli_config(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::manifest::CliConfig> {
+        let env = self.connector_user_env(session_user_id)?;
+        let pkg = self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
+        pkg.cli
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 没有 CLI 配置"))
+    }
+
+    fn cli_action_snapshot(
+        map: &ConnectorCliActionMap,
+        connector_id: &str,
+    ) -> crate::connectors::cli::CliActionRuntime {
+        map.lock()
+            .get(connector_id)
+            .map(|rt| rt.lock().clone())
+            .unwrap_or_default()
+    }
+
+    /// 开始一次后台动作：已有运行中的任务时返回 `None`（防重复）。
+    fn start_cli_action(
+        map: &ConnectorCliActionMap,
+        connector_id: &str,
+    ) -> Option<Arc<Mutex<crate::connectors::cli::CliActionRuntime>>> {
+        let mut guard = map.lock();
+        if let Some(cur) = guard.get(connector_id) {
+            if cur.lock().is_running() {
+                return None;
+            }
+        }
+        let rt = Arc::new(Mutex::new(crate::connectors::cli::CliActionRuntime::running()));
+        guard.insert(connector_id.to_string(), rt.clone());
+        Some(rt)
+    }
+
+    /// 请求取消运行中的动作；没有运行中的任务时返回 `false`。
+    fn cancel_cli_action(map: &ConnectorCliActionMap, connector_id: &str) -> bool {
+        let rt = map.lock().get(connector_id).cloned();
+        if let Some(rt) = rt {
+            let guard = rt.lock();
+            if guard.is_running() {
+                guard.request_cancel();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 等运行中的动作停下（取消后流式执行器会在几十毫秒内 kill 进程）。
+    fn wait_cli_action_stopped(
+        map: &ConnectorCliActionMap,
+        connector_id: &str,
+        timeout: std::time::Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let running = map
+                .lock()
+                .get(connector_id)
+                .map(|rt| rt.lock().is_running())
+                .unwrap_or(false);
+            if !running {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// 连接器 CLI：同步检查连接状态与版本（各 5s 超时），并附带后台登录/安装状态快照。
+    pub fn connector_cli_status(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::cli::CliStatusView> {
+        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let platform = crate::connectors::cli::current_platform();
+        let env = self.connector_user_env(session_user_id)?;
+        let action_key = connector_cli_action_key(session_user_id, connector_id);
+        let timeout = std::time::Duration::from_secs(5);
+        let status =
+            crate::connectors::cli::check_status(env.as_ref(), &cli, platform, timeout)?;
+        let version_ok = match crate::connectors::cli::check_version(
+            env.as_ref(),
+            &cli,
+            platform,
+            timeout,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("connector {connector_id}: CLI 版本检查失败: {e:#}");
+                None
+            }
+        };
+        let auth = Self::cli_action_snapshot(&self.connector_cli_auth, &action_key);
+        let install = Self::cli_action_snapshot(&self.connector_cli_install, &action_key);
+        // 已安装判定：有 versionCheck 时以版本满足为准；没有 versionCheck（zspace-nas）
+        // 时看本次安装是否成功，或 status 命令已能匹配（CLI 可运行）。
+        let installed = match version_ok {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                install.state == crate::connectors::cli::CLI_STATE_SUCCEEDED
+                    || matches!(status, crate::connectors::cli::CliStatus::Connected)
+            }
+        };
+        Ok(crate::connectors::cli::CliStatusView {
+            status: status.as_str().to_string(),
+            version_ok,
+            installed,
+            auth_state: auth.state,
+            auth_url: auth.url,
+            auth_output: auth.output,
+            auth_error: auth.error,
+            install_state: install.state,
+            install_output: install.output,
+            install_error: install.error,
+        })
+    }
+
+    /// 连接器 CLI：后台安装（`init`，300s 超时），流式回传安装输出，立即返回 `started`。
+    pub fn connector_cli_install_spawn(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::cli::CliActionStarted> {
+        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let platform = crate::connectors::cli::current_platform();
+        let action_key = connector_cli_action_key(session_user_id, connector_id);
+        if crate::connectors::cli::init_command(&cli, platform).is_none() {
+            return Err(anyhow::anyhow!(
+                "该连接器在平台 `{platform}` 上没有 init 命令"
+            ));
+        }
+        let Some(runtime) = Self::start_cli_action(&self.connector_cli_install, &action_key)
+        else {
+            return Ok(crate::connectors::cli::CliActionStarted { started: false });
+        };
+        let cid = connector_id.to_string();
+        let cancel = runtime.lock().cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            const TIMEOUT_SECS: u64 = 300;
+            let res = {
+                let rt_cb = runtime.clone();
+                let mut on_output = |chunk: &str| rt_cb.lock().append_output(chunk);
+                crate::connectors::cli::run_init_streaming(
+                    &cli,
+                    platform,
+                    std::time::Duration::from_secs(TIMEOUT_SECS),
+                    &cancel,
+                    &mut on_output,
+                )
+            };
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let mut g = runtime.lock();
+            if cancelled {
+                g.state = crate::connectors::cli::CLI_STATE_CANCELLED.to_string();
+                g.error = None;
+                log::info!("connector {cid}: CLI 安装已取消");
+                return;
+            }
+            match res {
+                Ok(out) if out.success() => {
+                    g.state = crate::connectors::cli::CLI_STATE_SUCCEEDED.to_string();
+                    g.error = None;
+                    log::info!("connector {cid}: CLI 安装完成");
+                }
+                Ok(out) => {
+                    let detail = if out.timed_out {
+                        format!("安装超时（{TIMEOUT_SECS}s）")
+                    } else {
+                        crate::connectors::cli::cli_error_detail(&out)
+                    };
+                    log::warn!(
+                        "connector {cid}: CLI 安装失败（exit={}）: {detail}",
+                        out.exit_code
+                    );
+                    g.state = crate::connectors::cli::CLI_STATE_FAILED.to_string();
+                    g.error = Some(detail);
+                }
+                Err(e) => {
+                    let detail = format!("{e:#}");
+                    log::warn!("connector {cid}: CLI 安装失败: {detail}");
+                    g.state = crate::connectors::cli::CLI_STATE_FAILED.to_string();
+                    g.error = Some(detail);
+                }
+            }
+        });
+        Ok(crate::connectors::cli::CliActionStarted { started: true })
+    }
+
+    /// 连接器 CLI：取消运行中的安装（幂等）。
+    pub fn connector_cli_install_cancel(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::cli::CliActionStarted> {
+        let _ = self.connector_cli_config(session_user_id, connector_id)?;
+        let action_key = connector_cli_action_key(session_user_id, connector_id);
+        let started = Self::cancel_cli_action(&self.connector_cli_install, &action_key);
+        if started {
+            log::info!("connector {connector_id}: 已请求取消 CLI 安装");
+        }
+        Ok(crate::connectors::cli::CliActionStarted { started })
+    }
+
+    /// 连接器 CLI：后台登录（`auth` 步骤，300s 超时），流式回传输出与授权链接，
+    /// 成功后同步会话；可被 [`Self::connector_cli_auth_cancel`] 取消。
+    pub fn connector_cli_auth_spawn(
+        self: &Arc<Self>,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::cli::CliActionStarted> {
+        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let platform = crate::connectors::cli::current_platform();
+        let steps = crate::connectors::cli::auth_steps(&cli, platform);
+        if steps.is_empty() {
+            return Err(anyhow::anyhow!(
+                "该连接器在平台 `{platform}` 上没有 auth 命令"
+            ));
+        }
+        let action_key = connector_cli_action_key(session_user_id, connector_id);
+        let Some(runtime) = Self::start_cli_action(&self.connector_cli_auth, &action_key) else {
+            return Ok(crate::connectors::cli::CliActionStarted { started: false });
+        };
+        // 授权链接域名偏好：各步骤的 authUrlDomain + cli 级 authUrlDomain。
+        let domains: Vec<String> = steps
+            .iter()
+            .filter_map(|s| s.auth_url_domain.clone())
+            .chain(cli.auth_url_domain.clone())
+            .collect();
+        let core = self.clone();
+        let uid = session_user_id.to_string();
+        let cid = connector_id.to_string();
+        let cancel = runtime.lock().cancel.clone();
+        tokio::spawn(async move {
+            const TIMEOUT_SECS: u64 = 300;
+            let cli_task = cli.clone();
+            let rt_for_task = runtime.clone();
+            let cid_task = cid.clone();
+            let cancel_task = cancel.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let rt_cb = rt_for_task.clone();
+                let domains_cb = domains;
+                let mut on_output = |chunk: &str| {
+                    let mut g = rt_cb.lock();
+                    g.append_output(chunk);
+                    if g.url.is_none() {
+                        if let Some(url) =
+                            crate::connectors::cli::extract_url_preferring(&g.output, &domains_cb)
+                        {
+                            log::info!("connector {cid_task}: 授权链接已获取: {url}");
+                            g.url = Some(url);
+                        }
+                    }
+                };
+                let res = crate::connectors::cli::run_auth_steps_streaming(
+                    &cli_task,
+                    platform,
+                    std::time::Duration::from_secs(TIMEOUT_SECS),
+                    &cancel_task,
+                    &mut on_output,
+                );
+                // 状态在阻塞线程里直接落定：取消时即使 tokio 调度线程正被同步等待占用，
+                // `connector_cli_status` / `connector_cli_logout` 也能立刻看到终态。
+                let cancelled = cancel_task.load(Ordering::Relaxed);
+                let finish = |state: &str, error: Option<String>| {
+                    let mut g = rt_for_task.lock();
+                    // 失败/取消后旧授权链接已失效，清掉避免用户从弹窗里再次打开触发 Oray state 错误。
+                    if state != crate::connectors::cli::CLI_STATE_SUCCEEDED {
+                        g.url = None;
+                    }
+                    g.state = state.to_string();
+                    g.error = error;
+                };
+                match res {
+                    Ok(_) if !cancelled => {
+                        // 有些 CLI（如 awesun-cli）登录失败仍以 0 退出，只把错误打印到输出；
+                        // 这里再用 status 命令核实，避免把失败误报成登录成功。
+                        let connected = match core.connector_user_env(&uid) {
+                            Ok(env) => {
+                                let mut connected = false;
+                                for attempt in 0..3 {
+                                    match crate::connectors::cli::check_status(
+                                        env.as_ref(),
+                                        &cli_task,
+                                        platform,
+                                        std::time::Duration::from_secs(5),
+                                    ) {
+                                        Ok(crate::connectors::cli::CliStatus::Disconnected)
+                                            if attempt < 2 =>
+                                        {
+                                            std::thread::sleep(std::time::Duration::from_millis(300));
+                                        }
+                                        Ok(crate::connectors::cli::CliStatus::Disconnected) => {
+                                            connected = false;
+                                            break;
+                                        }
+                                        Ok(_) => {
+                                            connected = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "connector {cid_task}: CLI 登录后状态检查失败: {e:#}"
+                                            );
+                                            connected = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                connected
+                            }
+                            Err(e) => {
+                                log::warn!("connector {cid_task}: 读取 CLI 环境失败: {e:#}");
+                                false
+                            }
+                        };
+                        if !connected {
+                            let detail = {
+                                let g = rt_for_task.lock();
+                                crate::connectors::cli::auth_output_error(&cli_task, &g.output)
+                                    .unwrap_or_else(|| {
+                                        "CLI 未登录（退出码 0，但状态检查未通过）".to_string()
+                                    })
+                            };
+                            log::warn!("connector {cid_task}: CLI 登录未生效: {detail}");
+                            finish(crate::connectors::cli::CLI_STATE_FAILED, Some(detail));
+                        } else {
+                            match core.sync_connector_sessions(&uid) {
+                                Ok(()) => log::info!("connector {cid_task}: CLI 登录完成并已同步"),
+                                Err(e) => {
+                                    log::warn!("connector {cid_task}: CLI 登录后同步失败: {e:#}")
+                                }
+                            }
+                            finish(crate::connectors::cli::CLI_STATE_SUCCEEDED, None);
+                        }
+                    }
+                    Ok(_) => {
+                        log::info!("connector {cid_task}: CLI 登录已取消");
+                        finish(crate::connectors::cli::CLI_STATE_CANCELLED, None);
+                    }
+                    Err(e) => {
+                        if cancelled {
+                            log::info!("connector {cid_task}: CLI 登录已取消");
+                            finish(crate::connectors::cli::CLI_STATE_CANCELLED, None);
+                        } else {
+                            // 失败文案优先用 cli.json 的 authFailureCleanups（如豆包账号策略错误）。
+                            let detail = {
+                                let g = rt_for_task.lock();
+                                crate::connectors::cli::cleanup_error_message(&cli_task, &g.output)
+                                    .unwrap_or_else(|| format!("{e:#}"))
+                            };
+                            log::warn!("connector {cid_task}: CLI 登录失败: {detail}");
+                            finish(crate::connectors::cli::CLI_STATE_FAILED, Some(detail));
+                        }
+                    }
+                }
+            });
+            if let Err(e) = task.await {
+                log::warn!("connector {cid}: CLI 登录任务失败: {e}");
+                let mut g = runtime.lock();
+                if g.is_running() {
+                    g.state = crate::connectors::cli::CLI_STATE_FAILED.to_string();
+                    g.error = Some(format!("登录任务失败: {e}"));
+                }
+            }
+        });
+        Ok(crate::connectors::cli::CliActionStarted { started: true })
+    }
+
+    /// 连接器 CLI：取消运行中的登录（幂等：没有运行中的任务返回 `started=false`）。
+    pub fn connector_cli_auth_cancel(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::cli::CliActionStarted> {
+        let _ = self.connector_cli_config(session_user_id, connector_id)?;
+        let action_key = connector_cli_action_key(session_user_id, connector_id);
+        let started = Self::cancel_cli_action(&self.connector_cli_auth, &action_key);
+        if started {
+            log::info!("connector {connector_id}: 已请求取消 CLI 登录");
+        }
+        Ok(crate::connectors::cli::CliActionStarted { started })
+    }
+
+    /// 连接器 CLI：同步登出（`unAuth`，30s 超时）并返回执行结果。
+    ///
+    /// - 先取消运行中的登录 / 安装，避免后台进程在登出后重新写入配置；
+    /// - 未配置 / 未登录视为成功（幂等）。
+    pub fn connector_cli_logout(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<crate::connectors::cli::CliCommandResult> {
+        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let platform = crate::connectors::cli::current_platform();
+        let action_key = connector_cli_action_key(session_user_id, connector_id);
+        Self::cancel_cli_action(&self.connector_cli_auth, &action_key);
+        Self::cancel_cli_action(&self.connector_cli_install, &action_key);
+        Self::wait_cli_action_stopped(
+            &self.connector_cli_auth,
+            &action_key,
+            std::time::Duration::from_secs(2),
+        );
+        Self::wait_cli_action_stopped(
+            &self.connector_cli_install,
+            &action_key,
+            std::time::Duration::from_secs(2),
+        );
+        // 若后台任务尚未被调度（或仍在收尾），直接落成「已取消」终态：取消标志已置位，
+        // 任务真正停下时同样写入 cancelled，不会误标 succeeded / failed。
+        for map in [&self.connector_cli_auth, &self.connector_cli_install] {
+            if let Some(rt) = map.lock().get(&action_key) {
+                let mut g = rt.lock();
+                if g.is_running() {
+                    g.state = crate::connectors::cli::CLI_STATE_CANCELLED.to_string();
+                    g.error = None;
+                }
+            }
+        }
+        let env = self.connector_user_env(session_user_id)?;
+        let out = crate::connectors::cli::run_un_auth(
+            env.as_ref(),
+            &cli,
+            platform,
+            std::time::Duration::from_secs(30),
+        )?;
+        let result = crate::connectors::cli::logout_result(out);
+        // 登出后清空登录状态快照（保留取消标志，旧任务若仍在收尾不会误标 succeeded）。
+        if let Some(rt) = self.connector_cli_auth.lock().get(&action_key) {
+            let mut g = rt.lock();
+            if !g.is_running() {
+                *g = crate::connectors::cli::CliActionRuntime::default();
+            }
+        }
+        log::info!(
+            "connector {connector_id}: CLI 登出{}",
+            if result.success { "完成" } else { "失败" }
+        );
+        Ok(result)
+    }
+
     /// 卸载插件并注销其能力，同时从其技能启用列表中移除插件技能。
     pub fn plugin_uninstall(&self, id: &str) -> anyhow::Result<()> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let scope = bound_plugin_scope();
-        // 卸载前收集该插件注册的技能 id（卸载后 registry 已注销，取不到）
-        let plugin_skill_ids: Vec<String> = self
-            .skills()
-            .list()
-            .iter()
-            .filter(|s| s.plugin_id.as_deref() == Some(id))
-            .map(|s| s.id.clone())
-            .collect();
+        // 卸载前收集该插件的技能 id：专家技能已不进全局注册表，要从插件目录读取；
+        // 普通插件仍从注册表收集（卸载后 registry 已注销，取不到）。
+        let mut plugin_skill_ids: Vec<String> = self
+            .plugins
+            .get(&scope, id)
+            .map(|r| {
+                crate::plugins::registry::plugin_skill_views(&r, env.as_ref())
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        plugin_skill_ids.extend(
+            self.skills()
+                .list()
+                .iter()
+                .filter(|s| s.plugin_id.as_deref() == Some(id))
+                .map(|s| s.id.clone()),
+        );
+        plugin_skill_ids.sort();
+        plugin_skill_ids.dedup();
         self.plugins.uninstall(env.as_ref(), &scope, id)?;
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
@@ -1411,14 +2888,29 @@ impl AppState {
         Ok(())
     }
 
-    /// 卸载插件后，把该插件的技能 id 从所有 agent 的启用列表移除并落盘，
-    /// 避免残留 id 出现在 `<available_skills>` 注入占位。
-    /// 幂等：仅移除不新增；插件技能为空时也允许。
-    fn remove_plugin_skills_from_overrides(
+    /// 登录装配后清理历史版本写入的专家技能开关：专家技能不再进常规技能集合，
+    /// 残留的 `On` 会变成 missing id。
+    fn cleanup_expert_skill_overrides(
         &self,
-        plugin_id: &str,
-        skill_ids: &[String],
+        scope: &str,
+        env: &dyn crate::env::Environment,
     ) -> anyhow::Result<()> {
+        let mut skill_ids = Vec::new();
+        for record in self.plugins.list(scope).iter().filter(|r| r.is_expert()) {
+            skill_ids.extend(
+                crate::plugins::registry::plugin_skill_views(record, env)
+                    .into_iter()
+                    .map(|s| s.id),
+            );
+        }
+        if skill_ids.is_empty() {
+            return Ok(());
+        }
+        self.remove_skill_ids_from_overrides(&skill_ids)
+    }
+
+    /// 从所有 agent 的启用列表移除指定技能 id 并落盘（幂等）。
+    fn remove_skill_ids_from_overrides(&self, skill_ids: &[String]) -> anyhow::Result<()> {
         if skill_ids.is_empty() {
             return Ok(());
         }
@@ -1434,6 +2926,21 @@ impl AppState {
         if changed {
             self.save_user_settings(&user)?;
         }
+        Ok(())
+    }
+
+    /// 卸载插件后，把该插件的技能 id 从所有 agent 的启用列表移除并落盘，
+    /// 避免残留 id 出现在 `<available_skills>` 注入占位。
+    /// 幂等：仅移除不新增；插件技能为空时也允许。
+    fn remove_plugin_skills_from_overrides(
+        &self,
+        plugin_id: &str,
+        skill_ids: &[String],
+    ) -> anyhow::Result<()> {
+        if skill_ids.is_empty() {
+            return Ok(());
+        }
+        self.remove_skill_ids_from_overrides(skill_ids)?;
         log::info!(
             "plugin {}: 从启用列表移除 {} 个技能",
             plugin_id,
@@ -1697,10 +3204,48 @@ impl AppState {
         plugin_id: &str,
         record: &crate::plugins::registry::PluginRecord,
     ) -> crate::plugins::registry::PluginView {
-        crate::plugins::registry::PluginView::from_record_with_degraded(
+        let skills = match self.bind_plugin_user_env() {
+            Ok((env, _guard)) => {
+                crate::plugins::registry::plugin_skill_views(record, env.as_ref())
+            }
+            Err(err) => {
+                log::warn!("plugins: load skill views for {plugin_id} failed: {err:#}");
+                Vec::new()
+            }
+        };
+        crate::plugins::registry::PluginView::from_record_with_skills(
             record,
             self.mcp_sessions.is_degraded(plugin_id),
+            skills,
         )
+    }
+
+    /// 批量构造插件视图：只绑定一次用户环境，避免列表页为每个专家重复绑环境。
+    pub fn plugin_views(
+        &self,
+        records: &[crate::plugins::registry::PluginRecord],
+    ) -> Vec<crate::plugins::registry::PluginView> {
+        let bound = self.bind_plugin_user_env();
+        let env = match &bound {
+            Ok((env, _guard)) => Some(env.as_ref()),
+            Err(err) => {
+                log::warn!("plugins: batch skill views skipped, cannot bind env: {err:#}");
+                None
+            }
+        };
+        records
+            .iter()
+            .map(|r| {
+                let skills = env
+                    .map(|e| crate::plugins::registry::plugin_skill_views(r, e))
+                    .unwrap_or_default();
+                crate::plugins::registry::PluginView::from_record_with_skills(
+                    r,
+                    self.mcp_sessions.is_degraded(&r.id),
+                    skills,
+                )
+            })
+            .collect()
     }
 
     /// 探测本机外部插件来源（Claude Code / Codex），供「导入」入口列出可导入项。
@@ -1779,6 +3324,7 @@ impl AppState {
     pub fn start_background_tasks(self: &Arc<Self>) {
         crate::skills::curator::start_background_loop(self.clone());
         crate::skills::org_sync::start_background_loop(self.clone());
+        crate::connectors::sync::start_background_loop(self.clone());
     }
 
     /// Build a [`crate::dispatcher::RunDispatcher`] backed by this state.
@@ -3221,6 +4767,196 @@ mod active_main_task_board_tests {
         assert!(!disabled.enabled, "返回值应标记未启用");
     }
 
+    /// 会话召唤读写：按会话隔离，规范化去重，空召唤等价清除。
+    #[test]
+    fn session_summons_roundtrip_is_per_conversation() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        assert!(state.session_summons("conv-1").is_empty());
+
+        let saved = state.set_session_summons(
+            "conv-1",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some("  workbuddy.demo  ".into()),
+                skill_ids: vec![" b ".into(), "a".into(), "a".into(), "".into()],
+            },
+        );
+        assert_eq!(saved.expert_id.as_deref(), Some("workbuddy.demo"));
+        assert_eq!(saved.skill_ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(state.session_summons("conv-1"), saved);
+        assert!(state.session_summons("conv-2").is_empty());
+
+        // 空召唤等价清除。
+        state.set_session_summons(
+            "conv-1",
+            crate::chat_service::app_state::SessionSummons::default(),
+        );
+        assert!(state.session_summons("conv-1").is_empty());
+
+        state.set_session_summons("conv-1", saved);
+        state.clear_session_summons("conv-1");
+        assert!(state.session_summons("conv-1").is_empty());
+    }
+
+    /// 会话召唤专家插件：skills/agents 只进本回合 fork 出来的注册表，全局基表
+    /// 和插件启用状态不变；`skill_read` 的会话 overlay 只在被召唤的会话可见。
+    #[test]
+    fn session_summons_loads_expert_catalog_into_turn_registries_only() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
+        let plugin_id = "com.example.session-expert";
+        crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+            .expect("write example plugin");
+        state.plugins.scan_bound().expect("scan");
+        // 未启用：全局注册表里没有该插件的技能 / agent。
+        assert!(state.skills().get("demo-skill").is_none());
+        assert!(state.agents().get("demo-agent").is_none());
+
+        state.set_session_summons(
+            "conv-expert",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec!["extra-skill".to_string()],
+            },
+        );
+        let base_skills = state.skills();
+        let base_agents = state.agents();
+        let applied = state.apply_session_summons(
+            "conv-expert",
+            base_skills.clone(),
+            base_agents.clone(),
+            &env,
+        );
+
+        assert_eq!(applied.lead_agent_id.as_deref(), Some("demo-agent"));
+        let expert_skill = applied.skills.get("demo-skill").expect("expert skill loaded");
+        assert_eq!(expert_skill.plugin_id.as_deref(), Some(plugin_id));
+        let expert_agent = applied.agents.get("demo-agent").expect("expert agent loaded");
+        assert_eq!(expert_agent.def().plugin_id.as_deref(), Some(plugin_id));
+        assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
+        assert!(applied.skill_ids.contains(&"extra-skill".to_string()));
+
+        // 全局基表未被污染，插件也没有被自动启用。
+        assert!(base_skills.get("demo-skill").is_none());
+        assert!(base_agents.get("demo-agent").is_none());
+        assert!(state.plugins.get(&state.plugin_scope(), plugin_id).is_some());
+        assert!(!state.plugin_list().iter().any(|p| p.id == plugin_id && p.enabled));
+
+        // skill_read 的会话 overlay：只有被召唤的会话能读到专家技能。
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        assert!(state
+            .skill_store
+            .for_conversation(uid, "conv-expert")
+            .get("demo-skill")
+            .is_some());
+        assert!(state
+            .skill_store
+            .for_conversation(uid, "conv-other")
+            .get("demo-skill")
+            .is_none());
+
+        // build_plan：专家 agent 作为本回合 lead，召唤技能进入 resolved_skill_ids。
+        let mut agent_skill_state = crate::models::AgentSkillState::new();
+        applied.apply_skill_toggles(&mut agent_skill_state, applied.lead_agent_id.as_deref());
+        let plan = crate::agents::AgentOrchestrator::build_plan(
+            &applied.agents,
+            &applied.skills,
+            env.as_ref(),
+            &state.tools,
+            &[],
+            &agent_skill_state,
+            applied.lead_agent_id.as_deref(),
+            crate::models::ComputerDelegation::Confirm,
+        );
+        assert_eq!(plan.lead_agent_id, "demo-agent");
+        assert!(
+            plan.resolved_skill_ids.contains(&"demo-skill".to_string()),
+            "resolved={:?}",
+            plan.resolved_skill_ids
+        );
+
+        // 下一回合不再召唤 → overlay 清掉，注册表回到基表。
+        state.clear_session_summons("conv-expert");
+        let applied = state.apply_session_summons(
+            "conv-expert",
+            base_skills.clone(),
+            base_agents.clone(),
+            &env,
+        );
+        assert!(applied.lead_agent_id.is_none());
+        assert!(applied.skills.get("demo-skill").is_none());
+        assert!(state
+            .skill_store
+            .for_conversation(uid, "conv-expert")
+            .get("demo-skill")
+            .is_none());
+    }
+
+    #[test]
+    fn plugin_enable_expert_keeps_skill_out_of_base_and_general_overrides() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
+        let plugin_id = "com.example.expert-enable";
+        let dir = crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+            .expect("write example plugin");
+        let manifest_path = dir.join("pointer-plugin.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .expect("read manifest")
+            .replace(
+                "description = \"P1 验收示例插件\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+            );
+        std::fs::write(&manifest_path, manifest).expect("write expert manifest");
+
+        state.plugins.scan_bound().expect("scan");
+        let record = state.plugin_enable(plugin_id).expect("enable");
+        assert!(record.is_expert());
+        assert!(
+            state.skills().get("demo-skill").is_none(),
+            "专家启用后技能不能进全局常规技能集合"
+        );
+        let user = state.load_user_settings();
+        let general = user
+            .agent_skill_state
+            .get("general")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !general.contains_key("demo-skill"),
+            "专家技能不能自动写进 general: {general:?}"
+        );
+
+        let view = state.plugin_view(plugin_id, &record);
+        assert_eq!(view.skills.len(), 1);
+        assert_eq!(view.skills[0].id, "demo-skill");
+
+        state.set_session_summons(
+            "conv-expert-enable",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec![],
+            },
+        );
+        let applied = state.apply_session_summons(
+            "conv-expert-enable",
+            state.skills(),
+            state.agents(),
+            &env,
+        );
+        assert!(applied.skills.get("demo-skill").is_some());
+        assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
+    }
+
     /// 插件启用后：其技能自动加入 general 的 agentSkillState（落盘），
     /// 且来源标注带 plugin_id（前端据此显示「插件 · superpowers」）。
     #[test]
@@ -3983,6 +5719,7 @@ mod active_main_task_board_tests {
             env: Default::default(),
             url: None,
             headers: None,
+            ..Default::default()
         }];
         state
             .save_user_settings_for(Some(uid), &seed)
@@ -5505,6 +7242,7 @@ mod skills_ui_bind_tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
         assert!(crate::env::current_env().is_none());
         let kept = state.skills().reload_meta(None).expect("skip wipe");
@@ -5513,6 +7251,1162 @@ mod skills_ui_bind_tests {
             state.skills().get("kept-org").is_some(),
             "no-env reload_meta must keep external skills"
         );
+    }
+}
+
+#[cfg(test)]
+mod connector_tests {
+    use super::AppState;
+    use crate::connectors::credentials::ConnectorCredentialsStore;
+    use crate::connectors::oauth::{self, OAuthClient, OAuthMeta, OAuthToken};
+    use crate::platform_auth::LOCAL_USER_ID;
+    use crate::test_support::isolate_app_data_dir;
+    use std::io::{Read as _, Write as _};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_connector(root: &std::path::Path, id: &str, mcp_url: &str, skill_name: Option<&str>) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp = serde_json::json!({
+            "mcpServers": { id: { "type": "streamableHttp", "url": mcp_url } }
+        });
+        std::fs::write(dir.join("mcp.json"), mcp.to_string()).unwrap();
+        if let Some(name) = skill_name {
+            let sdir = dir.join("skills").join(name);
+            std::fs::create_dir_all(&sdir).unwrap();
+            std::fs::write(
+                sdir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: demo skill\n---\n\n# {name}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    /// 写一个 server-side（带静态请求头）的 HTTP MCP 连接器，分类为 `McpServerSide`。
+    fn write_server_side_connector(root: &std::path::Path, id: &str, mcp_url: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp = serde_json::json!({
+            "mcpServers": { id: {
+                "type": "streamableHttp",
+                "url": mcp_url,
+                "staticHeaders": { "X-Test-Source": id }
+            } }
+        });
+        std::fs::write(dir.join("mcp.json"), mcp.to_string()).unwrap();
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// 最小 token 端点 mock：接受一次 POST，返回新的 access_token。
+    fn spawn_token_mock(access_token: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = serde_json::json!({
+                    "access_token": access_token,
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/token")
+    }
+
+    #[test]
+    fn rescan_discovers_packages_imported_after_startup() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root.clone()));
+        assert_eq!(state.connector_rescan(LOCAL_USER_ID).unwrap(), 0);
+        assert!(state.connector_views(LOCAL_USER_ID).unwrap().is_empty());
+
+        // 运行期间新导入的包：重扫前缓存为空，重扫后立即可见。
+        write_connector(&root, "demo-oauth", "http://127.0.0.1:1/mcp", None);
+        assert_eq!(state.connector_rescan(LOCAL_USER_ID).unwrap(), 1);
+        let views = state.connector_views(LOCAL_USER_ID).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].connector_id, "demo-oauth");
+    }
+
+    #[test]
+    fn connector_views_expose_avatar_path() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(&root, "with-avatar", "http://127.0.0.1:1/mcp", None);
+        write_connector(&root, "plain", "http://127.0.0.1:2/mcp", None);
+        let avatar_dir = root.join("with-avatar/avatars");
+        std::fs::create_dir_all(&avatar_dir).unwrap();
+        std::fs::write(avatar_dir.join("icon.png"), b"png").unwrap();
+
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root.clone()));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let views = state.connector_views(uid).unwrap();
+        let with_avatar = views
+            .iter()
+            .find(|v| v.connector_id == "with-avatar")
+            .unwrap();
+        let expected = root.join("with-avatar/avatars/icon.png");
+        assert_eq!(
+            with_avatar.avatar.as_deref(),
+            Some(expected.to_str().unwrap())
+        );
+        let plain = views.iter().find(|v| v.connector_id == "plain").unwrap();
+        assert_eq!(plain.avatar, None);
+        assert_eq!(
+            state.connector_avatar_path(uid, "with-avatar").unwrap(),
+            Some(expected)
+        );
+        assert_eq!(state.connector_avatar_path(uid, "plain").unwrap(), None);
+        assert!(state.connector_avatar_path(uid, "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn enable_loads_skills_and_disable_unregisters_them() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(
+            &root,
+            "demo-oauth",
+            "http://127.0.0.1:1/mcp",
+            Some("demo-skill"),
+        );
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let views = state.connector_views(uid).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].connector_id, "demo-oauth");
+        assert!(!views[0].enabled);
+        assert_eq!(views[0].status, "disabled");
+        assert_eq!(views[0].auth_mode, "oauth");
+        assert_eq!(views[0].skills, vec!["demo-skill".to_string()]);
+
+        state
+            .connector_set_enabled(uid, "demo-oauth", true)
+            .unwrap();
+        let view = state.connector_view(uid, "demo-oauth").unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.status, "needs-auth");
+        let skill = state
+            .skills_for(uid)
+            .get("demo-skill")
+            .expect("启用后应加载连接器技能");
+        assert_eq!(skill.plugin_id.as_deref(), Some("connector:demo-oauth"));
+        assert_eq!(skill.provenance, "external");
+        assert!(skill.default_enabled, "启用连接器后技能应自动生效");
+        assert!(state
+            .skills_for(uid)
+            .default_enabled_ids()
+            .contains(&"demo-skill".to_string()));
+
+        state
+            .connector_set_enabled(uid, "demo-oauth", false)
+            .unwrap();
+        assert!(
+            state.skills_for(uid).get("demo-skill").is_none(),
+            "禁用后应注销连接器技能"
+        );
+        let view = state.connector_view(uid, "demo-oauth").unwrap();
+        assert!(!view.enabled);
+        assert_eq!(view.status, "disabled");
+        assert!(state.connector_set_enabled(uid, "missing", true).is_err());
+    }
+
+    #[test]
+    fn no_auth_connector_enabled_reports_enabled_not_needs_auth() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(&root, "demo-open", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let store = state.connector_state_store(uid).unwrap();
+        store.set_no_auth("demo-open", true).unwrap();
+        state.connector_set_enabled(uid, "demo-open", true).unwrap();
+        let view = state.connector_view(uid, "demo-open").unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.status, "enabled", "免 OAuth 端点启用后不应再显示待授权");
+    }
+
+    #[test]
+    fn server_side_http_connector_reports_oauth_status() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_server_side_connector(&root, "demo-server-side", "http://127.0.0.1:1/mcp");
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        state
+            .connector_set_enabled(uid, "demo-server-side", true)
+            .unwrap();
+        let view = state.connector_view(uid, "demo-server-side").unwrap();
+        assert_eq!(view.kind, "mcp-server-side");
+        assert_eq!(view.auth_mode, "server-side");
+        assert_eq!(view.status, "needs-auth", "无 token 的 server-side 应显示待授权");
+
+        let creds = ConnectorCredentialsStore::for_env(state.connector_user_env(uid).unwrap());
+        oauth::save_token(
+            &creds,
+            "demo-server-side",
+            &OAuthToken {
+                access_token: "at-1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let view = state.connector_view(uid, "demo-server-side").unwrap();
+        assert_eq!(view.status, "authorized", "有 token 的 server-side 应显示已授权");
+    }
+
+    #[test]
+    fn oauth_connector_with_token_stays_authorized_after_disable() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(&root, "demo-oauth", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let creds = ConnectorCredentialsStore::for_env(state.connector_user_env(uid).unwrap());
+        oauth::save_token(
+            &creds,
+            "demo-oauth",
+            &OAuthToken {
+                access_token: "at-1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        state
+            .connector_set_enabled(uid, "demo-oauth", true)
+            .unwrap();
+        assert_eq!(
+            state.connector_view(uid, "demo-oauth").unwrap().status,
+            "authorized"
+        );
+
+        // 禁用后仍保留 authorized：已授权但未启用，不被 disabled 覆盖。
+        state
+            .connector_set_enabled(uid, "demo-oauth", false)
+            .unwrap();
+        let view = state.connector_view(uid, "demo-oauth").unwrap();
+        assert!(!view.enabled);
+        assert_eq!(view.status, "authorized");
+
+        // 说明：local 档位是单机单用户（所有账号共用宿主家目录，见 user_data_paths
+        // 的 local_tier_shares_one_host_home_across_accounts），跨用户隔离由独立环境
+        // （容器档位 / 各自 home_root）保证，见 connectors::registry / credentials 的
+        // `*_is_isolated_between_envs` 与 `connector_tool_names_for` 测试。
+    }
+
+    #[test]
+    fn authorization_success_enables_connector_automatically() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(&root, "demo-oauth", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let creds = ConnectorCredentialsStore::for_env(state.connector_user_env(uid).unwrap());
+        oauth::save_token(
+            &creds,
+            "demo-oauth",
+            &OAuthToken {
+                access_token: "at-1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !state.connector_view(uid, "demo-oauth").unwrap().enabled,
+            "授权前未启用"
+        );
+
+        // 授权成功后的收尾：自动启用 + 同步会话。
+        state
+            .apply_authorized_connector(uid, "demo-oauth")
+            .unwrap();
+        let view = state.connector_view(uid, "demo-oauth").unwrap();
+        assert!(view.enabled, "授权成功后应自动启用");
+        assert_eq!(view.status, "authorized");
+    }
+
+    #[test]
+    fn sync_refreshes_expired_token_before_activation() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(&root, "demo-oauth", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let token_endpoint = spawn_token_mock("at-new");
+        let creds = ConnectorCredentialsStore::for_env(state.connector_user_env(uid).unwrap());
+        oauth::save_token(
+            &creds,
+            "demo-oauth",
+            &OAuthToken {
+                access_token: "at-old".into(),
+                refresh_token: Some("rt-1".into()),
+                expires_at: Some(now_secs().saturating_sub(10)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        oauth::save_client(
+            &creds,
+            "demo-oauth",
+            &OAuthClient {
+                client_id: "cid".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        oauth::save_meta(
+            &creds,
+            "demo-oauth",
+            &OAuthMeta {
+                token_endpoint,
+                resource: Some("http://127.0.0.1:1/mcp".into()),
+            },
+        )
+        .unwrap();
+
+        state
+            .connector_set_enabled(uid, "demo-oauth", true)
+            .unwrap();
+        let saved = oauth::load_token(&creds, "demo-oauth")
+            .unwrap()
+            .expect("token 应存在");
+        assert_eq!(saved.access_token, "at-new", "过期 token 应被自动刷新并落盘");
+        assert_eq!(saved.refresh_token.as_deref(), Some("rt-1"));
+        let view = state.connector_view(uid, "demo-oauth").unwrap();
+        assert_eq!(view.status, "authorized");
+    }
+
+    fn write_cli_connector(root: &std::path::Path, id: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let platform = crate::connectors::cli::current_platform();
+        let cli = format!(
+            r#"{{
+                "init": {{"{platform}": "echo installed"}},
+                "versionCheck": {{"command": {{"{platform}": "echo 1.2.3"}}, "minVersion": "1.0.0"}},
+                "status": {{"{platform}": "echo Authenticated"}},
+                "statusMatch": "Authenticated",
+                "auth": {{"{platform}": "echo auth-ok"}},
+                "unAuth": {{"{platform}": "echo logged-out"}}
+            }}"#
+        );
+        std::fs::write(dir.join("cli.json"), cli).unwrap();
+    }
+
+    #[test]
+    fn cli_status_and_logout_return_expected_shapes() {
+        if crate::env::skip_test_without_posix_shell("connector cli status/logout") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_cli_connector(&root, "demo-cli");
+        write_connector(&root, "demo-mcp", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        let view = state.connector_cli_status(LOCAL_USER_ID, "demo-cli").unwrap();
+        assert_eq!(view.status, "connected");
+        assert_eq!(view.version_ok, Some(true));
+
+        let out = state.connector_cli_logout(LOCAL_USER_ID, "demo-cli").unwrap();
+        assert!(out.success, "{out:?}");
+        assert!(out.stdout.contains("logged-out"), "{out:?}");
+
+        // 没有 CLI 配置 / 不存在的连接器 → 报错。
+        assert!(state.connector_cli_status(LOCAL_USER_ID, "demo-mcp").is_err());
+        assert!(state.connector_cli_status(LOCAL_USER_ID, "missing").is_err());
+        assert!(state.connector_cli_logout(LOCAL_USER_ID, "demo-mcp").is_err());
+    }
+
+    #[tokio::test]
+    async fn cli_install_and_auth_spawn_start_background_tasks() {
+        if crate::env::skip_test_without_posix_shell("connector cli install/auth") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_cli_connector(&root, "demo-cli");
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        let started = state.connector_cli_install_spawn(LOCAL_USER_ID, "demo-cli").unwrap();
+        assert!(started.started);
+        let started = state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "demo-cli")
+            .unwrap();
+        assert!(started.started);
+        // 让后台 mock 命令跑完（echo）。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        assert!(state.connector_cli_install_spawn(LOCAL_USER_ID, "missing").is_err());
+        assert!(state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "missing")
+            .is_err());
+    }
+
+    fn write_cli_raw(root: &std::path::Path, id: &str, cli_json: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cli.json"), cli_json).unwrap();
+    }
+
+    async fn wait_cli_view<F>(
+        state: &AppState,
+        id: &str,
+        mut pred: F,
+    ) -> crate::connectors::cli::CliStatusView
+    where
+        F: FnMut(&crate::connectors::cli::CliStatusView) -> bool,
+    {
+        for _ in 0..120 {
+            let view = state.connector_cli_status(LOCAL_USER_ID, id).unwrap();
+            if pred(&view) {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!(
+            "等待 CLI 状态超时: {:?}",
+            state.connector_cli_status(LOCAL_USER_ID, id).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_auth_streams_url_and_reaches_succeeded() {
+        if crate::env::skip_test_without_posix_shell("connector cli auth streaming") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let cmd = "echo 'https://open.feishu.cn/page/cli?code=1'";
+        write_cli_raw(
+            &root,
+            "demo-auth",
+            &format!(
+                r#"{{"auth":{{"{platform}":{}}},"authUrlDomain":"open.feishu.cn"}}"#,
+                serde_json::to_string(cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        let before = state.connector_cli_status(LOCAL_USER_ID, "demo-auth").unwrap();
+        assert_eq!(before.auth_state, "idle");
+        assert_eq!(before.install_state, "idle");
+        assert!(before.auth_url.is_none());
+
+        let started = state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "demo-auth")
+            .unwrap();
+        assert!(started.started);
+        let view = wait_cli_view(&state, "demo-auth", |v| v.auth_state != "running").await;
+        assert_eq!(view.auth_state, "succeeded", "{view:?}");
+        assert_eq!(
+            view.auth_url.as_deref(),
+            Some("https://open.feishu.cn/page/cli?code=1"),
+            "{view:?}"
+        );
+        assert!(view.auth_output.contains("open.feishu.cn"), "{view:?}");
+        assert!(view.auth_error.is_none(), "{view:?}");
+    }
+
+    #[tokio::test]
+    async fn cli_auth_failure_records_error() {
+        if crate::env::skip_test_without_posix_shell("connector cli auth failure") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let cmd = r#"echo '{"ok":false,"error":{"message":"denied by policy"}}' >&2; exit 2"#;
+        write_cli_raw(
+            &root,
+            "demo-fail",
+            &format!(
+                r#"{{"auth":{{"{platform}":{}}}}}"#,
+                serde_json::to_string(cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "demo-fail")
+            .unwrap();
+        let view = wait_cli_view(&state, "demo-fail", |v| v.auth_state == "failed").await;
+        let err = view.auth_error.clone().unwrap_or_default();
+        assert!(err.contains("denied by policy"), "{err:?} / {view:?}");
+    }
+
+    #[tokio::test]
+    async fn cli_auth_zero_exit_without_login_records_error() {
+        if crate::env::skip_test_without_posix_shell("connector cli auth silent failure") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let cmd = "echo 'Error: State parameter error'; exit 0";
+        write_cli_raw(
+            &root,
+            "demo-silent-fail",
+            &format!(
+                r#"{{"auth":{{"{platform}":{}}},"status":{{"{platform}":"echo Not logged in"}},"statusMatch":"Logged in as"}}"#,
+                serde_json::to_string(cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "demo-silent-fail")
+            .unwrap();
+        let view = wait_cli_view(&state, "demo-silent-fail", |v| v.auth_state == "failed").await;
+        let err = view.auth_error.clone().unwrap_or_default();
+        assert!(err.contains("State parameter error"), "{err:?} / {view:?}");
+    }
+
+    #[tokio::test]
+    async fn cli_auth_cancel_kills_running_process() {
+        if crate::env::skip_test_without_posix_shell("connector cli auth cancel") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let cmd = "echo 'https://open.feishu.cn/page/cli?code=c'; sleep 30";
+        write_cli_raw(
+            &root,
+            "demo-cancel",
+            &format!(
+                r#"{{"auth":{{"{platform}":{}}},"authUrlDomain":"open.feishu.cn"}}"#,
+                serde_json::to_string(cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "demo-cancel")
+            .unwrap();
+        // 运行中且已捕获授权链接。
+        let running = wait_cli_view(&state, "demo-cancel", |v| {
+            v.auth_state == "running" && v.auth_url.is_some()
+        })
+        .await;
+        assert_eq!(
+            running.auth_url.as_deref(),
+            Some("https://open.feishu.cn/page/cli?code=c")
+        );
+
+        let started = std::time::Instant::now();
+        let cancel = state.connector_cli_auth_cancel(LOCAL_USER_ID, "demo-cancel").unwrap();
+        assert!(cancel.started);
+        let view = wait_cli_view(&state, "demo-cancel", |v| {
+            v.auth_state == "cancelled"
+        })
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "取消应尽快生效: {:?}",
+            started.elapsed()
+        );
+        assert!(view.auth_error.is_none(), "{view:?}");
+        // 幂等：已取消后再取消返回 started=false。
+        assert!(!state.connector_cli_auth_cancel(LOCAL_USER_ID, "demo-cancel").unwrap().started);
+    }
+
+    #[tokio::test]
+    async fn cli_install_completes_without_version_check() {
+        if crate::env::skip_test_without_posix_shell("connector cli install no versionCheck") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let cmd = "echo installing; echo done";
+        write_cli_raw(
+            &root,
+            "demo-nover",
+            &format!(
+                r#"{{"init":{{"{platform}":{}}}}}"#,
+                serde_json::to_string(cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        let before = state.connector_cli_status(LOCAL_USER_ID, "demo-nover").unwrap();
+        assert!(before.version_ok.is_none());
+        assert!(!before.installed, "未安装前不应标记已安装: {before:?}");
+
+        let started = state.connector_cli_install_spawn(LOCAL_USER_ID, "demo-nover").unwrap();
+        assert!(started.started);
+        let view = wait_cli_view(&state, "demo-nover", |v| {
+            v.install_state != "running"
+        })
+        .await;
+        assert_eq!(view.install_state, "succeeded", "{view:?}");
+        assert!(view.installed, "无 versionCheck 时安装成功即视为已安装: {view:?}");
+        assert!(view.install_output.contains("installing"), "{view:?}");
+        assert!(view.install_error.is_none(), "{view:?}");
+    }
+
+    #[tokio::test]
+    async fn cli_logout_is_idempotent_and_cancels_auth() {
+        if crate::env::skip_test_without_posix_shell("connector cli logout idempotent") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let auth_cmd = "echo 'https://open.feishu.cn/page/cli?code=z'; sleep 30";
+        let un_auth_cmd = r#"echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"no config"}}'; exit 3"#;
+        write_cli_raw(
+            &root,
+            "demo-logout",
+            &format!(
+                r#"{{"auth":{{"{platform}":{}}},"unAuth":{{"{platform}":{}}}}}"#,
+                serde_json::to_string(auth_cmd).unwrap(),
+                serde_json::to_string(un_auth_cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        state
+            .connector_cli_auth_spawn(LOCAL_USER_ID, "demo-logout")
+            .unwrap();
+        wait_cli_view(&state, "demo-logout", |v| v.auth_state == "running").await;
+
+        let started = std::time::Instant::now();
+        let out = state.connector_cli_logout(LOCAL_USER_ID, "demo-logout").unwrap();
+        assert!(out.success, "not_configured 应视为登出成功: {out:?}");
+        assert!(out.message.is_none(), "{out:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "登出应先取消运行中的登录: {:?}",
+            started.elapsed()
+        );
+        let view = state.connector_cli_status(LOCAL_USER_ID, "demo-logout").unwrap();
+        assert_ne!(view.auth_state, "running", "登出后不应仍有登录任务运行");
+        // 再次登出同样成功（幂等）。
+        assert!(state.connector_cli_logout(LOCAL_USER_ID, "demo-logout").unwrap().success);
+    }
+
+    fn build_market_zip() -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buffer = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("mcp.json", options).unwrap();
+            writer
+                .write_all(
+                    br#"{"mcpServers":{"demo":{"type":"streamableHttp","url":"http://127.0.0.1:1/mcp"}}}"#,
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        buffer
+    }
+
+    fn market_test_state(server: &wiremock::MockServer, root: &std::path::Path) -> AppState {
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root.to_path_buf()));
+        state
+            .platform_auth
+            .set_session(crate::platform_auth::PlatformSession {
+                access_token: "test-token".into(),
+                refresh_token: String::new(),
+                expires_at: i64::MAX,
+                agent_id: String::new(),
+                user: crate::platform_auth::PlatformUserSummary {
+                    id: LOCAL_USER_ID.into(),
+                    nickname: Some(LOCAL_USER_ID.into()),
+                    is_platform_admin: false,
+                    included_tokens: 0,
+                    consumed_tokens: 0,
+                    token_quota_exhausted: false,
+                },
+            });
+        state.platform_auth.set_request_base_for_test(server.uri());
+        state
+    }
+
+    #[tokio::test]
+    async fn market_catalog_install_and_local_import() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = isolate_app_data_dir();
+        let server = MockServer::start().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors-marketplace/connectors");
+        std::fs::create_dir_all(&root).unwrap();
+        let zip = build_market_zip();
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/connectors"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "connectors": [
+                    {
+                        "slug": "market-demo",
+                        "name": "市场演示",
+                        "description": "市场描述",
+                        "version": "1.0.0",
+                        "hash": "hash-1",
+                        "sizeBytes": zip.len(),
+                        "activation": "default_on",
+                        "url": "/auth/partner/connectors/market-demo/1.0.0/download"
+                    },
+                    {
+                        "slug": "optional-demo",
+                        "name": "可选连接器",
+                        "description": "可选描述",
+                        "version": "1.0.0",
+                        "hash": "hash-2",
+                        "sizeBytes": zip.len(),
+                        "activation": "optional",
+                        "url": "/auth/partner/connectors/optional-demo/1.0.0/download"
+                    }
+                ],
+                "catalogHash": "cat-1"
+            })))
+            .mount(&server)
+            .await;
+        for slug in ["market-demo", "optional-demo"] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/auth/partner/connectors/{slug}/1.0.0/download"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(zip.clone()))
+                .mount(&server)
+                .await;
+        }
+
+        let state = market_test_state(&server, &root);
+        let uid = LOCAL_USER_ID;
+
+        let catalog = state.connector_market_catalog(uid).await.unwrap();
+        assert_eq!(catalog.catalog_hash, "cat-1");
+        assert_eq!(catalog.connectors.len(), 2);
+        assert!(!catalog.connectors[0].installed);
+        assert!(!catalog.connectors[0].enabled);
+
+        // default_on：安装后自动启用。
+        let view = state
+            .connector_market_install(uid, "market-demo")
+            .await
+            .unwrap();
+        assert_eq!(view.connector_id, "market-demo");
+        assert_eq!(view.name, "市场演示");
+        assert!(view.enabled);
+        assert!(root.join("market-demo/connector.json").is_file());
+
+        // optional：只落盘不启用。
+        let view = state
+            .connector_market_install(uid, "optional-demo")
+            .await
+            .unwrap();
+        assert_eq!(view.connector_id, "optional-demo");
+        assert!(!view.enabled);
+
+        let catalog = state.connector_market_catalog(uid).await.unwrap();
+        let first = &catalog.connectors[0];
+        assert!(first.installed);
+        assert!(first.enabled);
+        assert_eq!(first.installed_version.as_deref(), Some("1.0.0"));
+        assert_eq!(first.installed_hash.as_deref(), Some("hash-1"));
+        let second = &catalog.connectors[1];
+        assert!(second.installed);
+        assert!(!second.enabled);
+
+        // 不存在的 slug 报错。
+        assert!(state
+            .connector_market_install(uid, "missing-demo")
+            .await
+            .is_err());
+
+        // 本地导入：目录名作 id，重复导入拒绝。
+        let src = temp.path().join("local-demo");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("mcp.json"),
+            r#"{"mcpServers":{"local":{"type":"streamableHttp","url":"http://127.0.0.1:1/mcp"}}}"#,
+        )
+        .unwrap();
+        let view = state
+            .connector_import_local(uid, src.to_str().unwrap())
+            .unwrap();
+        assert_eq!(view.connector_id, "local-demo");
+        assert!(!view.enabled);
+        assert!(root.join("local-demo/connector.json").is_file());
+        assert!(state
+            .connector_import_local(uid, src.to_str().unwrap())
+            .is_err());
+        assert!(state
+            .connector_view(uid, "local-demo")
+            .unwrap()
+            .connector_id
+            == "local-demo");
+    }
+
+    #[tokio::test]
+    async fn sync_once_installs_default_on_writes_cache_and_falls_back_to_cache() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = isolate_app_data_dir();
+        let server = MockServer::start().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors-marketplace/connectors");
+        std::fs::create_dir_all(&root).unwrap();
+        let zip = build_market_zip();
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/connectors"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "connectors": [
+                    {
+                        "slug": "sync-demo",
+                        "name": "同步演示",
+                        "version": "1.0.0",
+                        "hash": "hash-sync",
+                        "sizeBytes": zip.len(),
+                        "activation": "default_on",
+                        "url": "/auth/partner/connectors/sync-demo/1.0.0/download"
+                    },
+                    {
+                        "slug": "opt-demo",
+                        "name": "可选演示",
+                        "version": "1.0.0",
+                        "hash": "hash-opt",
+                        "sizeBytes": zip.len(),
+                        "activation": "optional",
+                        "url": "/auth/partner/connectors/opt-demo/1.0.0/download"
+                    }
+                ],
+                "catalogHash": "cat-sync"
+            })))
+            .mount(&server)
+            .await;
+        for slug in ["sync-demo", "opt-demo"] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/auth/partner/connectors/{slug}/1.0.0/download"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(zip.clone()))
+                .mount(&server)
+                .await;
+        }
+
+        let state = market_test_state(&server, &root);
+        let report = state.connector_sync_once().await.unwrap();
+        assert_eq!(report.installed, vec!["sync-demo"]);
+        assert_eq!(report.skipped, vec!["opt-demo"]);
+        assert_eq!(report.enable, vec!["sync-demo"]);
+        assert!(root.join("sync-demo/connector.json").is_file());
+        assert!(!root.join("opt-demo").exists());
+        // default_on 自动启用（沿用市场安装语义），不做 OAuth / CLI 授权。
+        assert!(state.connector_view(LOCAL_USER_ID, "sync-demo").unwrap().enabled);
+        assert!(state.connector_view(LOCAL_USER_ID, "opt-demo").is_err());
+
+        // 目录缓存已写。
+        let cached = crate::connectors::sync::read_catalog_cache().expect("catalog cache");
+        assert_eq!(cached.catalog_hash, "cat-sync");
+        assert_eq!(cached.connectors.len(), 2);
+
+        // 网络失败：市场目录回退缓存。
+        state
+            .platform_auth
+            .set_request_base_for_test("http://127.0.0.1:1");
+        let catalog = state.connector_market_catalog(LOCAL_USER_ID).await.unwrap();
+        assert_eq!(catalog.catalog_hash, "cat-sync");
+        assert_eq!(catalog.connectors.len(), 2);
+    }
+
+    fn platform_session_for(user_id: &str) -> crate::platform_auth::PlatformSession {
+        crate::platform_auth::PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: crate::platform_auth::PlatformUserSummary {
+                id: user_id.into(),
+                nickname: Some(user_id.into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        }
+    }
+
+    /// 未登录平台：内置连接器不出现、不注册工具（不破坏空目录测试契约）。
+    #[test]
+    fn builtin_admin_hidden_when_logged_out() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        assert!(state.connector_views(LOCAL_USER_ID).unwrap().is_empty());
+        assert!(state
+            .tools
+            .connector_tool_names()
+            .iter()
+            .all(|name| !name.starts_with("admin_")));
+    }
+
+    /// 登录平台后：内置卡片可见（kind=builtin-admin / auth_mode=platform），
+    /// 启用后注册 `admin_*` 工具，禁用与登出都注销。
+    #[test]
+    fn builtin_admin_visible_and_tools_follow_login_and_enable() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        let uid = "platform-user-1";
+        state.platform_auth.set_session(platform_session_for(uid));
+
+        let views = state.connector_views(uid).unwrap();
+        let builtin = views
+            .iter()
+            .find(|v| v.connector_id == "pointer-admin")
+            .expect("登录后应出现内置连接器");
+        assert_eq!(builtin.kind, "builtin-admin");
+        assert_eq!(builtin.auth_mode, "platform");
+        assert_eq!(builtin.name, "Pointer Admin");
+        assert!(!builtin.enabled);
+        assert_eq!(builtin.status, "disabled");
+
+        state
+            .connector_set_enabled(uid, "pointer-admin", true)
+            .unwrap();
+        let view = state.connector_view(uid, "pointer-admin").unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.status, "enabled");
+        for name in ["admin_api", "admin_publish_package", "admin_help"] {
+            assert!(
+                view.tools.iter().any(|t| t == name),
+                "启用后视图工具应包含 {name}: {:?}",
+                view.tools
+            );
+        }
+        let registered = state.tools.connector_tool_names();
+        for name in ["admin_api", "admin_publish_package", "admin_help"] {
+            assert!(
+                registered.iter().any(|t| t == name),
+                "启用后注册表应包含 {name}: {registered:?}"
+            );
+        }
+
+        // 禁用：工具注销，卡片保留。
+        state
+            .connector_set_enabled(uid, "pointer-admin", false)
+            .unwrap();
+        let view = state.connector_view(uid, "pointer-admin").unwrap();
+        assert!(!view.enabled);
+        assert!(view.tools.is_empty());
+        assert!(state
+            .tools
+            .connector_tool_names()
+            .iter()
+            .all(|name| !name.starts_with("admin_")));
+
+        // 再启用后登出：合成包与工具一起消失。
+        state
+            .connector_set_enabled(uid, "pointer-admin", true)
+            .unwrap();
+        state.platform_auth.clear_session();
+        assert!(state
+            .tools
+            .connector_tool_names()
+            .iter()
+            .all(|name| !name.starts_with("admin_")));
+        assert!(state
+            .connector_views(uid)
+            .unwrap()
+            .iter()
+            .all(|v| v.connector_id != "pointer-admin"));
+        assert!(state.connector_view(uid, "pointer-admin").is_err());
+    }
+
+    /// access token 已过期但 refresh token 仍在（可刷新）时：内置连接器仍可见、
+    /// 启用后工具仍在，不会因为空闲 1 小时就消失；登出后才移除。
+    #[test]
+    fn builtin_admin_survives_expired_access_token_with_refresh() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        let uid = "platform-user-expired";
+        let mut expired = platform_session_for(uid);
+        expired.access_token = "expired-access-token".into();
+        expired.refresh_token = "refresh-token-1".into();
+        expired.expires_at = 1; // 早已过期
+        state.platform_auth.set_session(expired);
+        assert!(
+            !state.platform_auth.session_view().logged_in,
+            "前提：session_view().logged_in 在 access token 过期时为 false"
+        );
+
+        let views = state.connector_views(uid).unwrap();
+        let builtin = views
+            .iter()
+            .find(|v| v.connector_id == "pointer-admin")
+            .expect("过期但可刷新的会话仍应显示内置连接器");
+        assert_eq!(builtin.status, "disabled");
+
+        state
+            .connector_set_enabled(uid, "pointer-admin", true)
+            .unwrap();
+        let view = state.connector_view(uid, "pointer-admin").unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.status, "enabled");
+        let registered = state.tools.connector_tool_names();
+        for name in ["admin_api", "admin_publish_package", "admin_help"] {
+            assert!(
+                registered.iter().any(|t| t == name),
+                "过期会话启用后注册表应包含 {name}: {registered:?}"
+            );
+        }
+
+        // 刷新后（set_session 写入新的未过期 access token）工具仍在。
+        let mut refreshed = platform_session_for(uid);
+        refreshed.access_token = "fresh-access-token".into();
+        refreshed.refresh_token = "refresh-token-2".into();
+        state.platform_auth.set_session(refreshed);
+        let registered = state.tools.connector_tool_names();
+        for name in ["admin_api", "admin_publish_package", "admin_help"] {
+            assert!(
+                registered.iter().any(|t| t == name),
+                "刷新后注册表应包含 {name}: {registered:?}"
+            );
+        }
+
+        // 登出后才移除。
+        state.platform_auth.clear_session();
+        assert!(state
+            .tools
+            .connector_tool_names()
+            .iter()
+            .all(|name| !name.starts_with("admin_")));
+        assert!(state
+            .connector_views(uid)
+            .unwrap()
+            .iter()
+            .all(|v| v.connector_id != "pointer-admin"));
+    }
+
+    /// 只有 auth.dat 里的 refresh token、内存会话尚未加载（`platform_user_id()`
+    /// 为 None）时：有控制面地址（mock base）才显示内置连接器并可启用注册工具；
+    /// 开源 standalone（无控制面地址）下即使残留 auth.dat 也不显示。
+    #[test]
+    fn builtin_admin_auth_dat_requires_control_plane_base() {
+        let _guard = isolate_app_data_dir();
+        crate::storage::save_platform_refresh_token("rt-from-auth-dat").unwrap();
+        let state = AppState::new();
+        assert!(
+            state.platform_auth.platform_user_id().is_none(),
+            "前提：内存会话尚未加载"
+        );
+        assert!(state.platform_auth.has_session());
+
+        if !crate::platform_endpoints::control_plane_bound() {
+            // standalone：没有控制面地址，残留 auth.dat 不应让卡片出现。
+            let views = state.connector_views(LOCAL_USER_ID).unwrap();
+            assert!(
+                views.iter().all(|v| v.connector_id != "pointer-admin"),
+                "standalone 下仅凭残留 auth.dat 不应显示内置连接器: {views:?}"
+            );
+            assert!(state.connector_view(LOCAL_USER_ID, "pointer-admin").is_err());
+        }
+
+        // 有控制面地址（mock base）：卡片可见，启用后注册工具。
+        state
+            .platform_auth
+            .set_request_base_for_test("http://mock-admin");
+        let views = state.connector_views(LOCAL_USER_ID).unwrap();
+        let builtin = views
+            .iter()
+            .find(|v| v.connector_id == "pointer-admin")
+            .expect("有控制面地址时，只有 auth.dat refresh token 也应显示内置连接器");
+        assert_eq!(builtin.kind, "builtin-admin");
+        assert_eq!(builtin.auth_mode, "platform");
+        assert_eq!(builtin.status, "disabled");
+
+        state
+            .connector_set_enabled(LOCAL_USER_ID, "pointer-admin", true)
+            .unwrap();
+        let view = state.connector_view(LOCAL_USER_ID, "pointer-admin").unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.status, "enabled");
+        let registered = state.tools.connector_tool_names();
+        for name in ["admin_api", "admin_publish_package", "admin_help"] {
+            assert!(
+                registered.iter().any(|t| t == name),
+                "启用后注册表应包含 {name}: {registered:?}"
+            );
+        }
     }
 }
 

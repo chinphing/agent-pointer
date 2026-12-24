@@ -117,7 +117,19 @@ pub(super) async fn run_single_agent_loop(
             id
         };
 
-        let effective_allowed = agent_plan.allowed_tool_names.clone();
+        // allowlist 按完整工具集合计算（含未加载的 deferred），模型可见集合只保留
+        // 非 deferred + 当前 session 已加载的 deferred；每轮重算，ToolSearch 加载后
+        // 下一轮即可见。
+        // 每轮工具组装前刷新收到 `notifications/tools/list_changed` 的 MCP server
+        // （无通知时立即返回；刷新失败只 warn，不中断对话）。
+        state.tools.refresh_mcp_tools_if_changed();
+        let full_allowed = agent_plan.allowed_tool_names.clone();
+        let loaded_key = crate::tools::ToolRegistry::session_loaded_key(
+            conversation_id,
+            Some(ctx.token_session.lead_scope.agent_instance_id.as_str()),
+        );
+        let loaded = state.tools.loaded_for(&loaded_key);
+        let effective_allowed = state.tools.filter_visible_tool_names(&full_allowed, &loaded);
         let tools_prep = Instant::now();
         let tools_system_appendix = crate::tools_system_appendix::generate_tools_system_appendix(
             &state.tools,
@@ -579,7 +591,8 @@ pub(super) async fn run_single_agent_loop(
                         system_prompt: &agent_plan.active_system_prompt,
                         skill_ids: &agent_plan.resolved_skill_ids,
                         skill_prompts: &agent_plan.resolved_skill_prompts,
-                        allowed_tools: &agent_plan.allowed_tool_names,
+                        allowed_tools: &effective_allowed,
+                        full_allowed_tools: &agent_plan.allowed_tool_names,
                     },
                     file_tool_lead_for_invoke: file_tool_lead_for_invoke.clone(),
                     assistant_id: assistant_id.clone(),

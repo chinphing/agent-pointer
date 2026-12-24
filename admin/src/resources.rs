@@ -14,6 +14,7 @@ pub const KIND_PROVIDER: &str = "provider";
 pub const KIND_MODEL: &str = "model";
 pub const KIND_SKILL: &str = "skill";
 pub const KIND_PLUGIN: &str = "plugin";
+pub const KIND_CONNECTOR: &str = "connector";
 pub const KIND_MCP: &str = "mcp";
 pub const KIND_TIER_PROFILE: &str = "tier_profile";
 
@@ -22,6 +23,7 @@ pub const KNOWN_KINDS: &[&str] = &[
     KIND_MODEL,
     KIND_SKILL,
     KIND_PLUGIN,
+    KIND_CONNECTOR,
     KIND_MCP,
     KIND_TIER_PROFILE,
 ];
@@ -48,17 +50,18 @@ pub struct Resource {
     pub current_version_id: Option<String>,
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     pub activation: String,
-    /// 技能落盘库：`org`（企业共享只读，默认）/ `user`（员工个人可写）。
+    /// 资源落盘桶：`user`（员工个人可写）/ `org`（企业共享只读）。
     ///
-    /// 列名是 `skill_library`：`library` 在 MySQL 9 是保留字，做不了列名。
-    pub skill_library: String,
+    /// 技能与连接器使用；其余类型无意义，保持 `org`。
+    /// 列名是 `resource_scope`：`library` 在 MySQL 9 是保留字，做不了列名。
+    pub scope: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 const COLS: &str = "id, tenant_id, kind, slug, name, description, parent_id, enabled, \
                     payload_json, secret_enc, current_version_id, created_at, updated_at, \
-                    activation, skill_library";
+                    activation, resource_scope";
 
 fn map_resource(row: &AnyRow) -> Result<Resource> {
     let enabled: i64 = row.try_get(7)?;
@@ -79,7 +82,7 @@ fn map_resource(row: &AnyRow) -> Result<Resource> {
         created_at: row.try_get(11)?,
         updated_at: row.try_get(12)?,
         activation: row.try_get(13)?,
-        skill_library: row.try_get(14)?,
+        scope: row.try_get(14)?,
     })
 }
 
@@ -87,9 +90,25 @@ fn map_resource(row: &AnyRow) -> Result<Resource> {
 pub const ACTIVATION_OPTIONAL: &str = "optional";
 pub const ACTIVATION_DEFAULT_ON: &str = "default_on";
 
-/// Skill library：`org`（默认，企业共享只读）/ `user`（下发到员工可写库）。
-pub const LIBRARY_ORG: &str = "org";
-pub const LIBRARY_USER: &str = "user";
+/// 资源 scope：`user`（下发到员工可写桶）/ `org`（企业共享只读）。
+pub const SCOPE_ORG: &str = "org";
+pub const SCOPE_USER: &str = "user";
+
+/// 哪些资源类型按 scope 落桶：技能（`user` 默认）与连接器（`org` 默认）。
+pub fn scope_supported(kind: &str) -> bool {
+    kind == KIND_SKILL || kind == KIND_CONNECTOR
+}
+
+/// 新建资源未显式指定 scope 时的默认值。
+///
+/// 技能沿用 v17 的 `user` 默认；连接器与其余类型是 `org`（兼容旧行）。
+pub fn default_scope(kind: &str) -> &'static str {
+    if kind == KIND_SKILL {
+        SCOPE_USER
+    } else {
+        SCOPE_ORG
+    }
+}
 
 pub fn normalize_activation(raw: &str) -> Result<String> {
     match raw.trim() {
@@ -101,13 +120,38 @@ pub fn normalize_activation(raw: &str) -> Result<String> {
     }
 }
 
-pub fn normalize_library(raw: &str) -> Result<String> {
+pub fn normalize_scope(raw: &str) -> Result<String> {
     match raw.trim() {
-        "" | LIBRARY_ORG => Ok(LIBRARY_ORG.to_string()),
-        LIBRARY_USER => Ok(LIBRARY_USER.to_string()),
+        "" | SCOPE_USER => Ok(SCOPE_USER.to_string()),
+        SCOPE_ORG => Ok(SCOPE_ORG.to_string()),
         other => Err(anyhow!(
-            "library 只能是 {LIBRARY_ORG} 或 {LIBRARY_USER}，收到 {other}"
+            "scope 只能是 {SCOPE_USER} 或 {SCOPE_ORG}，收到 {other}"
         )),
+    }
+}
+
+/// 解析 API 请求里的 scope 字段。
+///
+/// - `scope`：通用字段，技能与连接器都接受；
+/// - `library`：技能的兼容别名（旧客户端 / 脚本仍在发），非技能一律拒绝；
+/// - 两个都给且不一致 → 报错，不猜。
+pub fn resolve_scope_input(
+    kind: &str,
+    scope: Option<&str>,
+    library: Option<&str>,
+) -> Result<Option<String>> {
+    let scope = scope.map(str::trim).filter(|s| !s.is_empty());
+    let library = library.map(str::trim).filter(|s| !s.is_empty());
+    if library.is_some() && kind != KIND_SKILL {
+        return Err(anyhow!("只有技能支持 library"));
+    }
+    if scope.is_some() && !scope_supported(kind) {
+        return Err(anyhow!("只有技能与连接器支持 scope"));
+    }
+    match (scope, library) {
+        (Some(a), Some(b)) if a != b => Err(anyhow!("scope 与 library 冲突：{a} / {b}")),
+        (Some(a), _) | (None, Some(a)) => Ok(Some(normalize_scope(a)?)),
+        (None, None) => Ok(None),
     }
 }
 
@@ -161,9 +205,9 @@ pub async fn set_activation(
     Ok(())
 }
 
-pub async fn set_library(store: &AdminStore, id: &str, library: &str) -> Result<()> {
-    let value = normalize_library(library)?;
-    let sql = store.sql("UPDATE resources SET skill_library = ?, updated_at = ? WHERE id = ?");
+pub async fn set_scope(store: &AdminStore, id: &str, scope: &str) -> Result<()> {
+    let value = normalize_scope(scope)?;
+    let sql = store.sql("UPDATE resources SET resource_scope = ?, updated_at = ? WHERE id = ?");
     sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&value)
         .bind(now_ts())
@@ -217,10 +261,13 @@ pub async fn create(
 
     let id = random_id();
     let now = now_ts();
+    // 技能默认 `user`；连接器与其他类型默认 `org`（该列对后者无意义）。
+    let scope = default_scope(kind);
     let sql = store.sql(
         "INSERT INTO resources (id, tenant_id, kind, slug, name, description, parent_id,
-                                enabled, payload_json, secret_enc, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                                enabled, payload_json, secret_enc, created_at, updated_at,
+                                resource_scope)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
     );
     sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
@@ -234,6 +281,7 @@ pub async fn create(
         .bind(secret.map(|s| s.as_str().to_string()))
         .bind(now)
         .bind(now)
+        .bind(scope)
         .execute(store.pool())
         .await?;
 
@@ -644,22 +692,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn library_defaults_org_and_is_validated() {
+    async fn scope_defaults_and_is_validated() {
         let store = store().await;
         let skill = create_skill(&store, "notes").await;
-        assert_eq!(skill.skill_library, LIBRARY_ORG);
+        assert_eq!(skill.scope, SCOPE_USER);
 
-        set_library(&store, &skill.id, LIBRARY_USER)
+        set_scope(&store, &skill.id, SCOPE_ORG)
             .await
             .expect("set");
         let reloaded = get(&store, &skill.id).await.expect("get").expect("some");
-        assert_eq!(reloaded.skill_library, LIBRARY_USER);
+        assert_eq!(reloaded.scope, SCOPE_ORG);
 
-        let err = set_library(&store, &skill.id, "shared")
+        let err = set_scope(&store, &skill.id, "shared")
             .await
             .expect_err("shared 不支持");
-        assert!(err.to_string().contains("library"));
-        assert_eq!(normalize_library("").expect("empty"), LIBRARY_ORG);
+        assert!(err.to_string().contains("scope"));
+        assert_eq!(normalize_scope("").expect("empty"), SCOPE_USER);
+        assert_eq!(normalize_scope(" org ").expect("org"), SCOPE_ORG);
+    }
+
+    /// 连接器也按 scope 落桶：新建默认 org，可显式改成 user。
+    #[tokio::test]
+    async fn connector_scope_defaults_to_org() {
+        let store = store().await;
+        let connector = create(
+            &store,
+            DEFAULT_TENANT,
+            KIND_CONNECTOR,
+            "feishu",
+            "飞书",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("create connector");
+        assert_eq!(connector.scope, SCOPE_ORG);
+
+        set_scope(&store, &connector.id, SCOPE_USER)
+            .await
+            .expect("set user");
+        let reloaded = get(&store, &connector.id).await.expect("get").expect("some");
+        assert_eq!(reloaded.scope, SCOPE_USER);
+
+        assert!(scope_supported(KIND_SKILL));
+        assert!(scope_supported(KIND_CONNECTOR));
+        assert!(!scope_supported(KIND_PLUGIN));
+        assert_eq!(default_scope(KIND_SKILL), SCOPE_USER);
+        assert_eq!(default_scope(KIND_CONNECTOR), SCOPE_ORG);
     }
 
     async fn create_skill(store: &AdminStore, slug: &str) -> Resource {

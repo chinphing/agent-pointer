@@ -39,7 +39,6 @@ const props = defineProps<{
   connectorAuthPending?: Readonly<Record<string, boolean>>
   connectorAuthPhase?: Readonly<Record<string, ConnectorAuthPhase>>
   usage: SummonUsage
-  query: string
   selectedSkillIds: readonly string[]
   selectedExpertId: string | null
 }>()
@@ -61,9 +60,8 @@ const listRef = ref<HTMLDivElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 type AddMenuPanel = SummonItemKind | 'connector'
 const kindFilter = ref<'all' | AddMenuPanel>('all')
-/** 右侧面板内的搜索词；与输入框内容解耦，避免覆盖正在写的草稿。 */
-const searchQuery = ref(props.query)
-const searchEdited = ref(false)
+/** 面板内搜索框的搜索词；只由面板搜索框维护，与聊天输入框完全解耦。 */
+const searchQuery = ref('')
 const visibleCount = ref(SUMMON_PAGE_SIZE)
 const recentCount = ref(SUMMON_PAGE_SIZE)
 const maxHeight = ref<number | null>(null)
@@ -189,19 +187,6 @@ const recentEntries = computed(() =>
 const recentPaged = computed(() =>
   paginateSummonItems(recentEntries.value, recentCount.value)
 )
-const hasComposerQuery = computed(() => props.query.trim().length > 0)
-
-watch(
-  () => props.query,
-  value => {
-    if (!searchEdited.value && kindFilter.value === 'all') searchQuery.value = value
-    showAllOverride.value = false
-    visibleCount.value = SUMMON_PAGE_SIZE
-    recentCount.value = SUMMON_PAGE_SIZE
-    listRef.value?.scrollTo({ top: 0 })
-  }
-)
-
 watch(searchQuery, () => {
   showAllOverride.value = false
   visibleCount.value = SUMMON_PAGE_SIZE
@@ -249,9 +234,8 @@ function onRecentScroll(e: Event) {
 }
 
 function enterKind(kind: AddMenuPanel, focusSearch: boolean) {
-  // 从「搜索结果」进入具体分类时清空输入框带过来的搜索词，避免草稿把分类列表过滤空；
-  // 用户在面板内主动输入过的搜索词则保留。
-  if (kindFilter.value !== kind && !searchEdited.value) {
+  // 各板块搜索相互独立：切换到另一个板块时清空上一个板块的搜索词。
+  if (kindFilter.value !== kind) {
     searchQuery.value = ''
   }
   kindFilter.value = kind
@@ -272,12 +256,9 @@ function showExperts() {
 
 function onSearchInput(event: Event) {
   searchQuery.value = (event.target as HTMLInputElement).value
-  searchEdited.value = true
 }
 
-const showFlyout = computed(
-  () => kindFilter.value !== 'all' || hasComposerQuery.value
-)
+const showFlyout = computed(() => kindFilter.value !== 'all')
 /** 可搜索面板与左侧菜单等高：顶部/底部对齐，结果增减只滚动列表。 */
 const FLYOUT_HEIGHT_PX = 480
 const flyoutStyle = computed(() => {
@@ -289,7 +270,7 @@ const searchPlaceholder = computed(() => {
   if (kindFilter.value === 'skill') return t('chat.addMenuSearchSkills')
   if (kindFilter.value === 'expert') return t('chat.addMenuSearchExperts')
   if (kindFilter.value === 'connector') return t('chat.addMenuSearchConnectors')
-  return t('chat.addMenuSearchAll')
+  return t('chat.addMenuSearchSkills')
 })
 
 function kindLabel(entry: SummonEntry): string {
@@ -353,17 +334,6 @@ function showAll() {
   listRef.value?.scrollTo({ top: 0 })
 }
 
-function isSearchActive(): boolean {
-  // 只有「搜索结果」面板使用输入框内容作为搜索词时，选中结果才清理输入框草稿。
-  return (
-    kindFilter.value === 'all' &&
-    !searchEdited.value &&
-    props.query.trim().length > 0 &&
-    !showAllOverride.value &&
-    queryEntries.value.length > 0
-  )
-}
-
 function selectFirstVisible(): boolean {
   const entry = pagedEntries.value.visible[0]
   if (!entry) return false
@@ -371,7 +341,7 @@ function selectFirstVisible(): boolean {
   return true
 }
 
-defineExpose({ showSkills, showExperts, showAll, isSearchActive, selectFirstVisible })
+defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
 </script>
 
 <template>
@@ -434,7 +404,7 @@ defineExpose({ showSkills, showExperts, showAll, isSearchActive, selectFirstVisi
         </button>
       </div>
 
-      <div v-if="!hasComposerQuery && recentEntries.length" class="flex min-h-0 flex-1 flex-col border-t border-border">
+      <div v-if="recentEntries.length" class="flex min-h-0 flex-1 flex-col border-t border-border">
         <div
           class="composer-add-menu-recent min-h-0 max-h-64 flex-1 space-y-0.5 overflow-y-auto p-1.5"
           @scroll.passive="onRecentScroll"

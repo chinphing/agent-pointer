@@ -690,10 +690,6 @@ async function ensureSummonsSavedForSend() {
   await persistSummons()
 }
 
-function consumeAddMenuSearchQuery() {
-  if (addMenuRef.value?.isSearchActive()) composerText.value = ''
-}
-
 function addSummonSkill(id: string) {
   const next = summonSkillIds.value.includes(id)
     ? summonSkillIds.value
@@ -715,7 +711,6 @@ function selectSummonSkill(id: string) {
     skillIds: next
   }).skillIds
   addMenuUsage.value = recordSummonUsage('skill', id)
-  consumeAddMenuSearchQuery()
   void persistSummons()
   showAddMenu.value = false
 }
@@ -726,14 +721,13 @@ function removeSummonSkill(id: string) {
 }
 
 function selectSummonExpert(id: string) {
-  const wasSearch = addMenuRef.value?.isSearchActive() ?? false
   const next = summonExpertId.value === id ? null : id
   summonExpertId.value = next
   addMenuUsage.value = recordSummonUsage('expert', id)
-  consumeAddMenuSearchQuery()
   void persistSummons()
   showAddMenu.value = false
-  if (next && (wasSearch || !composerText.value.trim())) {
+  // 只在输入框为空时预填专家提示词，避免覆盖正在写的草稿。
+  if (next && !composerText.value.trim()) {
     const expert = summonExpertCatalog.value.find(e => e.id === next)
     const prompt =
       localizedPrompt(expert?.defaultInitPrompt, locale.value) ||
@@ -2477,7 +2471,6 @@ onUnmounted(() => {
           :connector-auth-pending="connectorAuthPending"
           :connector-auth-phase="connectorAuthPhase"
           :usage="addMenuUsage"
-          :query="composerText"
           :selected-skill-ids="summonSkillIds"
           :selected-expert-id="summonExpertId"
           @upload-file="onAddMenuUploadFile"

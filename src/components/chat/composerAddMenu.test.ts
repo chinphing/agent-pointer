@@ -58,10 +58,34 @@ describe('composer add menu', () => {
 
   it('menu supports keyboard selection, escape and showing all on no match', () => {
     expect(composer).toContain('selectFirstVisible')
-    expect(composer).toContain('isSearchActive')
     expect(menu).toContain('selectFirstVisible')
-    expect(menu).toContain('isSearchActive')
     expect(menu).toContain("t('chat.addMenuShowAll')")
+  })
+
+  it('keeps add-menu search local to the menu and decoupled from the composer draft', () => {
+    // 菜单不再接收聊天输入框内容，选中菜单项也不会清空草稿
+    expect(composer).not.toContain(':query="composerText"')
+    expect(composer).not.toContain('isSearchActive')
+    expect(composer).not.toContain('consumeAddMenuSearchQuery')
+    expect(menu).not.toContain('props.query')
+    expect(menu).not.toContain('hasComposerQuery')
+    expect(menu).not.toContain('searchEdited')
+    expect(menu).not.toContain('isSearchActive')
+    // 搜索词初始为空，只由面板搜索框维护
+    expect(menu).toContain("const searchQuery = ref('')")
+    // 打开菜单默认展示最近使用，不受输入框草稿影响
+    expect(menu).toContain('v-if="recentEntries.length"')
+    // 只有进入具体板块才显示可搜索面板
+    expect(menu).toContain('const showFlyout = computed(() => kindFilter.value !== \'all\')')
+    // 切换板块时清空上一个板块的搜索词
+    const enterIdx = menu.indexOf('function enterKind')
+    const enterBody = menu.slice(enterIdx, menu.indexOf('function selectKind', enterIdx))
+    expect(enterBody).toContain('if (kindFilter.value !== kind) {')
+    expect(enterBody).toContain("searchQuery.value = ''")
+    // 搜索框占位只描述当前板块，不再兜底全量搜索
+    expect(menu).not.toContain("t('chat.addMenuSearchAll')")
+    // 专家提示词只在输入框为空时预填
+    expect(composer).toContain('if (next && !composerText.value.trim()) {')
   })
 
   it('offers an in-panel search field for the skill and expert flyouts', () => {

@@ -46,9 +46,35 @@ export interface SummonUsageStorage {
 
 export const SUMMON_PAGE_SIZE = 10
 export const SUMMON_USAGE_STORAGE_KEY = 'pointer.composer.summonUsage.v1'
+/** 技能 + 专家合计最多保留的最近使用条数（只看时间戳，不分类型）。 */
+export const SUMMON_USAGE_LIMIT = 20
 
 function emptyUsage(): SummonUsage {
   return { skill: {}, expert: {} }
+}
+
+/**
+ * 把技能与专家的时间戳合并后按时间降序截断，只保留最新 `limit` 条，再拆回两个 map。
+ * 时间戳相同时按 kind、id 升序排序，保证结果稳定。
+ */
+export function truncateSummonUsage(
+  usage: SummonUsage,
+  limit: number = SUMMON_USAGE_LIMIT
+): SummonUsage {
+  const max = Math.max(0, Math.floor(limit))
+  const entries: Array<{ kind: SummonItemKind; id: string; ts: number }> = []
+  for (const [id, ts] of Object.entries(usage.skill)) entries.push({ kind: 'skill', id, ts })
+  for (const [id, ts] of Object.entries(usage.expert)) entries.push({ kind: 'expert', id, ts })
+  entries.sort((a, b) => {
+    if (b.ts !== a.ts) return b.ts - a.ts
+    if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  const out = emptyUsage()
+  for (const entry of entries.slice(0, max)) {
+    out[entry.kind][entry.id] = entry.ts
+  }
+  return out
 }
 
 function defaultStorage(): SummonUsageStorage | null {
@@ -75,10 +101,10 @@ export function readSummonUsage(storage: SummonUsageStorage | null = defaultStor
     const raw = storage.getItem(SUMMON_USAGE_STORAGE_KEY)
     if (!raw) return emptyUsage()
     const parsed = JSON.parse(raw) as Partial<SummonUsage> | null
-    return {
+    return truncateSummonUsage({
       skill: sanitizeTimestampMap(parsed?.skill),
       expert: sanitizeTimestampMap(parsed?.expert)
-    }
+    })
   } catch {
     return emptyUsage()
   }
@@ -93,11 +119,11 @@ export function recordSummonUsage(
   const current = readSummonUsage(storage)
   const key = id.trim()
   if (!key) return current
-  const next: SummonUsage = {
+  const next: SummonUsage = truncateSummonUsage({
     skill: current.skill,
     expert: current.expert,
     [kind]: { ...current[kind], [key]: at }
-  }
+  })
   if (storage) {
     try {
       storage.setItem(SUMMON_USAGE_STORAGE_KEY, JSON.stringify(next))

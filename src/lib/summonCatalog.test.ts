@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   SUMMON_PAGE_SIZE,
+  SUMMON_USAGE_LIMIT,
   SUMMON_USAGE_STORAGE_KEY,
   buildSummonEntries,
   filterSummonItems,
@@ -193,6 +194,46 @@ describe('usage storage', () => {
       skill: { alpha: 1 },
       expert: {}
     })
+  })
+
+  it('evicts the oldest entry across kinds once 20 are stored', () => {
+    const storage = memoryStorage()
+    // 10 skills (ts 1..10) + 10 experts (ts 100..109) = 20 entries, nothing evicted yet.
+    for (let i = 0; i < 10; i += 1) recordSummonUsage('skill', `s${i}`, i + 1, storage)
+    for (let i = 0; i < 10; i += 1) recordSummonUsage('expert', `e${i}`, 100 + i, storage)
+    const full = readSummonUsage(storage)
+    expect(Object.keys(full.skill)).toHaveLength(10)
+    expect(Object.keys(full.expert)).toHaveLength(10)
+
+    // 21st entry (newest) pushes out the oldest overall: skill s0 @ ts 1.
+    const next = recordSummonUsage('expert', 'newest', 500, storage)
+    expect(Object.keys(next.skill)).toHaveLength(9)
+    expect(next.skill.s0).toBeUndefined()
+    expect(Object.keys(next.expert)).toHaveLength(11)
+    expect(next.expert.newest).toBe(500)
+    expect(Object.keys(next.skill).length + Object.keys(next.expert).length).toBe(
+      SUMMON_USAGE_LIMIT
+    )
+    expect(JSON.parse(storage.getItem(SUMMON_USAGE_STORAGE_KEY) || '{}')).toEqual(next)
+  })
+
+  it('truncates oversized historical payloads on read', () => {
+    const skill: Record<string, number> = {}
+    const expert: Record<string, number> = {}
+    for (let i = 0; i < 15; i += 1) skill[`s${i}`] = 1000 + i
+    for (let i = 0; i < 15; i += 1) expert[`e${i}`] = 2000 + i
+    const storage = memoryStorage({
+      [SUMMON_USAGE_STORAGE_KEY]: JSON.stringify({ skill, expert })
+    })
+    const usage = readSummonUsage(storage)
+    expect(Object.keys(usage.skill).length + Object.keys(usage.expert).length).toBe(
+      SUMMON_USAGE_LIMIT
+    )
+    // Newest 20 overall: the 10 oldest skills (s0..s9) are dropped, all experts kept.
+    expect(Object.keys(usage.skill).sort()).toEqual(
+      Array.from({ length: 5 }, (_, i) => `s${i + 10}`).sort()
+    )
+    expect(Object.keys(usage.expert)).toHaveLength(15)
   })
 })
 

@@ -3,9 +3,9 @@ import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
 
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { parseMarkdown } from '../../../lib/markdownConfig'
-import { Download, Flag, User } from 'lucide-vue-next'
+import { ChevronDown, ChevronUp, Clock, Download, Flag, User } from 'lucide-vue-next'
 import type { ChatMessage } from '../../../types/chat'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
 import ChatAttachmentActions from './ChatAttachmentActions.vue'
@@ -13,7 +13,7 @@ import ChatAudioPlayer from './ChatAudioPlayer.vue'
 import ChatAudioTranscript from './ChatAudioTranscript.vue'
 import ZoomableImage from './ZoomableImage.vue'
 import AttachmentFileIcon from '../AttachmentFileIcon.vue'
-import { userMessageDisplayContent } from '../../../lib/messageNormalizer'
+import { cronPromptParts, userMessageDisplayContent } from '../../../lib/messageNormalizer'
 import MessageFooterActions from './MessageFooterActions.vue'
 import { useMarkdownCodeCopy } from '../../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../../composables/useMarkdownCharts'
@@ -57,6 +57,19 @@ function onToggleMilestone() {
 const bodyRef = ref<HTMLElement | null>(null)
 
 const displayContent = computed(() => userMessageDisplayContent(props.message))
+
+/** 定时任务消息：固定提示词折叠成 chip，任务自己的提示词仍走正文。 */
+const cronParts = computed(() => cronPromptParts(props.message))
+const fixedPromptOpen = ref(false)
+watch(
+  () => props.message.id,
+  () => {
+    fixedPromptOpen.value = false
+  }
+)
+function toggleFixedPrompt() {
+  fixedPromptOpen.value = !fixedPromptOpen.value
+}
 
 const html = computed(() => parseMarkdown(displayContent.value))
 
@@ -266,13 +279,44 @@ function inlineActionsFor(att: RenderableAttachment) {
       </div>
 
       <div
-        v-if="displayContent"
+        v-if="displayContent || cronParts"
         class="message-user-stamp w-fit max-w-full"
       >
         <div
           class="message-user-bubble w-fit max-w-full rounded-2xl panel-elevated break-words text-foreground"
         >
           <div
+            v-if="cronParts"
+            class="flex flex-col items-end gap-2"
+          >
+            <button
+              type="button"
+              class="cron-fixed-prompt-chip inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2 py-1 text-xs text-foreground cursor-pointer"
+              :aria-expanded="fixedPromptOpen"
+              @click="toggleFixedPrompt"
+            >
+              <span
+                class="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] bg-muted text-muted"
+              >
+                <Clock class="h-3 w-3" />
+              </span>
+              <span class="min-w-0 truncate">{{ t('chat.cronFixedPrompt') }}</span>
+              <ChevronUp
+                v-if="fixedPromptOpen"
+                class="h-3.5 w-3.5 shrink-0 text-muted"
+              />
+              <ChevronDown
+                v-else
+                class="h-3.5 w-3.5 shrink-0 text-muted"
+              />
+            </button>
+            <div
+              v-if="fixedPromptOpen"
+              class="cron-fixed-prompt-body max-w-full whitespace-pre-wrap break-words text-xs text-muted"
+            >{{ cronParts.fixedPrompt }}</div>
+          </div>
+          <div
+            v-if="displayContent"
             ref="bodyRef"
             class="md-body md-body-flow"
             v-html="html"

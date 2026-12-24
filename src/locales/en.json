@@ -214,6 +214,7 @@
     "addMenuSkillTag": "Skill",
     "addMenuExpertTag": "Expert",
     "addMenuRemove": "Remove",
+    "cronFixedPrompt": "Fixed prompt",
     "addMenuShowAll": "Show all",
     "addMenuSearchResults": "Search results",
     "addMenuSearchSkills": "Search skills",

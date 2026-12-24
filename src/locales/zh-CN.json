@@ -214,6 +214,7 @@
     "addMenuSkillTag": "技能",
     "addMenuExpertTag": "专家",
     "addMenuRemove": "移除",
+    "cronFixedPrompt": "固定提示词",
     "addMenuShowAll": "显示全部",
     "addMenuSearchResults": "搜索结果",
     "addMenuSearchSkills": "搜索技能",

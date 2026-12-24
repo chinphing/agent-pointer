@@ -487,6 +487,16 @@ pub struct ConnectorView {
     pub status: String,
     pub skills: Vec<String>,
     pub tools: Vec<String>,
+    /// 连接器头像文件（绝对路径）：与插件同一规则——优先 `avatars/*` 图片，
+    /// 其次 `assets/avatar.png`。Web 走 `/api/connectors/:id/avatar`，桌面端用
+    /// `convertFileSrc`。
+    pub avatar: Option<String>,
+}
+
+/// 连接器头像文件：与插件同一规则（`avatars/` 下按文件名排序的第一张图片，
+/// 没有则回退 `assets/avatar.png`）。
+pub fn connector_avatar_path(dir: &Path) -> Option<PathBuf> {
+    crate::plugins::registry::plugin_avatar_path(dir)
 }
 
 /// 连接器包 `skills/` 下每个含 `SKILL.md` / `skill.md` 的子目录（按路径排序）。
@@ -496,10 +506,15 @@ pub fn connector_skill_dirs(io: &dyn Environment, pkg: &ConnectorPackage) -> Vec
     let Some(root) = &pkg.skills_dir else {
         return Vec::new();
     };
+    let mut dirs = Vec::new();
+    // 兼容扁平包布局：`skills/SKILL.md` 直接就是技能本身（如钉钉 dws）。
+    if io.exists(&root.join("SKILL.md")) || io.exists(&root.join("skill.md")) {
+        dirs.push(root.clone());
+    }
     let Ok(entries) = io.list_dir(root) else {
-        return Vec::new();
+        return dirs;
     };
-    let mut dirs: Vec<PathBuf> = entries
+    let mut subdirs: Vec<PathBuf> = entries
         .into_iter()
         .map(|e| e.path)
         .filter(|p| {
@@ -507,7 +522,8 @@ pub fn connector_skill_dirs(io: &dyn Environment, pkg: &ConnectorPackage) -> Vec
                 && (io.exists(&p.join("SKILL.md")) || io.exists(&p.join("skill.md")))
         })
         .collect();
-    dirs.sort();
+    subdirs.sort();
+    dirs.extend(subdirs);
     dirs
 }
 
@@ -566,6 +582,10 @@ pub fn load_connector_skills_into(
             Ok(mut def) => {
                 def.plugin_id = Some(plugin_id.to_string());
                 def.provenance = "external".to_string();
+                // 连接器启用即代表它的技能随连接器生效：设为默认启用，
+                // 让 resolve_skill_ids 自动并入各 agent 的会话技能集；
+                // 禁用连接器时按 plugin_id 注销，技能也随之消失。
+                def.default_enabled = true;
                 skills.register(def);
                 loaded += 1;
             }
@@ -595,6 +615,9 @@ pub struct ConnectorState {
     /// 环境变量覆盖（占位符解析优先取值）。
     #[serde(default)]
     pub env_overrides: HashMap<String, String>,
+    /// 探测到端点免 OAuth（`initialize` 直接成功）；视图不再要求授权。
+    #[serde(default)]
+    pub no_auth: bool,
 }
 
 impl ConnectorState {
@@ -706,6 +729,12 @@ impl ConnectorStateStore {
             if disabled {
                 s.enabled = false;
             }
+        })
+    }
+
+    pub fn set_no_auth(&self, connector_id: &str, no_auth: bool) -> Result<()> {
+        self.update(connector_id, |s| {
+            s.no_auth = no_auth;
         })
     }
 
@@ -944,8 +973,45 @@ mod tests {
         let def = skills.get("getnote-auth").expect("技能应已注册");
         assert_eq!(def.plugin_id.as_deref(), Some("connector:getnote"));
         assert_eq!(def.provenance, "external");
+        assert!(def.default_enabled, "连接器技能应默认随连接器生效");
+        assert!(skills.default_enabled_ids().contains(&"getnote-auth".to_string()));
         assert_eq!(skills.unregister_by_plugin("connector:getnote"), 1);
         assert!(skills.get("getnote-auth").is_none());
+    }
+
+    #[test]
+    fn loads_flat_skills_root_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors-marketplace/connectors");
+        write_pkg(
+            &root,
+            "flat-skill",
+            None,
+            Some(r#"{"status":{"darwin":"echo ok"}}"#),
+        );
+        let skills_root = root.join("flat-skill/skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        std::fs::write(
+            skills_root.join("SKILL.md"),
+            "---\nname: flat-skill\ndescription: flat layout\n---\n\n# flat\n",
+        )
+        .unwrap();
+
+        let io = marketplace_io();
+        let pkg =
+            manifest::load_package(io.as_ref(), &root.join("flat-skill"), "flat-skill", None)
+                .unwrap();
+        assert_eq!(
+            connector_skill_ids(io.as_ref(), &pkg),
+            vec!["flat-skill".to_string()]
+        );
+
+        let skills = crate::skills::SkillRegistry::new();
+        assert_eq!(
+            load_connector_skills_into(io.as_ref(), &skills, &pkg, "connector:flat-skill"),
+            1
+        );
+        assert!(skills.get("flat-skill").is_some());
     }
 
     #[test]
@@ -960,6 +1026,7 @@ mod tests {
             status: "needs-auth".into(),
             skills: vec!["getnote-auth".into()],
             tools: vec!["mcp__getnote__search".into()],
+            avatar: Some("/tmp/getnote/avatars/icon.png".into()),
         };
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["connectorId"], "getnote");
@@ -968,6 +1035,33 @@ mod tests {
         assert_eq!(v["authMode"], "oauth");
         assert_eq!(v["status"], "needs-auth");
         assert_eq!(v["skills"][0], "getnote-auth");
+        assert_eq!(v["avatar"], "/tmp/getnote/avatars/icon.png");
+    }
+
+    #[test]
+    fn connector_avatar_path_follows_plugin_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(connector_avatar_path(&dir), None);
+
+        // assets/avatar.png 兜底。
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/avatar.png"), b"png").unwrap();
+        assert_eq!(
+            connector_avatar_path(&dir),
+            Some(dir.join("assets/avatar.png"))
+        );
+
+        // avatars/ 下按文件名排序第一张图片优先。
+        std::fs::create_dir_all(dir.join("avatars")).unwrap();
+        std::fs::write(dir.join("avatars/b.png"), b"png").unwrap();
+        std::fs::write(dir.join("avatars/a.svg"), b"svg").unwrap();
+        std::fs::write(dir.join("avatars/readme.txt"), b"txt").unwrap();
+        assert_eq!(
+            connector_avatar_path(&dir),
+            Some(dir.join("avatars/a.svg"))
+        );
     }
 
     #[test]

@@ -411,6 +411,20 @@ fn cli_extra_env(cli: &CliConfig) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// 非流式命令用：把 env 里的 `$HOME` / `${HOME}` 按当前会话环境展开。
+fn cli_extra_env_for(env: &dyn Environment, cli: &CliConfig) -> BTreeMap<String, String> {
+    let home = env.home_root().to_string_lossy().to_string();
+    cli.env
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.replace("${HOME}", &home).replace("$HOME", &home),
+            )
+        })
+        .collect()
+}
+
 /// 运行 `status` 命令并判定连接状态。
 pub fn check_status(
     env: &dyn Environment,
@@ -421,7 +435,7 @@ pub fn check_status(
     let Some(cmd) = status_command(cli, platform) else {
         return Ok(CliStatus::Unknown);
     };
-    let out = run_shell_command(env, &cmd, &cli_extra_env(cli), timeout)?;
+    let out = run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)?;
     Ok(if status_output_matches(cli, &out) {
         CliStatus::Connected
     } else {
@@ -439,7 +453,7 @@ pub fn check_version(
     let Some((cmd, min)) = version_check_spec(cli, platform) else {
         return Ok(None);
     };
-    let out = run_shell_command(env, &cmd, &cli_extra_env(cli), timeout)?;
+    let out = run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)?;
     let Some(actual) = parse_version(&out.stdout).or_else(|| parse_version(&out.stderr)) else {
         return Ok(Some(false));
     };
@@ -458,7 +472,7 @@ pub fn run_init(
 ) -> Result<CliRunOutput> {
     let cmd = init_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 init 命令"))?;
-    run_shell_command(env, &cmd, &cli_extra_env(cli), timeout)
+    run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)
 }
 
 /// 执行 `unAuth` 命令。
@@ -470,7 +484,7 @@ pub fn run_un_auth(
 ) -> Result<CliRunOutput> {
     let cmd = un_auth_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 unAuth 命令"))?;
-    run_shell_command(env, &cmd, &cli_extra_env(cli), timeout)
+    run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)
 }
 
 /// 依次执行 `auth` 步骤：`skipIf` 成功则跳过；某步失败即停止并返回错误。
@@ -484,7 +498,7 @@ pub fn run_auth_steps(
     if steps.is_empty() {
         return Err(anyhow!("该连接器在平台 `{platform}` 上没有 auth 命令"));
     }
-    let extra = cli_extra_env(cli);
+    let extra = cli_extra_env_for(env, cli);
     let mut outputs = Vec::new();
     for step in steps {
         if let Some(skip) = &step.skip_if {
@@ -626,6 +640,30 @@ pub fn cli_error_detail(out: &CliRunOutput) -> String {
     let chars: Vec<char> = trimmed.chars().collect();
     let start = chars.len().saturating_sub(300);
     chars[start..].iter().collect()
+}
+
+/// 从登录输出里提取可展示给用户的错误：优先配置的清理文案，其次 JSON 错误，
+/// 最后取 `Error:` 行（部分 CLI 失败时仍以 0 退出，只把错误打印到输出里）。
+pub fn auth_output_error(cli: &CliConfig, text: &str) -> Option<String> {
+    if let Some(msg) = cleanup_error_message(cli, text) {
+        return Some(msg);
+    }
+    if let Some(msg) = extract_json_error_message(text) {
+        return Some(msg);
+    }
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("Error:")
+            .or_else(|| trimmed.strip_prefix("error:"));
+        if let Some(rest) = rest {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 按 `authFailureCleanups` 的 `errorPattern` 匹配失败输出，返回配置好的错误文案。
@@ -1216,6 +1254,24 @@ mod tests {
         let result = logout_result(failed);
         assert!(!result.success);
         assert_eq!(result.message.as_deref(), Some("cannot reach server"));
+    }
+
+    #[test]
+    fn auth_output_error_prefers_configured_then_json_then_error_line() {
+        let cli = parse_cli_config(
+            r#"{"auth":{"darwin":"echo auth","linux":"echo auth","win32":"echo auth"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            auth_output_error(&cli, "URL will expire\nError: rpc error: bad token\n").as_deref(),
+            Some("rpc error: bad token")
+        );
+        assert_eq!(
+            auth_output_error(&cli, r#"{"error":"parameter/error","message":"State parameter error"}"#)
+                .as_deref(),
+            Some("State parameter error")
+        );
+        assert_eq!(auth_output_error(&cli, "Logged in as user\n"), None);
     }
 
     #[test]

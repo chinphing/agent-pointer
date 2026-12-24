@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Cable, Check, ChevronRight, Paperclip, Search, Sparkles, UserRound, Zap } from 'lucide-vue-next'
+import PanelGlyph from '../settings/PanelGlyph.vue'
 import {
   SUMMON_PAGE_SIZE,
   buildSummonEntries,
@@ -15,14 +16,28 @@ import {
   type SummonUsage
 } from '../../lib/summonCatalog'
 import {
+  connectorAvatarSrc,
   expertAvatarSrc,
   skillAvatarInitial,
   skillAvatarStyle
 } from '../../lib/summonAvatars'
+import {
+  buildConnectorEntries,
+  connectorNeedsAuth,
+  connectorToggleAction,
+  isConnectorConnected
+} from '../../lib/connectorAddMenu'
+import type { ConnectorView } from '../../types/connector'
+import type { ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
 
 const props = defineProps<{
   skills: readonly SummonItem[]
   experts: readonly SummonItem[]
+  connectors: readonly ConnectorView[]
+  connectorsLoading?: boolean
+  connectorBusyId?: string | null
+  connectorAuthPending?: Readonly<Record<string, boolean>>
+  connectorAuthPhase?: Readonly<Record<string, ConnectorAuthPhase>>
   usage: SummonUsage
   query: string
   selectedSkillIds: readonly string[]
@@ -33,6 +48,8 @@ const emit = defineEmits<{
   uploadFile: []
   selectSkill: [id: string]
   selectExpert: [id: string]
+  toggleConnector: [id: string]
+  authorizeConnector: [id: string]
   openConnectors: []
 }>()
 
@@ -139,11 +156,19 @@ onBeforeUnmount(() => {
 const allEntries = computed(() =>
   buildSummonEntries(props.skills, props.experts, props.usage)
 )
-const scopedEntries = computed(() =>
-  kindFilter.value === 'all' || kindFilter.value === 'connector'
-    ? allEntries.value
-    : allEntries.value.filter(entry => entry.kind === kindFilter.value)
+const scopedEntries = computed(() => {
+  if (kindFilter.value === 'connector') return []
+  if (kindFilter.value === 'all') return allEntries.value
+  return allEntries.value.filter(entry => entry.kind === kindFilter.value)
+})
+const connectorEntries = computed(() => buildConnectorEntries(props.connectors))
+const filteredConnectors = computed(() =>
+  filterSummonItems(connectorEntries.value, searchQuery.value)
 )
+const pagedConnectors = computed(() =>
+  paginateSummonItems(filteredConnectors.value, visibleCount.value)
+)
+const hasConnectorQuery = computed(() => searchQuery.value.trim().length > 0)
 const queryEntries = computed(() =>
   sortSummonEntriesByRecent(filterSummonItems(scopedEntries.value, searchQuery.value))
 )
@@ -189,8 +214,14 @@ watch(kindFilter, () => {
   listRef.value?.scrollTo({ top: 0 })
 })
 
+const activeHasMore = computed(() =>
+  kindFilter.value === 'connector'
+    ? pagedConnectors.value.hasMore
+    : pagedEntries.value.hasMore
+)
+
 function loadMore() {
-  if (pagedEntries.value.hasMore) {
+  if (activeHasMore.value) {
     visibleCount.value = nextSummonVisibleCount(visibleCount.value)
   }
 }
@@ -199,7 +230,7 @@ function onListScroll() {
   const el = listRef.value
   if (!el) return
   if (el.scrollTop + el.clientHeight < el.scrollHeight - 24) return
-  if (!pagedEntries.value.hasMore) return
+  if (!activeHasMore.value) return
   loadMore()
 }
 
@@ -250,22 +281,14 @@ const showFlyout = computed(
 /** 可搜索面板与左侧菜单等高：顶部/底部对齐，结果增减只滚动列表。 */
 const FLYOUT_HEIGHT_PX = 480
 const flyoutStyle = computed(() => {
-  if (kindFilter.value === 'connector') {
-    return maxHeight.value ? { maxHeight: `${maxHeight.value}px` } : undefined
-  }
   const baseHeight = leftPanelHeight.value ?? FLYOUT_HEIGHT_PX
   const height = Math.min(baseHeight, maxHeight.value ?? baseHeight)
   return { height: `${height}px` }
 })
-const flyoutTitle = computed(() => {
-  if (kindFilter.value === 'skill') return t('chat.addMenuSkills')
-  if (kindFilter.value === 'expert') return t('chat.addMenuExperts')
-  if (kindFilter.value === 'connector') return t('chat.addMenuConnectors')
-  return t('chat.addMenuSearchResults')
-})
 const searchPlaceholder = computed(() => {
   if (kindFilter.value === 'skill') return t('chat.addMenuSearchSkills')
   if (kindFilter.value === 'expert') return t('chat.addMenuSearchExperts')
+  if (kindFilter.value === 'connector') return t('chat.addMenuSearchConnectors')
   return t('chat.addMenuSearchAll')
 })
 
@@ -294,6 +317,34 @@ function isSelected(entry: SummonEntry): boolean {
 function selectEntry(entry: SummonEntry) {
   if (entry.kind === 'expert') emit('selectExpert', entry.id)
   else emit('selectSkill', entry.id)
+}
+
+function isConnectorAuthorizing(c: ConnectorView): boolean {
+  return props.connectorAuthPending?.[c.connectorId] === true
+}
+
+function connectorStatusLabel(c: ConnectorView): string {
+  if (isConnectorAuthorizing(c)) {
+    return props.connectorAuthPhase?.[c.connectorId] === 'installing'
+      ? t('chat.addMenuConnectorInstalling')
+      : t('chat.addMenuConnectorAuthorizing')
+  }
+  if (isConnectorConnected(c)) return t('chat.addMenuConnectorConnected')
+  if (connectorNeedsAuth(c)) return t('chat.addMenuConnectorNeedsAuth')
+  return t('chat.addMenuConnectorDisconnected')
+}
+
+function isConnectorBusy(c: ConnectorView): boolean {
+  return props.connectorBusyId === c.connectorId || isConnectorAuthorizing(c)
+}
+
+function onConnectorClick(c: ConnectorView) {
+  if (isConnectorBusy(c)) return
+  if (connectorToggleAction(c) === 'authorize') {
+    emit('authorizeConnector', c.connectorId)
+    return
+  }
+  emit('toggleConnector', c.connectorId)
 }
 
 function showAll() {
@@ -447,13 +498,7 @@ defineExpose({ showSkills, showExperts, showAll, isSearchActive, selectFirstVisi
       class="composer-add-menu-flyout flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-[hsl(var(--card-elevated))] shadow-lg"
       :style="flyoutStyle"
     >
-      <div
-        v-if="kindFilter === 'connector'"
-        class="flex shrink-0 items-center justify-between border-b border-border px-3 py-2"
-      >
-        <span class="text-[12px] font-medium text-muted">{{ flyoutTitle }}</span>
-      </div>
-      <div v-else class="shrink-0 border-b border-border p-2">
+      <div class="shrink-0 border-b border-border p-2">
         <div
           class="flex items-center gap-2 rounded-lg border border-border bg-[hsl(var(--code-bg))] px-2.5 py-1.5 transition-colors focus-within:border-accent/50"
         >
@@ -473,17 +518,73 @@ defineExpose({ showSkills, showExperts, showAll, isSearchActive, selectFirstVisi
         </div>
       </div>
 
-      <div v-if="kindFilter === 'connector'" class="p-1.5">
-        <button
-          type="button"
-          class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
-          role="menuitem"
-          @click="emit('openConnectors')"
+      <template v-if="kindFilter === 'connector'">
+        <div
+          ref="listRef"
+          class="composer-add-menu-list relative min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5"
+          @scroll.passive="onListScroll"
         >
-          <Cable class="h-4 w-4 shrink-0 text-muted" />
-          <span class="min-w-0 flex-1 truncate font-medium">{{ t('chat.addMenuManageConnectors') }}</span>
-        </button>
-      </div>
+          <button
+            v-for="entry in pagedConnectors.visible"
+            :key="`connector-${entry.id}`"
+            type="button"
+            class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
+            :class="isConnectorConnected(entry.connector) ? 'composer-dropdown-item-active' : ''"
+            role="menuitemcheckbox"
+            :aria-checked="entry.connector.enabled"
+            :disabled="isConnectorBusy(entry.connector)"
+            :title="entry.description || entry.name"
+            @click="onConnectorClick(entry.connector)"
+          >
+            <PanelGlyph
+              :name="entry.name"
+              :seed="entry.connector.connectorId"
+              size="xs"
+              :src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"
+            />
+            <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
+            <span class="shrink-0 whitespace-nowrap text-[10.5px] text-muted">
+              {{ connectorStatusLabel(entry.connector) }}
+            </span>
+            <Check v-if="entry.connector.enabled" class="h-3.5 w-3.5 shrink-0 text-muted" />
+          </button>
+
+          <div
+            v-if="filteredConnectors.length === 0"
+            class="px-2 py-2 text-[11px] text-muted"
+          >
+            {{
+              connectorsLoading
+                ? t('chat.addMenuConnectorsLoading')
+                : hasConnectorQuery
+                  ? t('chat.addMenuNoConnectors')
+                  : t('chat.addMenuNoConnectorsEmpty')
+            }}
+          </div>
+
+          <button
+            v-if="pagedConnectors.hasMore"
+            type="button"
+            class="composer-dropdown-item justify-center py-2 text-[13px] text-muted"
+            role="menuitem"
+            @click="loadMore"
+          >
+            {{ t('chat.addMenuLoadMore') }}
+          </button>
+        </div>
+
+        <div class="shrink-0 border-t border-border p-1.5">
+          <button
+            type="button"
+            class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
+            role="menuitem"
+            @click="emit('openConnectors')"
+          >
+            <Cable class="h-4 w-4 shrink-0 text-muted" />
+            <span class="min-w-0 flex-1 truncate font-medium">{{ t('chat.addMenuManageConnectors') }}</span>
+          </button>
+        </div>
+      </template>
 
       <div
         v-else

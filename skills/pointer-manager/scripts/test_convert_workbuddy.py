@@ -188,6 +188,236 @@ class CliTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
 
 
+def make_connector_market(root: Path) -> Path:
+    """root 即 connectors-marketplace 根：connectors/<id>/ + icons/<id>.<ext> + 元数据。"""
+    (root / "connectors").mkdir(parents=True, exist_ok=True)
+    (root / "icons").mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def make_connector(
+    market: Path,
+    name: str,
+    *,
+    icon_ext: str | None = "png",
+    manifest: str = "mcp.json",
+) -> Path:
+    pkg = market / "connectors" / name
+    if manifest == "mcp.json":
+        write(
+            pkg / "mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        name: {"type": "streamableHttp", "url": f"https://{name}.example.com/mcp"}
+                    }
+                },
+                ensure_ascii=False,
+            ),
+        )
+    else:
+        write(pkg / "cli.json", json.dumps({"init": {"darwin": [name, "--version"]}}))
+    write(
+        pkg / "skills" / f"{name}-skill" / "SKILL.md",
+        "---\nname: x\n---\n# 连接器技能\n",
+    )
+    if icon_ext:
+        (market / "icons" / f"{name}.{icon_ext}").write_bytes(b"icon-bytes")
+    return pkg
+
+
+def write_market_meta(market: Path, entries: list[dict]) -> None:
+    write(
+        market / ".codebuddy-connector" / "connectors.json",
+        json.dumps({"connectors": entries}, ensure_ascii=False),
+    )
+
+
+class ConvertConnectorTest(unittest.TestCase):
+    def test_copies_package_icon_and_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "market")
+            pkg = make_connector(market, "demo-connector", icon_ext="png")
+            write_market_meta(
+                market,
+                [
+                    {
+                        "id": "demo-connector",
+                        "name": "演示连接器",
+                        "description_zh": "演示用连接器",
+                        "version": "2.0.0",
+                        "auth_mode": "server-side",
+                    }
+                ],
+            )
+            out_root = Path(tmp) / "out"
+            out_root.mkdir()
+            meta = conv.load_connector_market_meta([market])
+            report = conv.convert_connector(
+                pkg, out_root, icons_dir=conv.find_icons_dir(pkg), market_meta=meta
+            )
+            self.assertEqual(report["connector_id"], "demo-connector")
+            self.assertEqual(report["avatar"], "avatars/demo-connector.png")
+            self.assertTrue(report["meta"])
+
+            out = out_root / "demo-connector"
+            self.assertTrue((out / "mcp.json").is_file())
+            self.assertTrue((out / "skills" / "demo-connector-skill" / "SKILL.md").is_file())
+            self.assertEqual((out / "avatars" / "demo-connector.png").read_bytes(), b"icon-bytes")
+
+            saved = json.loads((out / "connector.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["id"], "demo-connector")
+            self.assertEqual(saved["name"], "演示连接器")
+            self.assertEqual(saved["description"], "演示用连接器")
+            self.assertEqual(saved["version"], "2.0.0")
+            self.assertEqual(saved["authMode"], "server-side")
+
+    def test_connector_without_icon_is_fine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "market")
+            pkg = make_connector(market, "no-icon", icon_ext=None)
+            out_root = Path(tmp) / "out"
+            out_root.mkdir()
+            report = conv.convert_connector(
+                pkg, out_root, icons_dir=conv.find_icons_dir(pkg), market_meta={}
+            )
+            self.assertIsNone(report["avatar"])
+            self.assertFalse(report["meta"])
+            out = out_root / "no-icon"
+            self.assertTrue((out / "mcp.json").is_file())
+            self.assertFalse((out / "avatars").exists())
+            self.assertFalse((out / "connector.json").exists())
+
+    def test_existing_package_avatar_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "market")
+            pkg = make_connector(market, "own-avatar", icon_ext="png")
+            (pkg / "avatars").mkdir(parents=True)
+            (pkg / "avatars" / "own.png").write_bytes(b"own-bytes")
+            out_root = Path(tmp) / "out"
+            out_root.mkdir()
+            report = conv.convert_connector(
+                pkg, out_root, icons_dir=conv.find_icons_dir(pkg), market_meta={}
+            )
+            self.assertIsNone(report["avatar"])
+            out = out_root / "own-avatar"
+            self.assertEqual((out / "avatars" / "own.png").read_bytes(), b"own-bytes")
+            self.assertFalse((out / "avatars" / "own-avatar.png").exists())
+
+
+class ConnectorCliTest(unittest.TestCase):
+    def run_main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = conv.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_all_from_marketplace_root_copies_icons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "connectors-marketplace")
+            make_connector(market, "alpha", icon_ext="png")
+            make_connector(market, "beta", icon_ext="svg")
+            make_connector(market, "gamma", icon_ext=None, manifest="cli.json")
+            write_market_meta(
+                market,
+                [
+                    {"id": "alpha", "name": "阿尔法"},
+                    {"id": "beta", "name": "贝塔"},
+                    {"id": "gamma", "name": "伽马"},
+                ],
+            )
+            out = Path(tmp) / "out"
+            report_path = Path(tmp) / "report.json"
+            code, out_text, err = self.run_main(
+                [
+                    "--connectors",
+                    "--all",
+                    "--source-root",
+                    str(market),
+                    "--out",
+                    str(out),
+                    "--report",
+                    str(report_path),
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out_text)["converted"], 3)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["converted"], 3)
+            self.assertEqual(report["failed"], 0)
+
+            self.assertEqual((out / "alpha" / "avatars" / "alpha.png").read_bytes(), b"icon-bytes")
+            self.assertEqual((out / "beta" / "avatars" / "beta.svg").read_bytes(), b"icon-bytes")
+            self.assertTrue((out / "gamma" / "cli.json").is_file())
+            self.assertFalse((out / "gamma" / "avatars").exists())
+            for name, display in (("alpha", "阿尔法"), ("beta", "贝塔"), ("gamma", "伽马")):
+                saved = json.loads((out / name / "connector.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["name"], display)
+
+    def test_all_from_connectors_dir_finds_parent_icons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "connectors-marketplace")
+            make_connector(market, "alpha", icon_ext="png")
+            out = Path(tmp) / "out"
+            code, out_text, err = self.run_main(
+                [
+                    "--connectors",
+                    "--all",
+                    "--source-root",
+                    str(market / "connectors"),
+                    "--out",
+                    str(out),
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out_text)["converted"], 1)
+            self.assertEqual((out / "alpha" / "avatars" / "alpha.png").read_bytes(), b"icon-bytes")
+
+    def test_single_source_with_slug_renames_package_and_avatar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "connectors-marketplace")
+            pkg = make_connector(market, "alpha", icon_ext="webp")
+            out = Path(tmp) / "out"
+            code, out_text, err = self.run_main(
+                [
+                    "--connectors",
+                    "--source",
+                    str(pkg),
+                    "--slug",
+                    "alpha-v2",
+                    "--out",
+                    str(out),
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out_text)["converted"], 1)
+            self.assertEqual((out / "alpha-v2" / "avatars" / "alpha-v2.webp").read_bytes(), b"icon-bytes")
+            self.assertFalse((out / "alpha").exists())
+
+    def test_bad_connector_is_reported_as_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market = make_connector_market(Path(tmp) / "market")
+            write(market / "connectors" / "broken" / "README.md", "no manifest\n")
+            out = Path(tmp) / "out"
+            report_path = Path(tmp) / "report.json"
+            code, out_text, err = self.run_main(
+                [
+                    "--connectors",
+                    "--source",
+                    str(market / "connectors" / "broken"),
+                    "--out",
+                    str(out),
+                    "--report",
+                    str(report_path),
+                ]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("FAILED", err)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["converted"], 0)
+            self.assertEqual(report["failed"], 1)
+
+
 class ToolMapTest(unittest.TestCase):
     def test_maps_builtin_tools_and_keeps_mcp(self) -> None:
         self.assertEqual(conv.map_tool_name("Read"), "file_read")

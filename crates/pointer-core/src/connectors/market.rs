@@ -38,7 +38,7 @@ const MAX_TOTAL_SIZE: u64 = 200 * 1024 * 1024;
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `GET /auth/partner/connectors` 的响应。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteCatalog {
     #[serde(default)]
@@ -48,7 +48,7 @@ pub struct RemoteCatalog {
 }
 
 /// 市场目录里的单个连接器。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteConnector {
     #[serde(default)]
@@ -192,7 +192,7 @@ fn download_url(base: &str, item: &RemoteConnector) -> String {
     )
 }
 
-async fn download_bytes(
+pub(crate) async fn download_bytes(
     auth: &crate::platform_auth::PlatformAuthManager,
     item: &RemoteConnector,
 ) -> Result<Vec<u8>> {
@@ -401,6 +401,7 @@ pub fn import_local_dir(
     };
     let outcome = (|| -> Result<()> {
         copy_dir_recursive(src_io.as_ref(), dst_io, &src, &target)?;
+        import_sibling_icon_avatar(src_io.as_ref(), dst_io, &src, &id, &target)?;
         write_connector_meta(dst_io, &target, &meta)?;
         Ok(())
     })();
@@ -532,6 +533,77 @@ fn extract_zip(io: &dyn crate::env::Environment, bytes: &[u8], dest: &Path) -> R
         }
         io.write_file(&out, &body)
             .with_context(|| format!("写入 zip 条目失败: {}", out.display()))?;
+    }
+    Ok(())
+}
+
+/// 包内是否已有头像（与 `connector_avatar_path` 同一规则：`avatars/*` 图片或
+/// `assets/avatar.png`），但走调用方的 `io`，兼容容器环境。
+fn has_package_avatar(io: &dyn crate::env::Environment, dir: &Path) -> bool {
+    let is_image = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "svg"
+                )
+            })
+            .unwrap_or(false)
+    };
+    if let Ok(entries) = io.list_dir(&dir.join("avatars")) {
+        if entries
+            .iter()
+            .any(|e| !e.is_dir && is_image(&e.path))
+        {
+            return true;
+        }
+    }
+    io.metadata(&dir.join("assets").join("avatar.png"))
+        .map(|m| m.is_file)
+        .unwrap_or(false)
+}
+
+/// 源包内没有头像时，从源目录外部的 `icons/<id>.<ext>` 补一张到目标包
+/// `avatars/<id>.<ext>`。依次查：
+/// 1. `src.parent()/icons`（扁平布局 `<root>/<id>/`）；
+/// 2. `src.parent().parent()/icons`（WorkBuddy 布局 `<root>/connectors/<id>/`，
+///    图标在 `<root>/icons/`）。
+fn import_sibling_icon_avatar(
+    src_io: &dyn crate::env::Environment,
+    dst_io: &dyn crate::env::Environment,
+    src: &Path,
+    id: &str,
+    target: &Path,
+) -> Result<()> {
+    if has_package_avatar(src_io, src) {
+        return Ok(());
+    }
+    let Some(parent) = src.parent() else {
+        return Ok(());
+    };
+    let mut icon_dirs = vec![parent.join("icons")];
+    if let Some(grandparent) = parent.parent() {
+        let nested = grandparent.join("icons");
+        if nested != icon_dirs[0] {
+            icon_dirs.push(nested);
+        }
+    }
+    for icons_dir in icon_dirs {
+        for ext in ["png", "jpg", "jpeg", "webp", "svg"] {
+            let candidate = icons_dir.join(format!("{id}.{ext}"));
+            if !src_io.metadata(&candidate).map(|m| m.is_file).unwrap_or(false) {
+                continue;
+            }
+            let bytes = src_io
+                .read_file(&candidate)
+                .with_context(|| format!("读取连接器图标 {} 失败", candidate.display()))?;
+            let dest = target.join("avatars").join(format!("{id}.{ext}"));
+            dst_io
+                .write_file(&dest, &bytes)
+                .with_context(|| format!("写入连接器头像 {} 失败", dest.display()))?;
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -676,6 +748,90 @@ mod tests {
         let err = import_local_dir(&src, env.as_ref(), &registry).unwrap_err();
         assert!(format!("{err:#}").contains("mcp.json"), "{err:#}");
         assert!(!registry.packages_dir().unwrap().join("empty-demo").exists());
+    }
+
+    #[test]
+    fn local_import_copies_sibling_icon_as_avatar() {
+        let (temp, env, registry) = registry_with_temp();
+        let src = write_local_src(&temp, "icon-demo");
+        let icons = temp.path().join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        std::fs::write(icons.join("icon-demo.png"), b"icon-bytes").unwrap();
+
+        import_local_dir(&src, env.as_ref(), &registry).unwrap();
+        let installed = registry.packages_dir().unwrap().join("icon-demo");
+        assert_eq!(
+            std::fs::read(installed.join("avatars/icon-demo.png")).unwrap(),
+            b"icon-bytes"
+        );
+        assert_eq!(
+            crate::connectors::registry::connector_avatar_path(&installed),
+            Some(installed.join("avatars/icon-demo.png"))
+        );
+    }
+
+    #[test]
+    fn local_import_copies_workbuddy_parent_icons_for_nested_layout() {
+        let (temp, env, registry) = registry_with_temp();
+        let src = temp.path().join("connectors/icon-demo");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("mcp.json"),
+            r#"{"mcpServers":{"local":{"type":"streamableHttp","url":"https://local.test/mcp"}}}"#,
+        )
+        .unwrap();
+        let icons = temp.path().join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        std::fs::write(icons.join("icon-demo.png"), b"workbuddy-icon").unwrap();
+
+        import_local_dir(&src, env.as_ref(), &registry).unwrap();
+        let installed = registry.packages_dir().unwrap().join("icon-demo");
+        assert_eq!(
+            std::fs::read(installed.join("avatars/icon-demo.png")).unwrap(),
+            b"workbuddy-icon"
+        );
+        assert_eq!(
+            crate::connectors::registry::connector_avatar_path(&installed),
+            Some(installed.join("avatars/icon-demo.png"))
+        );
+    }
+
+    #[test]
+    fn local_import_keeps_package_avatar_over_sibling_icon() {
+        let (temp, env, registry) = registry_with_temp();
+        let src = write_local_src(&temp, "own-avatar");
+        std::fs::create_dir_all(src.join("avatars")).unwrap();
+        std::fs::write(src.join("avatars/own.png"), b"own").unwrap();
+        let icons = temp.path().join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        std::fs::write(icons.join("own-avatar.png"), b"sibling").unwrap();
+
+        import_local_dir(&src, env.as_ref(), &registry).unwrap();
+        let installed = registry.packages_dir().unwrap().join("own-avatar");
+        assert_eq!(
+            std::fs::read(installed.join("avatars/own.png")).unwrap(),
+            b"own"
+        );
+        assert!(!installed.join("avatars/own-avatar.png").exists());
+    }
+
+    #[test]
+    fn remote_zip_install_keeps_package_avatar() {
+        let (_temp, env, registry) = registry_with_temp();
+        let zip = build_zip(&[
+            (
+                "mcp.json",
+                r#"{"mcpServers":{"demo":{"type":"streamableHttp","url":"https://example.test/mcp"}}}"#,
+            ),
+            ("avatars/icon.png", "png-bytes"),
+        ]);
+        let item = remote("market-avatar", "1.0.0", "hash-1", "optional");
+        install_zip_bytes(&zip, &item, env.as_ref(), &registry).unwrap();
+        let installed = registry.packages_dir().unwrap().join("market-avatar");
+        assert_eq!(
+            crate::connectors::registry::connector_avatar_path(&installed),
+            Some(installed.join("avatars/icon.png"))
+        );
     }
 
     #[test]

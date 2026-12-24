@@ -123,6 +123,27 @@ python3 scripts/convert_workbuddy.py --all \
 
 转换完再按上面的 `publish_package.py --kind plugin --path <out>/workbuddy.<slug> --slug workbuddy.<slug>` 发布（插件 id 会自动写进 `payload.pluginId`）。
 
+### 从 WorkBuddy 连接器市场转换连接器包
+
+`scripts/convert_workbuddy.py --connectors` 把 WorkBuddy 连接器目录（含 `mcp.json` 或 `cli.json`，如 `~/.workbuddy/connectors-marketplace/connectors/<id>/`）转成可发布的 Pointer 连接器包，输出到 `<out>/<id>/`（目录名即连接器 id）：
+
+```bash
+# 单个连接器
+python3 scripts/convert_workbuddy.py --connectors \
+  --source ~/.workbuddy/connectors-marketplace/connectors/<id> \
+  --out /path/to/out
+
+# 批量：source-root 可以是 connectors-marketplace 根（含 connectors/、icons/）或 connectors 目录
+python3 scripts/convert_workbuddy.py --connectors --all \
+  --source-root ~/.workbuddy/connectors-marketplace \
+  --out /path/to/out \
+  --report /path/to/report.json
+```
+
+产物：连接器目录整体原样拷贝（`mcp.json` / `cli.json` / `skills/` 等）；图标从 `icons/<id>.{png,jpg,jpeg,webp,svg}`（`source.parent()/icons` 或再上一级 `icons/`）复制到包内 `avatars/<id>.<ext>`，包内已有头像（`avatars/*` 或 `assets/avatar.png`）则不覆盖，找不到图标也不报错；同级 `.codebuddy-connector/connectors.json` 有该连接器条目时写 `connector.json`（`id` / `name` / `description` / `version` / `authMode`），保留 WorkBuddy 中文名（本地导入、市场元数据缺失时作为展示名回退）。`--slug` 可覆盖输出目录名（即连接器 id）。
+
+转换完按 `publish_package.py --kind connector --path <out>/<id> --slug <id> --name "<中文名>"` 发布；连接器 zip 要求 `mcp.json` / `cli.json` 直接位于根目录（脚本打包时会自动压平单层目录）。
+
 ### 版本与更新
 
 - **不传 `--version`** = 自动版本号：新资源 `1.0.0`，已有资源取现有最大 `X.Y.Z` 的 patch +1（非 `X.Y.Z` 版本号忽略）

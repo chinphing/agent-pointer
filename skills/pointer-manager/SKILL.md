@@ -4,11 +4,11 @@ description: >-
   Pointer in-app settings, local data directory, and server deployment: IM connections (WeChat, Feishu, WeCom, DingTalk),
   agent tiers/models, system options, automation, skills/plugins/MCP; PointerApp data directory, logs, debug artifacts;
   server sandbox runtime (docker image build/registry/offline tar, Cube/envd install and multi-node, tier vs backend,
-  POINTER_SERVER_ENVIRONMENT_* vars, resource sizing, sandbox start failures); publishing skills/plugins/connectors to
-  Pointer admin console (market publish, upload package, API token / pointer admin token).
+  POINTER_SERVER_ENVIRONMENT_* vars, resource sizing, sandbox failures); publishing skills/plugins/connectors to
+  Pointer admin console (market publish, upload package, API token / pointer admin token); WorkBuddy 专家/连接器转换.
   Use Computer for settings UI; file/terminal for directory tasks with consent.
   Use when user mentions Pointer settings, IM channels, data directory, logs, Application Support PointerApp,
-  deploy Pointer server, sandbox runtime, Cube, execution environment not bound,
+  deploy Pointer server, sandbox runtime, Cube, env not bound,
   上传技能、发布技能、上传插件、发布插件、上传连接器、发布连接器、API 令牌、pointer admin token、发布到官网控制面—not generic WeChat Open Platform.
   When matched, call skill_read first; do not answer from the skills index alone.
 tags:
@@ -112,7 +112,7 @@ df -h /data 2>/dev/null | tail -1            # 磁盘
 - **版本**：不传 `--version` 时自动取下一个 patch 版本（新资源 `1.0.0`）；同版本号重复发布返回 400
 - **更新**：同 slug 发新版本号 = 更新并发布
 - **插件 pluginId**：发布 `plugin` 时脚本从包内 `pointer-plugin.toml` 读 `[plugin].id`，发布后自动 `PUT /api/admin/resources/{id}` 把 `pluginId` 写进资源 `payload`（控制面下发插件目录靠它，缺了会拒绝下发）
-- **WorkBuddy 转换**：`scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（`.codebuddy-plugin/plugin.json`）转成 Pointer 插件；批量用 `--all --source-root <父目录> --out <输出目录> --report <报告.json>`
+- **WorkBuddy 转换**：`scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（`.codebuddy-plugin/plugin.json`）转成 Pointer 插件；批量用 `--all --source-root <父目录> --out <输出目录> --report <报告.json>`。连接器包（`mcp.json`/`cli.json`）加 `--connectors`，图标 `icons/<id>.*` 自动复制到包内 `avatars/<id>.*`；详见 `references/market-publish.md`
 - **执行**：`scripts/publish_package.py`；先 `--dry-run` 校验，再去掉 `--dry-run` 正式发布
 
 ## 数据目录根路径

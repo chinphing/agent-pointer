@@ -25,6 +25,9 @@ pub struct PublishInput {
     pub name: Option<String>,
     pub description: Option<String>,
     pub activation: Option<String>,
+    /// 资源 scope：技能与连接器都接受（技能默认 user，连接器默认 org）。
+    pub scope: Option<String>,
+    /// 技能的兼容别名（等同 `scope`）；连接器/插件仍拒绝。
     pub library: Option<String>,
     pub visibility: Option<String>,
 }
@@ -106,20 +109,12 @@ pub async fn publish_core(
         ),
         None => None,
     };
-    let library_input = input
-        .library
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if library_input.is_some() && kind != resources::KIND_SKILL {
-        return Err(ApiError::BadRequest("只有技能支持 library".to_string()));
-    }
-    let library_norm = match library_input {
-        Some(raw) => Some(
-            resources::normalize_library(raw).map_err(|e| ApiError::BadRequest(e.to_string()))?,
-        ),
-        None => None,
-    };
+    let scope_norm = resources::resolve_scope_input(
+        kind,
+        input.scope.as_deref(),
+        input.library.as_deref(),
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let visibility = Visibility::parse(input.visibility.as_deref())?;
 
     let tenant_id = state.config.tenant_id.as_str();
@@ -160,9 +155,11 @@ pub async fn publish_core(
             resources::set_activation(&state.store, &resource.id, activation)
                 .await
                 .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-            if kind == resources::KIND_SKILL {
-                let library = library_norm.as_deref().unwrap_or(resources::LIBRARY_USER);
-                resources::set_library(&state.store, &resource.id, library)
+            if resources::scope_supported(kind) {
+                let scope = scope_norm
+                    .as_deref()
+                    .unwrap_or(resources::default_scope(kind));
+                resources::set_scope(&state.store, &resource.id, scope)
                     .await
                     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
             }
@@ -196,12 +193,10 @@ pub async fn publish_core(
                     .await
                     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
             }
-            if kind == resources::KIND_SKILL {
-                if let Some(library) = library_norm.as_deref() {
-                    resources::set_library(&state.store, &existing.id, library)
-                        .await
-                        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-                }
+            if let Some(scope) = scope_norm.as_deref() {
+                resources::set_scope(&state.store, &existing.id, scope)
+                    .await
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
             }
             match visibility {
                 Visibility::All => {
@@ -275,7 +270,9 @@ pub async fn publish_core(
             "description": updated.description,
             "enabled": updated.enabled,
             "activation": updated.activation,
-            "library": updated.skill_library,
+            // 通用 scope；`library` 保留给旧调用方（技能语义）。
+            "scope": updated.scope,
+            "library": updated.scope,
         },
         "version": {
             "id": version.id,
@@ -314,6 +311,7 @@ pub async fn publish(
             "activation" => {
                 input.activation = Some(field.text().await.map_err(ApiError::internal)?)
             }
+            "scope" => input.scope = Some(field.text().await.map_err(ApiError::internal)?),
             "library" => input.library = Some(field.text().await.map_err(ApiError::internal)?),
             "visibility" => {
                 input.visibility = Some(field.text().await.map_err(ApiError::internal)?)
@@ -586,7 +584,7 @@ mod tests {
             .expect_err("连接器不支持 library");
         assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
 
-        // 两者都有 → 成功
+        // 两者都有 → 成功；连接器默认 scope=org
         let out = publish_core(&state, &with_library, connector_input, &connector_zip)
             .await
             .expect("publish connector");
@@ -594,7 +592,45 @@ mod tests {
         assert_eq!(out["resource"]["kind"], resources::KIND_CONNECTOR);
         assert_eq!(out["resource"]["enabled"], true);
         assert_eq!(out["resource"]["activation"], "optional");
+        assert_eq!(out["resource"]["scope"], "org");
         assert_eq!(out["version"]["version"], "1.0.0");
+    }
+
+    /// 连接器走 `scope`：显式 user 落个人桶；非法值拒绝。
+    #[tokio::test]
+    async fn connector_publish_applies_scope() {
+        let state = state().await;
+        let actor = auth(&state, &["connector:write", "connector:publish"]).await;
+        let zip = versions::build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+
+        let mut input = PublishInput {
+            kind: resources::KIND_CONNECTOR.to_string(),
+            slug: "feishu".to_string(),
+            version: "1.0.0".to_string(),
+            scope: Some("user".to_string()),
+            ..Default::default()
+        };
+        let out = publish_core(&state, &actor, input.clone(), &zip)
+            .await
+            .expect("publish personal connector");
+        assert_eq!(out["resource"]["scope"], "user");
+        assert_eq!(out["resource"]["library"], "user");
+
+        // 再次发布不传 scope：保持原值，不回退成 org
+        input.version = "1.0.1".to_string();
+        input.scope = None;
+        let out = publish_core(&state, &actor, input.clone(), &zip)
+            .await
+            .expect("republish connector");
+        assert_eq!(out["created"], false);
+        assert_eq!(out["resource"]["scope"], "user", "未传 scope 不应改回 org");
+
+        // 非法值 → 400
+        input.scope = Some("shared".to_string());
+        let err = publish_core(&state, &actor, input, &zip)
+            .await
+            .expect_err("非法 scope");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -667,5 +703,22 @@ mod tests {
             .expect("publish");
         assert_eq!(out["resource"]["activation"], "default_on");
         assert_eq!(out["resource"]["library"], "org");
+        assert_eq!(out["resource"]["scope"], "org");
+
+        // 技能也可以用通用字段 scope；与 library 冲突时拒绝
+        let mut input = skill_input("auto2", "1.0.0");
+        input.scope = Some("user".to_string());
+        let out = publish_core(&state, &actor, input, &zip)
+            .await
+            .expect("publish with scope");
+        assert_eq!(out["resource"]["scope"], "user");
+
+        let mut input = skill_input("auto3", "1.0.0");
+        input.scope = Some("user".to_string());
+        input.library = Some("org".to_string());
+        let err = publish_core(&state, &actor, input, &zip)
+            .await
+            .expect_err("scope 与 library 冲突");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
     }
 }

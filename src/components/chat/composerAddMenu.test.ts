@@ -81,11 +81,71 @@ describe('composer add menu', () => {
     expect(menu).toContain("kindFilter.value === 'connector'")
   })
 
+  it('lists connectors in the connector panel with search, status, toggle and empty state', () => {
+    expect(composer).toContain('listConnectors')
+    expect(composer).toContain('enableConnector')
+    expect(composer).toContain('disableConnector')
+    expect(composer).toContain('ensureConnectorsLoaded')
+    expect(composer).toContain(':connectors="connectors"')
+    expect(composer).toContain('@toggle-connector="onAddMenuToggleConnector"')
+    expect(menu).toContain("t('chat.addMenuSearchConnectors')")
+    expect(menu).toContain('buildConnectorEntries')
+    expect(menu).toContain('filteredConnectors')
+    expect(menu).toContain('pagedConnectors')
+    expect(menu).toContain('onConnectorClick')
+    expect(menu).toContain('connectorStatusLabel')
+    expect(menu).toContain("emit('toggleConnector'")
+    expect(menu).toContain("t('chat.addMenuConnectorConnected')")
+    expect(menu).toContain("t('chat.addMenuConnectorNeedsAuth')")
+    expect(menu).toContain("t('chat.addMenuNoConnectors')")
+    expect(menu).toContain("t('chat.addMenuNoConnectorsEmpty')")
+    expect(menu).toContain("t('chat.addMenuManageConnectors')")
+    expect(menu).toContain("emit('openConnectors')")
+  })
+
+  it('authorizes connectors directly from the menu instead of jumping to settings', () => {
+    expect(menu).toContain("emit('authorizeConnector', c.connectorId)")
+    expect(menu).toContain('connectorAuthPending')
+    expect(menu).toContain('isConnectorAuthorizing')
+    expect(menu).toContain("t('chat.addMenuConnectorAuthorizing')")
+    expect(menu).toContain("t('chat.addMenuConnectorInstalling')")
+    expect(menu).toContain('connectorAuthPhase')
+    expect(menu).toContain('connectorAuthPending?.[c.connectorId] === true')
+    // 授权中禁用该行，但不影响其他连接器
+    expect(menu).toContain('isConnectorBusy(c)')
+    expect(menu).toContain(':disabled="isConnectorBusy(entry.connector)"')
+    // 授权动作不再 emit openConnectors（设置页只由「管理连接器与授权」打开）
+    const clickIdx = menu.indexOf('function onConnectorClick')
+    const clickBody = menu.slice(clickIdx, menu.indexOf('function showAll', clickIdx))
+    expect(clickBody).toContain("emit('authorizeConnector'")
+    expect(clickBody).not.toContain("emit('openConnectors')")
+    expect(composer).toContain('createConnectorAuthRunner')
+    expect(composer).toContain('authorizeConnector')
+    expect(composer).toContain('connectorCliInstall')
+    expect(composer).toContain('connectorCliAuth')
+    expect(composer).toContain('connectorCliStatus')
+    expect(composer).toContain('openExternalUrl')
+    expect(composer).toContain(':connector-auth-pending="connectorAuthPending"')
+    expect(composer).toContain(':connector-auth-phase="connectorAuthPhase"')
+    expect(composer).toContain('@authorize-connector="onAddMenuAuthorizeConnector"')
+    expect(composer).toContain('connectorAuthRunner.dispose()')
+    expect(composer).toContain("openSettings?.('connectors')")
+  })
+
   it('keeps the upward menu below the chat topbar and uses compact list avatars', () => {
     expect(menu).toContain('topLimit')
     expect(menu).toContain(".querySelector('.chat-topbar')")
     expect(menu).toContain('h-5 w-5 shrink-0 rounded-full object-cover')
     expect(menu).not.toContain('h-7 w-7')
+  })
+
+  it('renders connector rows with the shared glyph and connector avatar', () => {
+    expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
+    expect(menu).toContain('connectorAvatarSrc')
+    expect(menu).toContain('size="xs"')
+    expect(menu).toContain(
+      ':src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"'
+    )
   })
 
   it('syncs summons with the conversation API on both web and tauri', () => {

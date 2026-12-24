@@ -338,4 +338,15 @@ describe('ConnectorsPanel wiring', () => {
     const body = panel.slice(start, panel.indexOf('function closeDetail', start))
     expect(body).toContain('if (isCli(c)) void fetchCliStatus(c.connectorId, true)')
   })
+
+  it('renders connector avatars in list, detail and auth modal through connectorAvatarSrc', () => {
+    expect(panel).toContain("import { connectorAvatarSrc } from '../../../lib/summonAvatars'")
+    expect(panel).toContain(':src="connectorAvatarSrc(c.connectorId, c.avatar)"')
+    expect(panel).toContain(
+      ':src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"'
+    )
+    expect(panel).toContain(
+      ':src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"'
+    )
+  })
 })

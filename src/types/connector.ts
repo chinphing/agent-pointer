@@ -19,12 +19,16 @@ export interface ConnectorView {
   status: ConnectorStatus
   skills: string[]
   tools: string[]
+  /** 头像文件绝对路径（包内 `avatars/*` / `assets/avatar.png`）；无头像为 null。 */
+  avatar?: string | null
 }
 
 export interface ConnectorAuthorizeStart {
   connectorId: string
   authorizeUrl: string
   state: string
+  /** 端点免 OAuth（initialize 直接成功）：后端已启用，无需打开授权 URL。 */
+  noAuth?: boolean
 }
 
 export type ConnectorCliStatus = 'connected' | 'disconnected' | 'unknown'

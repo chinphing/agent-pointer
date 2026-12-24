@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = withDefaults(
   defineProps<{
     name: string
     seed?: string
-    size?: 'lg' | 'md' | 'sm'
+    size?: 'lg' | 'md' | 'sm' | 'xs'
     src?: string | null
   }>(),
   { size: 'lg' }
@@ -34,6 +34,12 @@ function hashKey(value: string): number {
 const color = computed(() => PALETTE[hashKey(props.seed || props.name) % PALETTE.length])
 
 const imageSrc = computed(() => (props.src ?? '').trim())
+/** 图片加载失败时回退首字母色块；src 变化后重试。 */
+const imageFailed = ref(false)
+watch(imageSrc, () => {
+  imageFailed.value = false
+})
+const showImage = computed(() => !!imageSrc.value && !imageFailed.value)
 
 const initial = computed(() => {
   const ch = [...props.name.trim()][0]
@@ -43,19 +49,21 @@ const initial = computed(() => {
 const boxClass = computed(() => {
   if (props.size === 'md') return 'h-10 w-10 rounded-[11px] text-[16px]'
   if (props.size === 'sm') return 'h-8 w-8 rounded-[9px] text-[14px]'
+  if (props.size === 'xs') return 'h-5 w-5 rounded-[6px] text-[10px]'
   return 'h-12 w-12 rounded-[14px] text-[20px]'
 })
 </script>
 
 <template>
   <img
-    v-if="imageSrc"
+    v-if="showImage"
     :src="imageSrc"
     alt=""
     class="shrink-0 object-cover"
     :class="boxClass"
     draggable="false"
     aria-hidden="true"
+    @error="imageFailed = true"
   />
   <span
     v-else

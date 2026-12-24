@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""把 WorkBuddy 专家包（`.codebuddy-plugin/plugin.json`）转换成 Pointer 原生插件。
+"""把 WorkBuddy 专家包（`.codebuddy-plugin/plugin.json`）或连接器包（`mcp.json` /
+`cli.json`）转换成 Pointer 原生资源。
 
 用法：
 
@@ -8,6 +9,13 @@
 
     # 批量：source-root 下每个含 .codebuddy-plugin/plugin.json 的子目录都转
     python3 scripts/convert_workbuddy.py --all --source-root <专家包父目录> \
+      --out <输出根目录> --report <报告.json>
+
+    # 单个连接器包（图标在 source.parent()/icons/<id>.<ext> 或再上一级 icons/）
+    python3 scripts/convert_workbuddy.py --connectors --source <连接器目录> --out <输出根目录>
+
+    # 批量连接器：source-root 可以是 connectors-marketplace 根目录或 connectors 目录
+    python3 scripts/convert_workbuddy.py --connectors --all --source-root <connectors-marketplace> \
       --out <输出根目录> --report <报告.json>
 
 每个专家包输出到 `<out>/workbuddy.<slug>/`：
@@ -19,6 +27,14 @@
 - `hooks/hooks.json`（复杂命令包一层 `hooks/hook_*.sh`）
 - 其余文件原样拷贝（`.mcp.json` 会转成 `[[mcp_servers.server]]`）
 
+每个连接器包（`--connectors`）输出到 `<out>/<id>/`：
+
+- 连接器目录整体原样拷贝（`mcp.json` / `cli.json` / `skills/` 等）
+- 包内没有头像时，把 `icons/<id>.<ext>`（png/jpg/jpeg/webp/svg）复制到
+  `avatars/<id>.<ext>`；找不到图标不报错
+- 同级 `.codebuddy-connector/connectors.json` 有该连接器条目时写 `connector.json`
+  （`id` / `name` / `description` / `version` / `authMode`），保留 WorkBuddy 中文名
+
 只依赖标准库；装了 PyYAML 就用它解析 frontmatter，否则用内置的宽松解析器兜底。
 """
 from __future__ import annotations
@@ -29,7 +45,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import yaml  # type: ignore
@@ -596,33 +612,208 @@ def convert_one(source: Path, out_root: Path, slug: str | None = None) -> dict[s
     return report
 
 
+# ---------------------------------------------------------------------------
+# 连接器包（mcp.json / cli.json）
+# ---------------------------------------------------------------------------
+
+ICON_EXTS = ("png", "jpg", "jpeg", "webp", "svg")
+CONNECTOR_MARKET_META = Path(".codebuddy-connector") / "connectors.json"
+
+
+def is_image_file(path: Path) -> bool:
+    return path.suffix.lower().lstrip(".") in ICON_EXTS
+
+
+def has_package_avatar(pkg_dir: Path) -> bool:
+    """与 Pointer `connector_avatar_path` 同一规则：`avatars/*` 图片或 `assets/avatar.png`。"""
+    avatars = pkg_dir / "avatars"
+    if avatars.is_dir() and any(p.is_file() and is_image_file(p) for p in avatars.iterdir()):
+        return True
+    return (pkg_dir / "assets" / "avatar.png").is_file()
+
+
+def find_icons_dir(source: Path) -> Path | None:
+    """连接器包外的图标目录：`source.parent()/icons` 或再上一级的 `icons/`。
+
+    WorkBuddy 市场布局是 `<root>/connectors/<id>/` + `<root>/icons/<id>.<ext>`，
+    所以 `<id>` 的 `parent().parent()/icons` 命中；扁平布局 `<root>/<id>/` 则由
+    `parent()/icons` 命中。
+    """
+    for cand in (source.parent / "icons", source.parent.parent / "icons"):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def find_connector_icon(icons_dir: Path | None, stem: str) -> Path | None:
+    if icons_dir is None:
+        return None
+    for ext in ICON_EXTS:
+        cand = icons_dir / f"{stem}.{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_connector_market_meta(roots: list[Path]) -> dict[str, dict[str, Any]]:
+    """读取 `.codebuddy-connector/connectors.json`，返回 `id -> 条目` 索引。"""
+    seen: set[Path] = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        path = root / CONNECTOR_MARKET_META
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        items = data.get("connectors") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                out[str(item["id"])] = item
+        return out
+    return {}
+
+
+def convert_connector(
+    source: Path,
+    out_root: Path,
+    slug: str | None = None,
+    icons_dir: Path | None = None,
+    market_meta: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """转换单个 WorkBuddy 连接器包到 `<out>/<id>/`（目录名即连接器 id）。"""
+    if not (source / "mcp.json").is_file() and not (source / "cli.json").is_file():
+        raise FileNotFoundError(f"缺少 mcp.json 或 cli.json: {source}")
+    connector_id = slug or source.name
+    if (
+        not connector_id
+        or connector_id in (".", "..")
+        or connector_id.startswith(".")
+        or "/" in connector_id
+        or "\\" in connector_id
+    ):
+        raise ValueError(f"非法连接器 id: {connector_id}")
+    out_dir = out_root / connector_id
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    shutil.copytree(source, out_dir)
+
+    report: dict[str, Any] = {
+        "source": str(source),
+        "connector_id": connector_id,
+        "out": str(out_dir),
+        "avatar": None,
+        "meta": False,
+    }
+
+    # 图标：包内已有头像（avatars/ 或 assets/avatar.png）就不覆盖。
+    if not has_package_avatar(out_dir):
+        resolved_icons = icons_dir or find_icons_dir(source)
+        icon = find_connector_icon(resolved_icons, source.name)
+        if icon is None and connector_id != source.name:
+            icon = find_connector_icon(resolved_icons, connector_id)
+        if icon is not None:
+            avatars = out_dir / "avatars"
+            avatars.mkdir(parents=True, exist_ok=True)
+            dst = avatars / f"{connector_id}{icon.suffix.lower()}"
+            shutil.copy2(icon, dst)
+            report["avatar"] = f"avatars/{dst.name}"
+
+    meta = (market_meta or {}).get(source.name) or (market_meta or {}).get(connector_id)
+    if meta:
+        payload: dict[str, Any] = {"id": connector_id}
+        name = str(meta.get("name") or meta.get("name_zh") or "").strip()
+        description = str(meta.get("description_zh") or meta.get("description") or "").strip()
+        if name:
+            payload["name"] = name
+        if description:
+            payload["description"] = description
+        if meta.get("version"):
+            payload["version"] = str(meta["version"])
+        if meta.get("auth_mode"):
+            payload["authMode"] = str(meta["auth_mode"])
+        (out_dir / "connector.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        report["meta"] = True
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="把 WorkBuddy 专家包转换为 Pointer 原生插件",
+        description="把 WorkBuddy 专家包 / 连接器包转换为 Pointer 原生资源",
     )
-    ap.add_argument("--source", type=Path, help="单个 WorkBuddy 专家包目录")
-    ap.add_argument("--all", action="store_true", help="批量转换 source-root 下的全部专家包")
-    ap.add_argument("--source-root", type=Path, help="专家包父目录")
+    ap.add_argument("--source", type=Path, help="单个 WorkBuddy 专家包或连接器包目录")
+    ap.add_argument("--all", action="store_true", help="批量转换 source-root 下的全部包")
+    ap.add_argument("--source-root", type=Path, help="专家包 / 连接器包的父目录")
     ap.add_argument("--out", type=Path, required=True, help="输出根目录")
-    ap.add_argument("--slug", help="覆盖插件 slug（默认取源目录名）")
+    ap.add_argument("--slug", help="覆盖插件 slug / 连接器 id（默认取源目录名）")
+    ap.add_argument("--connectors", action="store_true", help="转换连接器包（mcp.json / cli.json）而不是专家包")
     ap.add_argument("--report", type=Path, help="写入 JSON 转换报告")
     args = ap.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
     reports: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
-    if args.all:
-        if not args.source_root:
-            ap.error("--all 需要 --source-root")
-        sources = sorted(x for x in args.source_root.iterdir() if x.is_dir() and (x / ".codebuddy-plugin" / "plugin.json").is_file())
+    run_one: Callable[[Path], dict[str, Any]]
+    if args.connectors:
+        meta_roots: list[Path] = []
+        if args.all:
+            if not args.source_root:
+                ap.error("--all 需要 --source-root")
+            root = args.source_root
+            # source-root 可以是 marketplace 根（含 connectors/）或 connectors 目录本身。
+            if not (root / "mcp.json").is_file() and not (root / "cli.json").is_file() and (root / "connectors").is_dir():
+                root = root / "connectors"
+            sources = sorted(
+                x
+                for x in root.iterdir()
+                if x.is_dir() and ((x / "mcp.json").is_file() or (x / "cli.json").is_file())
+            )
+            meta_roots += [root, root.parent]
+        else:
+            if not args.source:
+                ap.error("需要 --source 或 --all")
+            sources = [args.source]
+        for source in sources:
+            meta_roots += [source.parent.parent, source.parent]
+        market_meta = load_connector_market_meta(meta_roots)
+
+        def run_connector(source: Path) -> dict[str, Any]:
+            return convert_connector(
+                source,
+                args.out,
+                args.slug if len(sources) == 1 else None,
+                find_icons_dir(source),
+                market_meta,
+            )
+
+        run_one = run_connector
     else:
-        if not args.source:
-            ap.error("需要 --source 或 --all")
-        sources = [args.source]
+        if args.all:
+            if not args.source_root:
+                ap.error("--all 需要 --source-root")
+            sources = sorted(x for x in args.source_root.iterdir() if x.is_dir() and (x / ".codebuddy-plugin" / "plugin.json").is_file())
+        else:
+            if not args.source:
+                ap.error("需要 --source 或 --all")
+            sources = [args.source]
+
+        def run_expert(source: Path) -> dict[str, Any]:
+            return convert_one(source, args.out, args.slug if len(sources) == 1 else None)
+
+        run_one = run_expert
 
     for source in sources:
         try:
-            reports.append(convert_one(source, args.out, args.slug if len(sources) == 1 else None))
+            reports.append(run_one(source))
         except Exception as exc:
             failures.append({"source": str(source), "error": str(exc)})
             print(f"FAILED {source.name}: {exc}", file=sys.stderr)

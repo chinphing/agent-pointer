@@ -443,6 +443,41 @@ pub fn classify(
     ConnectorKind::CliOnly
 }
 
+/// 归一化 `cli.json` 的 env：展开 `$HOME`/`${HOME}`，并把 WorkBuddy 市场里的
+/// `.../connectors-marketplace/connectors/<id>` 指到 Pointer 实际包目录。
+fn normalize_cli_env(cli: &mut CliConfig, io: &dyn Environment, dir: &Path, id: &str) {
+    let home = io.home_root().to_string_lossy().to_string();
+    for value in cli.env.values_mut() {
+        let expanded = value
+            .replace("${HOME}", &home)
+            .replace("$HOME", &home);
+        *value = rewrite_marketplace_connector_path(&expanded, dir, id);
+    }
+}
+
+fn rewrite_marketplace_connector_path(value: &str, package_dir: &Path, id: &str) -> String {
+    let normalized = value.replace('\\', "/");
+    let Some(marker) = normalized.find("/connectors-marketplace/connectors/") else {
+        return value.to_string();
+    };
+    let rest = &normalized[marker + "/connectors-marketplace/connectors/".len()..];
+    let (rest_id, sub) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if rest_id != id {
+        return value.to_string();
+    }
+    let mut out = package_dir.to_string_lossy().to_string();
+    if !sub.is_empty() {
+        out = package_dir
+            .join(sub.trim_start_matches('/'))
+            .to_string_lossy()
+            .into_owned();
+    }
+    out
+}
+
 /// 从目录加载一个连接器包（`id` 为目录名）。
 ///
 /// `io` 由调用方给出：共享市场包用 `marketplace_io()`，本地导入源用会话环境。
@@ -462,7 +497,7 @@ pub fn load_package(
     } else {
         None
     };
-    let cli = if io.exists(&cli_path) {
+    let mut cli = if io.exists(&cli_path) {
         Some(parse_cli_config(
             &io.read_to_string(&cli_path)
                 .map_err(|e| anyhow!("读取 {} 失败: {e}", cli_path.display()))?,
@@ -470,6 +505,9 @@ pub fn load_package(
     } else {
         None
     };
+    if let Some(cli) = cli.as_mut() {
+        normalize_cli_env(cli, io, dir, id);
+    }
     if mcp.is_none() && cli.is_none() {
         return Err(anyhow!(
             "连接器 `{id}` 既没有 {MCP_CONFIG_FILE} 也没有 {CLI_CONFIG_FILE}"
@@ -485,14 +523,13 @@ pub fn load_package(
         ..Default::default()
     };
     let kind = classify(mcp.as_ref(), cli.as_ref(), Some(&classify_meta));
-    let skills_dir = {
-        let p = dir.join(SKILLS_DIR_NAME);
-        if io.metadata(&p).map(|m| m.is_dir).unwrap_or(false) {
-            Some(p)
-        } else {
-            None
-        }
-    };
+    let skills_dir = [SKILLS_DIR_NAME, "skill"].into_iter().find_map(|name| {
+        let p = dir.join(name);
+        io.metadata(&p)
+            .map(|m| m.is_dir)
+            .unwrap_or(false)
+            .then_some(p)
+    });
     let name = meta
         .map(|m| m.name.trim())
         .filter(|n| !n.is_empty())
@@ -622,6 +659,64 @@ mod tests {
         let pkg = load_package(io.as_ref(), &dir, "demo", None).unwrap();
         assert_eq!(pkg.name, "demo");
         assert_eq!(pkg.description, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_accepts_singular_skill_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "pointer-connector-singular-skill-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skill/demo")).unwrap();
+        std::fs::write(dir.join("skill/demo/SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        std::fs::write(
+            dir.join(MCP_CONFIG_FILE),
+            r#"{"mcpServers":{"demo":{"type":"streamableHttp","url":"https://example.test/mcp"}}}"#,
+        )
+        .unwrap();
+        let io = crate::env::host_env();
+        let pkg = load_package(io.as_ref(), &dir, "demo", None).unwrap();
+        assert_eq!(pkg.skills_dir.as_deref(), Some(dir.join("skill").as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_normalizes_cli_env_home_and_workbuddy_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "pointer-connector-cli-env-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(CLI_CONFIG_FILE),
+            r#"{
+                "env": {
+                    "DEMO_CONNECTOR_HOME": "$HOME/.workbuddy/connectors-marketplace/connectors/demo",
+                    "DEMO_CONFIG_DIR": "${HOME}/.demo-cli"
+                },
+                "status": {"darwin": "echo ok", "linux": "echo ok", "win32": "echo ok"}
+            }"#,
+        )
+        .unwrap();
+        let io = crate::env::host_env();
+        let pkg = load_package(io.as_ref(), &dir, "demo", None).unwrap();
+        let env = &pkg.cli.as_ref().unwrap().env;
+        assert_eq!(
+            env.get("DEMO_CONNECTOR_HOME").map(String::as_str),
+            Some(dir.to_string_lossy().as_ref())
+        );
+        let expected_config = io
+            .home_root()
+            .join(".demo-cli")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            env.get("DEMO_CONFIG_DIR").map(String::as_str),
+            Some(expected_config.as_str())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

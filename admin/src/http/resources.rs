@@ -71,7 +71,9 @@ fn view(resource: &Resource) -> Value {
         // 脱敏值，给编辑界面回显用；明文仍只在 reveal 接口
         "secretMask": secret_mask(resource),
         "activation": resource.activation,
-        "library": resource.skill_library,
+        // 通用 scope（技能 / 连接器）；`library` 是技能旧字段的兼容别名。
+        "scope": resource.scope,
+        "library": resource.scope,
         "createdAt": resource.created_at,
         "updatedAt": resource.updated_at,
     })
@@ -164,7 +166,10 @@ pub struct CreateBody {
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     #[serde(default)]
     pub activation: Option<String>,
-    /// Skill library: `user` (default) / `org`.
+    /// 资源 scope：`user` / `org`（技能默认 user，连接器默认 org）。
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 技能的兼容别名（等同 `scope`）。
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -189,6 +194,12 @@ pub async fn create_resource(
         Some(secret) => Some(encrypt_secret(secret).map_err(ApiError::internal)?),
         None => None,
     };
+    let scope = resources::resolve_scope_input(
+        &body.kind,
+        body.scope.as_deref(),
+        body.library.as_deref(),
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let resource = resources::create(
         &state.store,
@@ -212,8 +223,8 @@ pub async fn create_resource(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
-    if let Some(library) = body.library.as_deref() {
-        resources::set_library(&state.store, &resource.id, library)
+    if let Some(scope) = scope {
+        resources::set_scope(&state.store, &resource.id, &scope)
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
@@ -253,7 +264,10 @@ pub struct UpdateBody {
     /// `optional` / `default_on`。
     #[serde(default)]
     pub activation: Option<String>,
-    /// Skill library: `org` / `user`.
+    /// 资源 scope：`org` / `user`（技能与连接器）。
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 技能的兼容别名（等同 `scope`）。
     #[serde(default)]
     pub library: Option<String>,
 }
@@ -295,8 +309,14 @@ pub async fn update_resource(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
-    if let Some(library) = body.library.as_deref() {
-        resources::set_library(&state.store, &id, library)
+    if let Some(scope) = resources::resolve_scope_input(
+        &existing.kind,
+        body.scope.as_deref(),
+        body.library.as_deref(),
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+    {
+        resources::set_scope(&state.store, &id, &scope)
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
@@ -968,12 +988,14 @@ mod tests {
                 secret: None,
                 enabled: false,
                 activation: None,
+                scope: None,
                 library: None,
             }),
         )
         .await
         .expect("create");
         assert_eq!(created.0["library"], "user");
+        assert_eq!(created.0["scope"], "user");
 
         let explicit_org = create_resource(
             State(state),
@@ -988,12 +1010,102 @@ mod tests {
                 secret: None,
                 enabled: false,
                 activation: None,
+                scope: None,
                 library: Some("org".to_string()),
             }),
         )
         .await
         .expect("create org");
         assert_eq!(explicit_org.0["library"], "org");
+        assert_eq!(explicit_org.0["scope"], "org");
+    }
+
+    /// 连接器走 `scope`：新建默认 org，显式 user 可用；`library` 仍只给技能。
+    #[tokio::test]
+    async fn connector_scope_via_resource_api() {
+        use super::*;
+        use crate::config::AdminConfig;
+        use crate::db::AdminStore;
+        use crate::schema::DEFAULT_TENANT;
+        use crate::state::AppState;
+        use crate::users;
+        use axum::extract::State;
+        use axum::Extension;
+        use std::collections::HashSet;
+
+        let store = AdminStore::connect_in_memory().await.expect("store");
+        let state = AppState::new(store, AdminConfig::default());
+        let user = users::create(
+            &state.store,
+            DEFAULT_TENANT,
+            "connector-scope-admin",
+            "连接器管理员",
+            "pw-123456",
+        )
+        .await
+        .expect("user");
+        let auth = AdminAuth {
+            user,
+            permissions: ["connector:write", "skill:write"]
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect::<HashSet<_>>(),
+            roles: vec![],
+            via_token: None,
+        };
+
+        let body = |slug: &str, scope: Option<&str>, library: Option<&str>| CreateBody {
+            kind: "connector".to_string(),
+            slug: slug.to_string(),
+            name: "飞书".to_string(),
+            description: String::new(),
+            parent_id: None,
+            payload: None,
+            secret: None,
+            enabled: false,
+            activation: None,
+            scope: scope.map(str::to_string),
+            library: library.map(str::to_string),
+        };
+
+        let defaulted = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(body("feishu-default", None, None)),
+        )
+        .await
+        .expect("create connector");
+        assert_eq!(defaulted.0["scope"], "org");
+        assert_eq!(defaulted.0["library"], "org");
+
+        let personal = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(body("feishu-personal", Some("user"), None)),
+        )
+        .await
+        .expect("create personal connector");
+        assert_eq!(personal.0["scope"], "user");
+
+        // 连接器不接受 library（技能旧字段）
+        let err = create_resource(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Json(body("feishu-legacy", None, Some("user"))),
+        )
+        .await
+        .expect_err("连接器不支持 library");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
+
+        // 非法值拒绝
+        let err = create_resource(
+            State(state),
+            Extension(auth),
+            Json(body("feishu-bad", Some("shared"), None)),
+        )
+        .await
+        .expect_err("非法 scope");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
     }
 }
 

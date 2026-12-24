@@ -70,8 +70,8 @@ async fn smoke_against_configured_backend() {
     assert_eq!(session.user_id, user.id);
     assert!(sessions::revoke(&store, &token).await.expect("revoke"));
 
-    // 技能落盘库：列名从 `library` 改成 `skill_library`（`library` 在 MySQL 9
-    // 是保留字）。在真实后端上跑一遍读写，确认 SQL 与列名对得上。
+    // 资源 scope：列名从 `library` → `skill_library` → `resource_scope`
+    // （`library` 在 MySQL 9 是保留字）。在真实后端上跑一遍读写，确认 SQL 与列名对得上。
     let slug = format!("smoke-skill-{}", random_id());
     let skill = resources::create(
         &store,
@@ -87,15 +87,15 @@ async fn smoke_against_configured_backend() {
     .await
     .expect("create skill resource");
     // 新建技能默认落到 user 库。
-    assert_eq!(skill.skill_library, resources::LIBRARY_USER);
-    resources::set_library(&store, &skill.id, resources::LIBRARY_ORG)
+    assert_eq!(skill.scope, resources::SCOPE_USER);
+    resources::set_scope(&store, &skill.id, resources::SCOPE_ORG)
         .await
-        .expect("set skill library");
+        .expect("set skill scope");
     let reloaded = resources::get(&store, &skill.id)
         .await
         .expect("get skill")
         .expect("skill row");
-    assert_eq!(reloaded.skill_library, resources::LIBRARY_ORG);
+    assert_eq!(reloaded.scope, resources::SCOPE_ORG);
 
     // 老库模拟（一）：已经升到 v17 的库（SQLite / PostgreSQL 才可能），列名还是
     // `library`。迁移要按「列是否存在」判定并改名，且不丢数据。
@@ -104,7 +104,7 @@ async fn smoke_against_configured_backend() {
     // MySQL 上建出这一列——MySQL 的库必然停在 v16，由下面第（二）段覆盖。
     if store.backend() != Backend::MySql {
         store
-            .exec("ALTER TABLE resources RENAME COLUMN skill_library TO library")
+            .exec("ALTER TABLE resources RENAME COLUMN resource_scope TO library")
             .await
             .expect("simulate v17 column");
         store
@@ -117,8 +117,8 @@ async fn smoke_against_configured_backend() {
             .expect("get after rename")
             .expect("skill row after rename");
         assert_eq!(
-            migrated.skill_library,
-            resources::LIBRARY_ORG,
+            migrated.scope,
+            resources::SCOPE_ORG,
             "改名后取值不变"
         );
         assert_eq!(
@@ -128,9 +128,9 @@ async fn smoke_against_configured_backend() {
     }
 
     // 老库模拟（二）：停在 v16 的库——现有 MySQL 部署必然是这个状态。列还没建，
-    // 迁移由 v17 建列、v18 判定无旧列后跳过。
+    // 迁移由 v17 建列、v18 判定无旧列后跳过、v20 改名为 `resource_scope`。
     store
-        .exec("ALTER TABLE resources DROP COLUMN skill_library")
+        .exec("ALTER TABLE resources DROP COLUMN resource_scope")
         .await
         .expect("simulate v16: drop column");
     store
@@ -143,7 +143,7 @@ async fn smoke_against_configured_backend() {
         .expect("get after rebuild")
         .expect("skill row after rebuild");
     // v16 上本来就没有这一列，重建后取列默认值。
-    assert_eq!(rebuilt.skill_library, resources::LIBRARY_ORG);
+    assert_eq!(rebuilt.scope, resources::SCOPE_ORG);
     assert_eq!(
         schema_version(&store).await,
         schema::SCHEMA_VERSION.to_string()

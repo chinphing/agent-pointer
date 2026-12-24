@@ -81,6 +81,48 @@ fn http_request(
         .map_err(|_| anyhow!("OAuth HTTP 请求线程意外退出"))?
 }
 
+/// GET SSE 探测：只读响应前缀，避免开放 SSE 流一直保持连接导致 `.text()` 超时。
+fn http_get_sse_prefix(
+    url: &str,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+) -> Result<HttpResult> {
+    use std::io::Read as _;
+    let url = url.to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<HttpResult>>();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<HttpResult> {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| anyhow!("创建 OAuth HTTP 客户端失败: {e}"))?;
+            let mut req = client.get(&url);
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let mut resp = req.send().map_err(|e| anyhow!("OAuth HTTP 请求 {url} 失败: {e}"))?;
+            let status = resp.status().as_u16();
+            let mut resp_headers = HashMap::new();
+            for (k, v) in resp.headers() {
+                if let Ok(s) = v.to_str() {
+                    resp_headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                }
+            }
+            let body = if status == 200 {
+                let mut buf = [0u8; 512];
+                let n = resp.read(&mut buf).unwrap_or(0);
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            } else {
+                resp.text().unwrap_or_default()
+            };
+            Ok(HttpResult { status, headers: resp_headers, body })
+        })();
+        let _ = tx.send(result);
+    });
+    rx.recv()
+        .map_err(|_| anyhow!("OAuth HTTP 请求线程意外退出"))?
+}
+
 /// 受保护资源元数据（RFC 9728）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProtectedResourceMetadata {
@@ -142,44 +184,299 @@ pub struct OAuthDiscovery {
     pub server: AuthorizationServerMetadata,
 }
 
-/// 从 `WWW-Authenticate` 头里取 `resource_metadata="..."`。
+/// 从 `WWW-Authenticate` 头里取 `resource_metadata` / `resource_metadata_uri`。
 pub fn parse_resource_metadata_url(header: &str) -> Option<String> {
-    let lower = header.to_ascii_lowercase();
-    let idx = lower.find("resource_metadata")?;
-    let rest = &header[idx + "resource_metadata".len()..];
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        let value = stripped[..end].trim();
-        if value.is_empty() {
-            None
-        } else {
-            Some(value.to_string())
-        }
-    } else {
-        let end = rest
-            .find(|c: char| c == ',' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        let value = rest[..end].trim();
-        if value.is_empty() {
-            None
-        } else {
-            Some(value.to_string())
+    for key in ["resource_metadata_uri", "resource_metadata"] {
+        if let Some(value) = parse_auth_param(header, key) {
+            return Some(value);
         }
     }
+    None
+}
+
+fn parse_auth_param(header: &str, key: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(key) {
+        let idx = from + rel;
+        let before_ok = idx == 0 || {
+            let b = lower.as_bytes()[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        let after = idx + key.len();
+        if before_ok {
+            let rest = header[after..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let value = if let Some(stripped) = rest.strip_prefix('"') {
+                    stripped
+                        .find('"')
+                        .map(|end| stripped[..end].trim().to_string())
+                } else {
+                    let end = rest
+                        .find(|c: char| c == ',' || c.is_whitespace())
+                        .unwrap_or(rest.len());
+                    Some(rest[..end].trim().to_string())
+                };
+                if let Some(value) = value.filter(|v| !v.is_empty()) {
+                    return Some(value);
+                }
+            }
+        }
+        from = after;
+    }
+    None
 }
 
 fn origin_of(url: &str) -> Option<String> {
-    let scheme_end = url.find("://")?;
-    let scheme = &url[..scheme_end];
-    let after = &url[scheme_end + 3..];
-    let host_end = after.find('/').unwrap_or(after.len());
-    Some(format!("{scheme}://{}", &after[..host_end]))
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let mut origin = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
 }
 
-fn join_well_known(issuer: &str, suffix: &str) -> String {
-    format!("{}/{}", issuer.trim_end_matches('/'), suffix)
+fn origin_and_path(url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let origin = origin_of(url)?;
+    let path = parsed.path().trim_end_matches('/').to_string();
+    Some((origin, path))
+}
+
+/// 把 `WWW-Authenticate` 里的资源元数据地址按 MCP URL 解析（支持相对路径）。
+fn resolve_metadata_url(base: &str, value: &str) -> String {
+    let value = value.trim();
+    if let Ok(url) = reqwest::Url::parse(value) {
+        return url.to_string();
+    }
+    if let Ok(base) = reqwest::Url::parse(base) {
+        if let Ok(joined) = base.join(value) {
+            return joined.to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn dedup_urls(urls: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in urls {
+        if !url.is_empty() && !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+/// 401 后尝试的资源元数据候选：显式 `resource_metadata`，再按 RFC 9728 回退默认 well-known。
+fn resource_metadata_candidates(mcp_url: &str, www_authenticate: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(www) = www_authenticate {
+        if let Some(metadata_url) = parse_resource_metadata_url(www) {
+            out.push(resolve_metadata_url(mcp_url, &metadata_url));
+        }
+    }
+    if let Some((origin, path)) = origin_and_path(mcp_url) {
+        out.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ));
+        out.push(format!("{origin}/.well-known/oauth-protected-resource"));
+        if !path.is_empty() {
+            out.push(format!(
+                "{origin}{path}/.well-known/oauth-protected-resource"
+            ));
+        }
+    }
+    dedup_urls(out)
+}
+
+fn is_sse_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|u| u.path().trim_end_matches('/').ends_with("/sse"))
+        .unwrap_or(false)
+}
+
+fn initialize_payload() -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "pointer", "version": env!("CARGO_PKG_VERSION") },
+        }
+    })
+    .to_string()
+}
+
+fn jsonrpc_has_result(body: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        return value.get("result").is_some();
+    }
+    // SSE：逐行找 `data: {...}` 里的 JSON-RPC result。
+    for line in body.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+            if value.get("result").is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// MCP 端点 `initialize` 探测结果。
+#[derive(Debug, Clone)]
+pub enum McpEndpointProbe {
+    /// `initialize` 成功（返回 JSON-RPC result）：端点无需 OAuth，可直接启用。
+    Open,
+    /// 401：需要 OAuth（可能带 `WWW-Authenticate`）。
+    NeedsOAuth { www_authenticate: Option<String> },
+    /// 网络错误或非预期响应（含 405 / 500 / HTML / JSON-RPC error）。
+    Failed { status: Option<u16>, body: String },
+}
+
+/// 向 MCP 端点发一次 `initialize`，判断是免 OAuth 还是需要 OAuth。
+///
+/// SSE 端点 POST 返回 400/404/405/406 时回退为 `GET Accept: text/event-stream` 探测 401。
+pub fn probe_mcp_endpoint(
+    mcp_url: &str,
+    headers: &HashMap<String, String>,
+    timeout: Duration,
+) -> McpEndpointProbe {
+    let mut req_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    req_headers.push((
+        "Accept".to_string(),
+        "application/json, text/event-stream".to_string(),
+    ));
+    let resp = match http_request(
+        "POST",
+        mcp_url,
+        req_headers,
+        Some(("application/json".to_string(), initialize_payload())),
+        timeout,
+    ) {
+        Ok(resp) => resp,
+        Err(e) => {
+            return McpEndpointProbe::Failed {
+                status: None,
+                body: e.to_string(),
+            }
+        }
+    };
+    if resp.status == 401 {
+        return McpEndpointProbe::NeedsOAuth {
+            www_authenticate: resp.headers.get("www-authenticate").cloned(),
+        };
+    }
+    if matches!(resp.status, 400 | 404 | 405 | 406) && is_sse_url(mcp_url) {
+        let mut get_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        get_headers.push(("Accept".to_string(), "text/event-stream".to_string()));
+        match http_get_sse_prefix(mcp_url, get_headers, timeout) {
+            Ok(get_resp) if get_resp.status == 401 => {
+                return McpEndpointProbe::NeedsOAuth {
+                    www_authenticate: get_resp.headers.get("www-authenticate").cloned(),
+                }
+            }
+            Ok(get_resp)
+                if get_resp.status == 200
+                    && (jsonrpc_has_result(&get_resp.body)
+                        || (get_resp
+                            .headers
+                            .get("content-type")
+                            .is_some_and(|ct| ct.contains("text/event-stream"))
+                            && get_resp.body.contains("data:"))) =>
+            {
+                return McpEndpointProbe::Open
+            }
+            Ok(get_resp) => {
+                return McpEndpointProbe::Failed {
+                    status: Some(get_resp.status),
+                    body: get_resp.body.chars().take(300).collect(),
+                }
+            }
+            Err(e) => {
+                return McpEndpointProbe::Failed {
+                    status: None,
+                    body: e.to_string(),
+                }
+            }
+        }
+    }
+    if matches!(resp.status, 200 | 202) && jsonrpc_has_result(&resp.body) {
+        return McpEndpointProbe::Open;
+    }
+    McpEndpointProbe::Failed {
+        status: Some(resp.status),
+        body: resp.body.chars().take(300).collect(),
+    }
+}
+
+fn discovery_from_auth_metadata(
+    url: &str,
+    value: &serde_json::Value,
+) -> Option<OAuthDiscovery> {
+    let server: AuthorizationServerMetadata = serde_json::from_value(value.clone()).ok()?;
+    if server.authorization_endpoint.trim().is_empty() || server.token_endpoint.trim().is_empty() {
+        return None;
+    }
+    let mut protected: ProtectedResourceMetadata =
+        serde_json::from_value(value.clone()).unwrap_or_default();
+    if protected.authorization_servers.is_empty() {
+        if let Some(issuer) = server.issuer.clone().filter(|s| !s.trim().is_empty()) {
+            protected.authorization_servers.push(issuer);
+        }
+    }
+    Some(OAuthDiscovery {
+        resource_metadata_url: url.to_string(),
+        protected,
+        auth_server_metadata_url: url.to_string(),
+        server,
+    })
+}
+
+fn is_resource_metadata_json(value: &serde_json::Value) -> bool {
+    value
+        .get("authorization_servers")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+        || value
+            .get("resource")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn resolve_from_protected(
+    resource_metadata_url: &str,
+    protected: ProtectedResourceMetadata,
+    fallback_issuer: Option<String>,
+    timeout: Duration,
+) -> Result<OAuthDiscovery> {
+    let issuer = protected
+        .authorization_servers
+        .first()
+        .cloned()
+        .or_else(|| protected.resource.as_deref().and_then(origin_of))
+        .or(fallback_issuer)
+        .ok_or_else(|| anyhow!("资源元数据缺少 authorization_servers"))?;
+    let (auth_server_metadata_url, server) =
+        fetch_authorization_server_metadata(&issuer, timeout)?;
+    Ok(OAuthDiscovery {
+        resource_metadata_url: resource_metadata_url.to_string(),
+        protected,
+        auth_server_metadata_url,
+        server,
+    })
 }
 
 /// 由 401 的 `WWW-Authenticate` 头完成全部发现。
@@ -193,6 +490,10 @@ pub fn discover_from_www_authenticate(
 }
 
 /// GET `resource_metadata` 并继续发现授权服务器元数据。
+///
+/// 兼容两种返回：
+/// - 标准 RFC 9728 资源元数据（`authorization_servers` / `resource`）；
+/// - 直接返回 RFC 8414 授权服务器元数据（`authorization_endpoint` + `token_endpoint`）。
 pub fn discover_from_resource_metadata_url(
     resource_metadata_url: &str,
     timeout: Duration,
@@ -211,31 +512,100 @@ pub fn discover_from_resource_metadata_url(
             resp.body.chars().take(200).collect::<String>()
         ));
     }
-    let protected: ProtectedResourceMetadata = serde_json::from_str(&resp.body)
+    let value: serde_json::Value = serde_json::from_str(&resp.body)
         .with_context(|| format!("解析资源元数据失败: {resource_metadata_url}"))?;
-    let issuer = protected
-        .authorization_servers
-        .first()
-        .cloned()
-        .or_else(|| protected.resource.as_deref().and_then(origin_of))
-        .ok_or_else(|| anyhow!("资源元数据缺少 authorization_servers"))?;
-    let (auth_server_metadata_url, server) = fetch_authorization_server_metadata(&issuer, timeout)?;
-    Ok(OAuthDiscovery {
-        resource_metadata_url: resource_metadata_url.to_string(),
+    if let Some(discovery) = discovery_from_auth_metadata(resource_metadata_url, &value) {
+        return Ok(discovery);
+    }
+    let protected: ProtectedResourceMetadata = serde_json::from_value(value)
+        .with_context(|| format!("解析资源元数据失败: {resource_metadata_url}"))?;
+    resolve_from_protected(
+        resource_metadata_url,
         protected,
-        auth_server_metadata_url,
-        server,
-    })
+        origin_of(resource_metadata_url),
+        timeout,
+    )
+}
+
+/// 按候选顺序探测资源元数据，并继续发现授权服务器元数据。
+fn discover_with_fallback(
+    mcp_url: &str,
+    www_authenticate: Option<&str>,
+    timeout: Duration,
+) -> Result<OAuthDiscovery> {
+    let candidates = resource_metadata_candidates(mcp_url, www_authenticate);
+    let mut last_err: Option<anyhow::Error> = None;
+    for candidate in candidates {
+        let resp = match http_request(
+            "GET",
+            &candidate,
+            vec![("Accept".into(), "application/json".into())],
+            None,
+            timeout,
+        ) {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if resp.status != 200 {
+            last_err = Some(anyhow!(
+                "获取 OAuth 资源元数据失败（{candidate} → {}）",
+                resp.status
+            ));
+            continue;
+        }
+        let value: serde_json::Value = match serde_json::from_str(&resp.body) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(anyhow!("解析资源元数据失败（{candidate}）: {e}"));
+                continue;
+            }
+        };
+        if let Some(discovery) = discovery_from_auth_metadata(&candidate, &value) {
+            return Ok(discovery);
+        }
+        if !is_resource_metadata_json(&value) {
+            last_err = Some(anyhow!("资源元数据缺少 authorization_servers（{candidate}）"));
+            continue;
+        }
+        let protected: ProtectedResourceMetadata = match serde_json::from_value(value) {
+            Ok(p) => p,
+            Err(e) => {
+                last_err = Some(anyhow!("解析资源元数据失败（{candidate}）: {e}"));
+                continue;
+            }
+        };
+        match resolve_from_protected(&candidate, protected, origin_of(mcp_url), timeout) {
+            Ok(discovery) => return Ok(discovery),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("无法发现 OAuth 资源元数据: {mcp_url}")))
+}
+
+fn auth_metadata_candidates(issuer: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((origin, path)) = origin_and_path(issuer) {
+        // RFC 8414：issuer 带路径时，well-known 段插在 origin 与 issuer path 之间。
+        if !path.is_empty() {
+            out.push(format!(
+                "{origin}/.well-known/oauth-authorization-server{path}"
+            ));
+            out.push(format!("{origin}/.well-known/openid-configuration{path}"));
+        }
+        out.push(format!("{origin}{path}/.well-known/oauth-authorization-server"));
+        out.push(format!("{origin}{path}/.well-known/openid-configuration"));
+    }
+    dedup_urls(out)
 }
 
 fn fetch_authorization_server_metadata(
     issuer: &str,
     timeout: Duration,
 ) -> Result<(String, AuthorizationServerMetadata)> {
-    let candidates = [
-        join_well_known(issuer, ".well-known/oauth-authorization-server"),
-        join_well_known(issuer, ".well-known/openid-configuration"),
-    ];
+    let candidates = auth_metadata_candidates(issuer);
     let mut last_err: Option<anyhow::Error> = None;
     for url in candidates {
         match http_request(
@@ -246,7 +616,15 @@ fn fetch_authorization_server_metadata(
             timeout,
         ) {
             Ok(resp) if resp.status == 200 => match serde_json::from_str::<AuthorizationServerMetadata>(&resp.body) {
-                Ok(server) => return Ok((url, server)),
+                Ok(server)
+                    if !server.authorization_endpoint.trim().is_empty()
+                        && !server.token_endpoint.trim().is_empty() =>
+                {
+                    return Ok((url, server));
+                }
+                Ok(_) => {
+                    last_err = Some(anyhow!("授权服务器元数据缺少端点（{url}）"));
+                }
                 Err(e) => last_err = Some(anyhow!("解析授权服务器元数据失败（{url}）: {e}")),
             },
             Ok(resp) => {
@@ -267,43 +645,19 @@ pub fn discover_from_mcp_endpoint(
     headers: &HashMap<String, String>,
     timeout: Duration,
 ) -> Result<OAuthDiscovery> {
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "pointer", "version": env!("CARGO_PKG_VERSION") },
+    match probe_mcp_endpoint(mcp_url, headers, timeout) {
+        McpEndpointProbe::Open => Err(anyhow!("MCP 端点无需 OAuth（initialize 成功）")),
+        McpEndpointProbe::NeedsOAuth { www_authenticate } => {
+            discover_with_fallback(mcp_url, www_authenticate.as_deref(), timeout)
         }
-    });
-    let mut req_headers: Vec<(String, String)> = headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    req_headers.push((
-        "Accept".to_string(),
-        "application/json, text/event-stream".to_string(),
-    ));
-    let resp = http_request(
-        "POST",
-        mcp_url,
-        req_headers,
-        Some(("application/json".to_string(), payload.to_string())),
-        timeout,
-    )?;
-    if resp.status != 401 {
-        return Err(anyhow!(
-            "MCP 端点未返回 401（status={}），无需 OAuth 发现",
-            resp.status
-        ));
+        McpEndpointProbe::Failed { status, body } => Err(anyhow!(
+            "MCP 端点响应异常（status={}）：{}",
+            status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "网络错误".to_string()),
+            body.chars().take(200).collect::<String>()
+        )),
     }
-    let www = resp
-        .headers
-        .get("www-authenticate")
-        .cloned()
-        .ok_or_else(|| anyhow!("MCP 端点 401 响应缺少 WWW-Authenticate 头"))?;
-    discover_from_www_authenticate(&www, timeout)
 }
 
 /// PKCE（S256）。
@@ -717,6 +1071,9 @@ pub struct ConnectorAuthorizeStart {
     pub connector_id: String,
     pub authorize_url: String,
     pub state: String,
+    /// 端点免 OAuth（`initialize` 直接成功）：后端已启用，前端无需打开授权 URL。
+    #[serde(default)]
+    pub no_auth: bool,
 }
 
 /// 已发起、等待浏览器回调的授权会话（交给 [`complete_authorization`] 收尾）。
@@ -741,6 +1098,7 @@ impl PendingAuthorization {
             connector_id: self.connector_id.clone(),
             authorize_url: self.authorize_url.clone(),
             state: self.state.clone(),
+            no_auth: false,
         }
     }
 }
@@ -1597,5 +1955,276 @@ mod tests {
         save_token(&store, "no-refresh", &no_refresh).unwrap();
         let err = ensure_fresh_token(&store, "no-refresh", Duration::from_secs(5)).unwrap_err();
         assert!(format!("{err:#}").contains("refresh_token"), "{err:#}");
+    }
+
+    #[test]
+    fn parses_resource_metadata_uri_and_relative_value() {
+        assert_eq!(
+            parse_resource_metadata_url(
+                r#"Bearer resource_metadata_uri="/.well-known/oauth-protected-resource/mcp""#
+            )
+            .as_deref(),
+            Some("/.well-known/oauth-protected-resource/mcp")
+        );
+        assert_eq!(
+            parse_resource_metadata_url(
+                r#"Bearer resource_metadata_uri="https://a.test/meta", scope="mcp""#
+            )
+            .as_deref(),
+            Some("https://a.test/meta")
+        );
+    }
+
+    #[test]
+    fn discovers_with_relative_resource_metadata_and_path_aware_auth_metadata() {
+        let base = Arc::new(Mutex::new(String::new()));
+        let base2 = base.clone();
+        let (url, _seen) = spawn_mock(Arc::new(move |request_line, _headers, _body| {
+            let base = base2.lock().unwrap().clone();
+            if request_line.starts_with("POST /mcp") {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".to_string(),
+                        r#"Bearer resource_metadata_uri="/meta""#.to_string(),
+                    )],
+                    String::new(),
+                )
+            } else if request_line.starts_with("GET /meta") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [format!("{base}/tenant")]
+                    })
+                    .to_string(),
+                )
+            } else if request_line
+                .starts_with("GET /.well-known/oauth-authorization-server/tenant")
+            {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "issuer": format!("{base}/tenant"),
+                        "authorization_endpoint": format!("{base}/tenant/authorize"),
+                        "token_endpoint": format!("{base}/tenant/token")
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, vec![], "not found".to_string())
+            }
+        }));
+        *base.lock().unwrap() = url.clone();
+        let discovery = discover_from_mcp_endpoint(
+            &format!("{url}/mcp"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(discovery.resource_metadata_url, format!("{url}/meta"));
+        assert_eq!(
+            discovery.auth_server_metadata_url,
+            format!("{url}/.well-known/oauth-authorization-server/tenant")
+        );
+        assert_eq!(
+            discovery.server.token_endpoint,
+            format!("{url}/tenant/token")
+        );
+    }
+
+    #[test]
+    fn discovers_default_well_known_when_www_authenticate_has_no_resource_metadata() {
+        let base = Arc::new(Mutex::new(String::new()));
+        let base2 = base.clone();
+        let (url, _seen) = spawn_mock(Arc::new(move |request_line, _headers, _body| {
+            let base = base2.lock().unwrap().clone();
+            if request_line.starts_with("POST /mcp") {
+                (
+                    401,
+                    vec![("WWW-Authenticate".to_string(), "Bearer".to_string())],
+                    String::new(),
+                )
+            } else if request_line
+                .starts_with("GET /.well-known/oauth-protected-resource/mcp")
+            {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({"authorization_servers": [base]}).to_string(),
+                )
+            } else if request_line.starts_with("GET /.well-known/oauth-authorization-server") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token")
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        *base.lock().unwrap() = url.clone();
+        let discovery = discover_from_mcp_endpoint(
+            &format!("{url}/mcp"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            discovery.resource_metadata_url,
+            format!("{url}/.well-known/oauth-protected-resource/mcp")
+        );
+        assert_eq!(discovery.server.authorization_endpoint, format!("{url}/authorize"));
+    }
+
+    #[test]
+    fn discovers_when_resource_metadata_returns_auth_server_metadata() {
+        let base = Arc::new(Mutex::new(String::new()));
+        let base2 = base.clone();
+        let (url, seen) = spawn_mock(Arc::new(move |request_line, _headers, _body| {
+            let base = base2.lock().unwrap().clone();
+            if request_line.starts_with("POST /mcp") {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".to_string(),
+                        format!(
+                            "Bearer resource_metadata=\"{base}/.well-known/oauth-authorization-server\""
+                        ),
+                    )],
+                    String::new(),
+                )
+            } else if request_line.starts_with("GET /.well-known/oauth-authorization-server") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "registration_endpoint": format!("{base}/register")
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        *base.lock().unwrap() = url.clone();
+        let discovery = discover_from_mcp_endpoint(
+            &format!("{url}/mcp"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            discovery.resource_metadata_url,
+            format!("{url}/.well-known/oauth-authorization-server")
+        );
+        assert_eq!(discovery.auth_server_metadata_url, discovery.resource_metadata_url);
+        assert_eq!(
+            discovery.server.registration_endpoint.as_deref(),
+            Some(format!("{url}/register").as_str())
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "initialize + 元数据");
+    }
+
+    #[test]
+    fn probe_detects_open_endpoint() {
+        let (url, _seen) = spawn_mock(Arc::new(|request_line, _headers, _body| {
+            if request_line.starts_with("POST /mcp") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"protocolVersion": "2024-11-05"}
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        let probe = probe_mcp_endpoint(
+            &format!("{url}/mcp"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        );
+        assert!(matches!(probe, McpEndpointProbe::Open), "unexpected: {probe:?}");
+        let err = discover_from_mcp_endpoint(
+            &format!("{url}/mcp"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("无需 OAuth"), "{err:#}");
+    }
+
+    #[test]
+    fn probe_falls_back_to_sse_get_on_405() {
+        let (url, _seen) = spawn_mock(Arc::new(|request_line, headers, _body| {
+            if request_line.starts_with("POST /sse") {
+                (405, vec![], "method not allowed".to_string())
+            } else if request_line.starts_with("GET /sse") {
+                assert!(
+                    headers.to_ascii_lowercase().contains("accept: text/event-stream"),
+                    "headers={headers}"
+                );
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".to_string(),
+                        "Bearer resource_metadata=\"https://a.test/meta\"".to_string(),
+                    )],
+                    String::new(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        let probe = probe_mcp_endpoint(
+            &format!("{url}/sse"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        );
+        match probe {
+            McpEndpointProbe::NeedsOAuth { www_authenticate } => {
+                assert_eq!(
+                    www_authenticate.as_deref(),
+                    Some("Bearer resource_metadata=\"https://a.test/meta\"")
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_treats_open_sse_stream_as_open() {
+        let (url, _seen) = spawn_mock(Arc::new(|request_line, _headers, _body| {
+            if request_line.starts_with("POST /sse") {
+                (405, vec![], "method not allowed".to_string())
+            } else if request_line.starts_with("GET /sse") {
+                (
+                    200,
+                    vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+                    "event: endpoint\ndata: /message?sessionId=abc\n\n".to_string(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        let probe = probe_mcp_endpoint(
+            &format!("{url}/sse"),
+            &HashMap::new(),
+            Duration::from_secs(5),
+        );
+        assert!(matches!(probe, McpEndpointProbe::Open), "unexpected: {probe:?}");
     }
 }

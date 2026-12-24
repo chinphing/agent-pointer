@@ -1049,6 +1049,10 @@ async fn run() -> anyhow::Result<()> {
             post(import_local_connector),
         )
         .route(
+            "/api/connectors/:connector_id/avatar",
+            get(connector_avatar),
+        )
+        .route(
             "/api/connectors/:connector_id/enable",
             post(enable_connector),
         )
@@ -1740,6 +1744,40 @@ async fn import_local_connector(
         .map_err(|e| ApiError(anyhow::anyhow!("connector import task failed: {e}")))?
         .map_err(ApiError::from)?;
     Ok(Json(view))
+}
+
+/// 连接器头像（包内 `avatars/*` 图片 / `assets/avatar.png`）。
+async fn connector_avatar(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let path = spawn_blocking_web(&state, move || {
+        core.connector_avatar_path(&uid, &connector_id)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("connector avatar task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("connector avatar not found")));
+    };
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("read connector avatar failed: {e}")))?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "image/png",
+    };
+    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
 }
 
 async fn enable_connector(

@@ -39,7 +39,7 @@
 - `connectors/manifest.rs`：解析 `mcp.json`（`mcpServers` 的 HTTP/stdio、`headers`、`staticHeaders`、`staticEnv`、`timeout`、`disabledTools`、`oauth`、`runtime`）和 `cli.json`（`init`、`versionCheck`、`auth`、`status`、`unAuth`、`authUrlDomain`），按包内容 + 市场元数据分 4 类。
 - `connectors/registry.rs`：扫描包目录、按用户启用/禁用、持久化 `connector-states.json`、写合并 `mcp.json`；`ConnectorView`；加载/注销连接器 `skills/`。
 - `connectors/runtime.rs`：MCP 连接与工具注册（`mcp__<connector>__<tool>`）、`disabledTools` 过滤、header/env 占位符解析（`${NAME}` / `${secrets.NAME}`，缺任一变量 fail closed）、OAuth Bearer 注入。
-- `connectors/oauth.rs`：401 `WWW-Authenticate` 发现、受保护资源元数据、授权服务器元数据、RFC 7591 动态客户端注册（按 `redirect_uri` 复用/重新注册）、PKCE S256、loopback 回调、code 交换、refresh、token/客户端/元数据加密存储；`start_authorization` / `complete_authorization` / `authorize_connector` 高层流程。
+- `connectors/oauth.rs`：401 `WWW-Authenticate` 发现（兼容 `resource_metadata` / `resource_metadata_uri`、相对路径）、受保护资源元数据（无 `WWW-Authenticate` 时回退 RFC 9728 `.well-known`）、授权服务器元数据（RFC 8414 路径插入 + OIDC 回退）、RFC 7591 动态客户端注册（按 `redirect_uri` 复用/重新注册）、PKCE S256、loopback 回调、code 交换、refresh、token/客户端/元数据加密存储；`probe_mcp_endpoint` 用 `initialize` 区分免 OAuth / 需 OAuth（SSE 端点 POST 405 时回退 GET SSE 流探测）；`start_authorization` / `complete_authorization` / `authorize_connector` 高层流程。
 - `connectors/credentials.rs`：AES-256-GCM + HKDF-SHA256 凭据文件，按用户隔离。
 - `connectors/cli.rs`：平台命令选择、版本检查/比较、`statusMatch` 正则与 `statusMatchJson` 子集匹配、`skipIf`、`init`/`auth`/`unAuth` 执行封装；`CliStatusView` / `CliCommandResult` 等 JSON 视图。
 - `connectors/market.rs`：连接器市场目录拉取、远端 zip 下载安装（`source=market`）、本地目录包导入（`source=local`）；写入 `connector.json` 元数据并重扫注册表。
@@ -49,7 +49,8 @@
 
 - 复用 `plugins::mcp::McpClient` / `McpSessionManager` 的传输与握手。
 - 复用 `secret_store` 的静态密钥；连接器 OAuth 凭据单独存 `.credentials.v3.json`。
-- 复用 `skills::external::load_skill_from_dir` 加载连接器 `skills/`；技能以 `plugin_id = connector:<id>` 标记，禁用时注销。
+- 复用 `skills::external::load_skill_from_dir` 加载连接器 `skills/`（兼容单数 `skill/` 目录）；技能以 `plugin_id = connector:<id>` 标记，禁用时注销。连接器技能设为 `default_enabled`，启用连接器后自动并入各 agent 的会话技能集；普通技能清单仍按 `pluginId` 过滤，不单独展示。
+- 连接器 `cli.json` 的 `env` 在加载时归一化：展开 `$HOME` / `${HOME}`，并把 `.../connectors-marketplace/connectors/<id>` 重写到实际包目录，避免包内脚本路径失效。
 - 连接器不是 `PluginKind`；插件通过 `dependencies.connectors` 依赖连接器（依赖解析尚未接入插件导入/启用流程）。
 
 ## 5. 服务端 API（最小集合）
@@ -61,7 +62,7 @@
 | GET | `/api/connectors` | 当前用户连接器列表（`connectorId/name/kind/authMode/enabled/status/skills/tools`） |
 | POST | `/api/connectors/:id/enable` | 启用并同步 MCP 会话/技能 |
 | POST | `/api/connectors/:id/disable` | 禁用、注销工具/会话/技能 |
-| POST | `/api/connectors/:id/authorize` | 发起 OAuth：返回 `{connectorId, authorizeUrl, state}`；后台等 loopback 回调（180s）后换 token 并同步 |
+| POST | `/api/connectors/:id/authorize` | 先探测 MCP 端点：免 OAuth 返回 `{connectorId, authorizeUrl: "", state: "", noAuth: true}` 并自动启用；需 OAuth 返回 `{connectorId, authorizeUrl, state}`，后台等 loopback 回调（180s）后换 token 并同步 |
 | POST | `/api/connectors/:id/cli/status` | 同步返回 `{status: connected\|disconnected\|unknown, versionOk}` |
 | POST | `/api/connectors/:id/cli/install` | 后台执行 `init`（300s），返回 `{started: true}` |
 | POST | `/api/connectors/:id/cli/auth` | 后台执行 `auth` 步骤（300s），成功后同步会话；返回 `{started: true}` |
@@ -70,7 +71,7 @@
 | POST | `/api/connectors/market/:slug/install` | 下载并安装市场连接器；`default_on` 自动启用 |
 | POST | `/api/connectors/import-local` | 导入本地目录包（JSON `{path}`），目录名作连接器 id |
 
-`authorize` 只处理带 HTTP MCP 端点的连接器；纯 CLI 连接器走 `cli/*`。`install`/`auth` 因可能超过普通路由 30s 超时层，采用后台执行 + 前端轮询 `cli/status`。
+`authorize` 只处理带 HTTP MCP 端点的连接器；免 OAuth 端点会记录 `no_auth` 状态并直接启用（`status=enabled`），不再显示待授权；纯 CLI 连接器走 `cli/*`。`install`/`auth` 因可能超过普通路由 30s 超时层，采用后台执行 + 前端轮询 `cli/status`。
 
 桌面端（Tauri）同名命令已接入：`list_connectors`、`enable_connector`、`disable_connector`、`authorize_connector`、`connector_cli_status`、`connector_cli_install`、`connector_cli_auth`、`connector_cli_logout`、`connector_market_catalog`、`connector_market_install`、`connector_import_local`，用户身份走 `platform_auth_gate::require_platform_user_id`。
 

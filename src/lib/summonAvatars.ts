@@ -17,6 +17,15 @@ export function expertAvatarSrc(pluginId: string, avatar?: string | null): strin
   return `${base}/api/plugins/${encodeURIComponent(pluginId)}/avatar`
 }
 
+/** 连接器头像：与专家同一逻辑（桌面端 asset 协议，Web 走服务端路由）。 */
+export function connectorAvatarSrc(connectorId: string, avatar?: string | null): string | null {
+  const path = (avatar ?? '').trim()
+  if (!path) return null
+  if (isTauriRuntime()) return convertFileSrc(path)
+  const base = WEB_API_BASE.replace(/\/$/, '')
+  return `${base}/api/connectors/${encodeURIComponent(connectorId)}/avatar`
+}
+
 export interface AvatarColors {
   bg: string
   fg: string

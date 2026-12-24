@@ -8,6 +8,7 @@ import PanelSearch from '../PanelSearch.vue'
 import PanelTabs from '../PanelTabs.vue'
 import { openExternalUrl } from '../../../lib/openExternalUrl'
 import { isTauriRuntime } from '../../../lib/runtime'
+import { connectorAvatarSrc } from '../../../lib/summonAvatars'
 import {
   listConnectors,
   rescanConnectors,
@@ -146,13 +147,30 @@ function isConnected(c: ConnectorView): boolean {
 
 /** 连接进行中（授权等待 / CLI 安装登录 / 启用请求）。 */
 function isConnecting(c: ConnectorView): boolean {
-  if (isCli(c)) return !!cliRunning[c.connectorId] || busy[c.connectorId] === 'connect'
+  if (isCli(c)) {
+    return (
+      !!cliRunning[c.connectorId] ||
+      busy[c.connectorId] === 'connect' ||
+      busy[c.connectorId] === 'install' ||
+      busy[c.connectorId] === 'auth'
+    )
+  }
   if (isOAuth(c)) return !!oauthWaiting[c.connectorId] || busy[c.connectorId] === 'connect'
   return busy[c.connectorId] === 'connect'
 }
 
+/** 进行中时按实际阶段显示：安装 CLI / 登录 / 通用连接中。 */
+function connectingLabel(c: ConnectorView): string {
+  if (isCli(c)) {
+    const phase = cliRunning[c.connectorId] || busy[c.connectorId]
+    if (phase === 'install') return t('settings.connectors.cliInstalling')
+    if (phase === 'auth') return t('settings.connectors.cliAuthing')
+  }
+  return t('settings.connectors.connecting')
+}
+
 function detailStatusLabel(c: ConnectorView): string {
-  if (isConnecting(c)) return t('settings.connectors.connecting')
+  if (isConnecting(c)) return connectingLabel(c)
   return isConnected(c)
     ? t('settings.connectors.statusConnected')
     : t('settings.connectors.statusNotConnected')
@@ -335,6 +353,11 @@ async function connectOAuth(c: ConnectorView) {
   busy[id] = 'connect'
   try {
     const start = await authorizeConnector(id)
+    if (start.noAuth) {
+      await reloadConnectors()
+      message.value = t('settings.connectors.connectSuccess', { name: c.name })
+      return
+    }
     await openExternalUrl(start.authorizeUrl)
     oauthWaiting[id] = true
     message.value = t('settings.connectors.oauthStarted', { name: c.name })
@@ -429,7 +452,7 @@ async function runCliInstall(c: ConnectorView) {
   try {
     await connectorCliInstall(c.connectorId)
     cliRunning[c.connectorId] = 'install'
-    message.value = t('settings.connectors.cliInstallStarted')
+    message.value = t('settings.connectors.cliInstallStarted', { name: c.name })
     startCliPoll(c.connectorId, 'install')
   } catch (e) {
     cliAutoConnect.delete(c.connectorId)
@@ -581,6 +604,12 @@ function startCliPoll(id: string, mode: 'install' | 'auth') {
 
 function cliStatusText(c: ConnectorView): string {
   const st = cliStatuses[c.connectorId]
+  if (cliRunning[c.connectorId] === 'install' || busy[c.connectorId] === 'install') {
+    return t('settings.connectors.cliInstallingHint')
+  }
+  if (cliRunning[c.connectorId] === 'auth' || busy[c.connectorId] === 'auth') {
+    return t('settings.connectors.cliAuthing')
+  }
   if (!st) return t('settings.connectors.cliStatusUnknown')
   if (st.versionOk === false) return t('settings.connectors.cliVersionOutdated')
   if (st.status === 'connected') return t('settings.connectors.cliStatusConnected')
@@ -755,7 +784,7 @@ function cardActionKey(c: ConnectorView): CardActionKey {
 function cardActionLabel(c: ConnectorView): string {
   switch (cardActionKey(c)) {
     case 'connecting':
-      return t('settings.connectors.connecting')
+      return connectingLabel(c)
     case 'connected':
       return t('settings.connectors.statusConnected')
     default:
@@ -789,7 +818,7 @@ function onCardAction(c: ConnectorView) {
 
 /** 详情里的唯一主操作：未连接「连接」、进行中「连接中…」、已连接「断开连接」。 */
 function primaryActionLabel(c: ConnectorView): string {
-  if (isConnecting(c)) return t('settings.connectors.connecting')
+  if (isConnecting(c)) return connectingLabel(c)
   return isConnected(c)
     ? t('settings.connectors.disconnect')
     : t('settings.connectors.connect')
@@ -882,7 +911,11 @@ function closeAuthModal() {
       >
         <div class="flex items-start justify-between gap-3">
           <div class="flex min-w-0 items-start gap-3">
-            <PanelGlyph :name="c.name" :seed="c.connectorId" />
+            <PanelGlyph
+              :name="c.name"
+              :seed="c.connectorId"
+              :src="connectorAvatarSrc(c.connectorId, c.avatar)"
+            />
             <div class="min-w-0">
               <div class="flex min-w-0 items-center gap-1.5">
                 <span class="h-[7px] w-[7px] shrink-0 rounded-full" :class="statusDotClass(c)" />
@@ -893,11 +926,16 @@ function closeAuthModal() {
           </div>
           <button
             type="button"
-            class="inline-flex h-7 shrink-0 items-center justify-center rounded-lg border px-3 text-[11.5px] font-semibold transition-colors disabled:opacity-70"
+            class="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition-colors disabled:opacity-70"
             :class="cardActionClass(c)"
             :disabled="cardActionKey(c) === 'connected'"
             @click.stop="onCardAction(c)"
           >
+            <LoaderCircle
+              v-if="cardActionKey(c) === 'connecting'"
+              class="h-3 w-3 animate-spin"
+              aria-hidden="true"
+            />
             {{ cardActionLabel(c) }}
           </button>
         </div>
@@ -953,7 +991,11 @@ function closeAuthModal() {
         >
           <div class="flex items-start justify-between gap-3">
             <div class="flex min-w-0 items-start gap-3">
-              <PanelGlyph :name="detailConnector.name" :seed="detailConnector.connectorId" />
+              <PanelGlyph
+                :name="detailConnector.name"
+                :seed="detailConnector.connectorId"
+                :src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"
+              />
               <div class="min-w-0">
                 <h3 class="truncate text-[16px] font-semibold text-foreground">{{ detailConnector.name }}</h3>
                 <p class="mt-0.5 truncate font-mono text-[11px] text-muted">{{ detailConnector.connectorId }}</p>
@@ -1058,7 +1100,12 @@ function closeAuthModal() {
         >
           <div class="flex items-start justify-between gap-3">
             <div class="flex min-w-0 items-center gap-2.5">
-              <PanelGlyph :name="authConnector.name" :seed="authConnector.connectorId" size="sm" />
+              <PanelGlyph
+                :name="authConnector.name"
+                :seed="authConnector.connectorId"
+                size="sm"
+                :src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"
+              />
               <h3 class="truncate text-[14px] font-semibold text-foreground">
                 {{ t('settings.connectors.authTitle', { name: authConnector.name }) }}
               </h3>

@@ -18,6 +18,7 @@ pub mod market;
 pub mod oauth;
 pub mod registry;
 pub mod runtime;
+pub mod sync;
 
 pub use manifest::{ConnectorKind, ConnectorPackage};
 pub use market::{ConnectorMarketCatalog, ConnectorMarketItem};

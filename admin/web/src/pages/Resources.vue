@@ -51,6 +51,7 @@ const form = ref({
   enabled: false,
   activation: 'optional',
   library: 'user',
+  scope: 'org',
   visibility: 'all' as 'all' | 'specified',
 })
 
@@ -226,7 +227,7 @@ function openCreate() {
   editingRow.value = null
   form.value = {
     slug: '', name: '', description: '', payload: '{}', secret: '',
-    enabled: false, activation: 'optional', library: 'user', visibility: 'all',
+    enabled: false, activation: 'optional', library: 'user', scope: 'org', visibility: 'all',
   }
   testResult.value = null
 }
@@ -245,6 +246,7 @@ function openEdit(row: any) {
     enabled: row.enabled,
     activation: row.activation || 'optional',
     library: row.library || 'user',
+    scope: row.scope || 'org',
     visibility: 'all',
   }
   testResult.value = null
@@ -277,6 +279,7 @@ async function submit() {
         enabled: form.value.enabled,
         activation: form.value.activation,
         library: kind.value === 'skill' ? form.value.library : undefined,
+        scope: kind.value === 'connector' ? form.value.scope : undefined,
       })
       flashNotice('资源已创建')
       // 建完直接给可见范围，省掉「建了但员工看不到」这一步（设计图 07）。
@@ -303,6 +306,9 @@ async function submit() {
       }
       if (kind.value === 'skill') {
         body.library = form.value.library
+      }
+      if (kind.value === 'connector') {
+        body.scope = form.value.scope
       }
       // 密钥规则与 ProviderForm 保持一致，只有一处判断
       const raw = form.value.secret.trim()
@@ -815,6 +821,15 @@ onMounted(async () => {
       </select>
       <p v-if="kind === 'skill'" class="small muted" style="margin: 4px 0 0">
         {{ t('resources.libraryHint') }}
+      </p>
+
+      <label v-if="kind === 'connector'">{{ t('resources.scope') }}</label>
+      <select v-if="kind === 'connector'" v-model="form.scope">
+        <option value="org">{{ t('resources.scopeOrg') }}</option>
+        <option value="user">{{ t('resources.scopeUser') }}</option>
+      </select>
+      <p v-if="kind === 'connector'" class="small muted" style="margin: 4px 0 0">
+        {{ t('resources.scopeHint') }}
       </p>
 
       <div class="modal-actions">

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, inject, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, inject, onMounted, onUnmounted, nextTick, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Component } from 'vue'
 import { storeToRefs } from 'pinia'
@@ -17,9 +17,16 @@ import type { AgentDef, ComputerMonitor, ComputerMonitorPickRequest, ComposerAtt
 import type { PluginView } from '../../types/plugin'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
 import {
+  authorizeConnector,
+  connectorCliAuth,
+  connectorCliInstall,
+  connectorCliStatus,
+  disableConnector,
+  enableConnector,
   getConversationSummons,
   getMacosComputerPermissions,
   listComputerMonitors,
+  listConnectors,
   listPlugins,
   saveChatAttachment,
   setComputerConversationMonitor,
@@ -27,6 +34,9 @@ import {
   confirmComputerMonitorPick,
   cancelComputerMonitorPick
 } from '../../lib/api'
+import type { ConnectorView } from '../../types/connector'
+import { createConnectorAuthRunner, type ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
+import { openExternalUrl } from '../../lib/openExternalUrl'
 import { getLocalFileSize } from '../../lib/tauri'
 import { detectDesktopOs } from '../../lib/desktopOs'
 import {
@@ -441,6 +451,38 @@ const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
 const addMenuUsage = ref<SummonUsage>(readSummonUsage())
 const expertPlugins = ref<PluginView[]>([])
 const expertsLoaded = ref(false)
+const connectors = ref<ConnectorView[]>([])
+const connectorsLoaded = ref(false)
+const connectorsLoading = ref(false)
+const connectorBusyId = ref<string | null>(null)
+/** 加号菜单里「需授权」连接器的一键授权进行中状态（按连接器 id 独立，互不阻塞）。 */
+const connectorAuthPending = reactive<Record<string, boolean>>({})
+const connectorAuthPhase = reactive<Record<string, ConnectorAuthPhase>>({})
+const connectorAuthRunner = createConnectorAuthRunner({
+  authorizeConnector,
+  listConnectors,
+  enableConnector,
+  connectorCliStatus,
+  connectorCliInstall,
+  connectorCliAuth,
+  openExternalUrl,
+  onConnectors: list => {
+    connectors.value = list
+  },
+  onConnectorUpdated: updated => {
+    connectors.value = connectors.value.map(c =>
+      c.connectorId === updated.connectorId ? updated : c
+    )
+  },
+  onPendingChange: (id, pending) => {
+    if (pending) connectorAuthPending[id] = true
+    else delete connectorAuthPending[id]
+  },
+  onPhaseChange: (id, phase) => {
+    if (phase) connectorAuthPhase[id] = phase
+    else delete connectorAuthPhase[id]
+  }
+})
 const summonSkillIds = ref<string[]>([])
 const summonExpertId = ref<string | null>(null)
 const summonsDirty = ref(false)
@@ -521,9 +563,23 @@ async function ensureExpertsLoaded() {
   }
 }
 
+async function ensureConnectorsLoaded() {
+  if (connectorsLoaded.value || connectorsLoading.value) return
+  connectorsLoading.value = true
+  try {
+    connectors.value = await listConnectors()
+    connectorsLoaded.value = true
+  } catch (e) {
+    console.error('[composer] load connectors failed', e)
+  } finally {
+    connectorsLoading.value = false
+  }
+}
+
 function ensureSummonCatalogLoaded() {
   if (!skillsStore.loaded) void skillsStore.load()
   void ensureExpertsLoaded()
+  void ensureConnectorsLoaded()
 }
 
 function openAddMenu() {
@@ -680,6 +736,34 @@ function onAddMenuUploadFile() {
 function onAddMenuOpenConnectors() {
   showAddMenu.value = false
   openSettings?.('connectors')
+}
+
+/** 菜单里点击需授权连接器：直接发起授权并打开授权页，不跳设置页。 */
+function onAddMenuAuthorizeConnector(id: string) {
+  const target = connectors.value.find(c => c.connectorId === id)
+  if (!target) return
+  void connectorAuthRunner.start(target)
+}
+
+onUnmounted(() => {
+  connectorAuthRunner.dispose()
+})
+
+async function onAddMenuToggleConnector(id: string) {
+  if (connectorBusyId.value) return
+  const target = connectors.value.find(c => c.connectorId === id)
+  if (!target) return
+  connectorBusyId.value = id
+  try {
+    const updated = target.enabled ? await disableConnector(id) : await enableConnector(id)
+    connectors.value = connectors.value.map(c =>
+      c.connectorId === id ? updated : c
+    )
+  } catch (e) {
+    console.error('[composer] toggle connector failed', e)
+  } finally {
+    connectorBusyId.value = null
+  }
 }
 
 watch(
@@ -2368,6 +2452,11 @@ onUnmounted(() => {
           data-composer-add-root
           :skills="summonSkillCatalog"
           :experts="summonExpertCatalog"
+          :connectors="connectors"
+          :connectors-loading="connectorsLoading"
+          :connector-busy-id="connectorBusyId"
+          :connector-auth-pending="connectorAuthPending"
+          :connector-auth-phase="connectorAuthPhase"
           :usage="addMenuUsage"
           :query="composerText"
           :selected-skill-ids="summonSkillIds"
@@ -2375,6 +2464,8 @@ onUnmounted(() => {
           @upload-file="onAddMenuUploadFile"
           @select-skill="selectSummonSkill"
           @select-expert="selectSummonExpert"
+          @toggle-connector="onAddMenuToggleConnector"
+          @authorize-connector="onAddMenuAuthorizeConnector"
           @open-connectors="onAddMenuOpenConnectors"
         />
         <div

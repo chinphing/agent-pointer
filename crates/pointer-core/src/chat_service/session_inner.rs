@@ -451,6 +451,10 @@ async fn run_chat_turn(
     }
     let session_skills = state.skills_for(&session_user_id);
     let session_agents = state.agents_for(&session_user_id);
+    // 服务重启后已启用连接器不会自动装配：首回合兜底补装 MCP / 技能（进程内只做一次）。
+    if let Err(error) = state.ensure_connector_sessions_synced(&session_user_id) {
+        log::warn!("connectors: ensure sync for user={session_user_id} failed: {error:#}");
+    }
     // 按会话归属重载：环境必须属于本回合用户，否则显式失败（不再静默保留旧列表）。
     if let Err(error) = session_skills.reload_meta_for(&session_user_id, turn_env.as_ref()) {
         log::warn!("skill_registry: reload for user={session_user_id} failed: {error:#}");

@@ -62,6 +62,38 @@ describe('composer add menu', () => {
     expect(menu).toContain("t('chat.addMenuShowAll')")
   })
 
+  it('clears the active panel when hovering the upload-file row', () => {
+    // 悬停「上传文件」时重置板块，避免技能/专家/连接器保持选中态且 flyout 不关闭
+    const uploadIdx = menu.indexOf("t('chat.addMenuUploadFile')")
+    const uploadStart = menu.lastIndexOf('<button', uploadIdx)
+    const uploadBtn = menu.slice(uploadStart, menu.indexOf('</button>', uploadIdx))
+    expect(uploadBtn).toContain('@mouseenter="resetKind"')
+    expect(uploadBtn).toContain("emit('uploadFile')")
+    const resetIdx = menu.indexOf('function resetKind')
+    const resetBody = menu.slice(resetIdx, menu.indexOf('function showSkills', resetIdx))
+    expect(resetBody).toContain("searchQuery.value = ''")
+    expect(resetBody).toContain("kindFilter.value = 'all'")
+    // 其他板块入口仍保持 hover 选中
+    expect(menu).toContain("@mouseenter=\"selectKind('skill')\"")
+    expect(menu).toContain("@mouseenter=\"selectKind('expert')\"")
+    expect(menu).toContain("@mouseenter=\"selectKind('connector')\"")
+  })
+
+  it('clears the active panel when the pointer leaves the menu or enters the recent list', () => {
+    // 根节点包含左侧面板与右侧 flyout：只有真正离开整个菜单才重置，左右之间移动不受影响
+    const rootStart = menu.indexOf('ref="menuRef"')
+    const rootTag = menu.slice(menu.lastIndexOf('<div', rootStart), menu.indexOf('>', rootStart) + 1)
+    expect(rootTag).toContain('@mouseleave="resetKind"')
+    // 进入「最近使用」列表也重置，避免上一个板块保持选中态
+    const recentStart = menu.indexOf('class="composer-add-menu-recent')
+    const recentTag = menu.slice(recentStart, menu.indexOf('>', recentStart) + 1)
+    expect(recentTag).toContain('@mouseenter="resetKind"')
+    // 板块行仍保持 hover 选中
+    expect(menu).toContain("@mouseenter=\"selectKind('skill')\"")
+    expect(menu).toContain("@mouseenter=\"selectKind('expert')\"")
+    expect(menu).toContain("@mouseenter=\"selectKind('connector')\"")
+  })
+
   it('keeps add-menu search local to the menu and decoupled from the composer draft', () => {
     // 菜单不再接收聊天输入框内容，选中菜单项也不会清空草稿
     expect(composer).not.toContain(':query="composerText"')
@@ -103,6 +135,48 @@ describe('composer add menu', () => {
     expect(menu).toContain('flyoutStyle')
     expect(menu).toContain(':style="flyoutStyle"')
     expect(menu).toContain("kindFilter.value === 'connector'")
+  })
+
+  it('narrows the left panel and exposes mobile-only agent / mode pickers', () => {
+    // 左侧面板收窄，右侧留白减少；flyout 同步收窄以适配 375px 视口
+    expect(menu).toContain('.composer-add-menu-left')
+    expect(menu).toContain('width: 196px;')
+    expect(menu).toContain('width: min(280px, calc(100vw - 13.5rem));')
+    // 移动端入口只在 md 以下显示，桌面端仍用底部工具栏的按钮
+    expect(menu).toContain('md:hidden')
+    expect(menu).toContain("t('chat.executionAgent')")
+    expect(menu).toContain("t('chat.mode')")
+    expect(menu).toContain("selectKind('agent')")
+    expect(menu).toContain("selectKind('mode')")
+    expect(menu).toContain("emit('selectAgent', option.id)")
+    expect(menu).toContain("emit('selectMode', option.value)")
+    expect(menu).toContain('agentOptions')
+    expect(menu).toContain('modeOptions')
+    // 面板不提供搜索框，按内容自适应高度
+    expect(menu).toContain('isChoiceFlyout')
+    expect(menu).toContain('v-if="!isChoiceFlyout"')
+    // Composer 传入归一化选项与当前选中值，并在选择后关闭菜单
+    expect(composer).toContain(':agent-options="addMenuAgentOptions"')
+    expect(composer).toContain(':selected-agent-id="selectedWorkerId"')
+    expect(composer).toContain(':mode-options="addMenuModeOptions"')
+    expect(composer).toContain(':selected-mode="performanceMode"')
+    expect(composer).toContain('@select-agent="onAddMenuSelectAgent"')
+    expect(composer).toContain('@select-mode="onAddMenuSelectMode"')
+    const agentIdx = composer.indexOf('function onAddMenuSelectAgent')
+    const agentBody = composer.slice(
+      agentIdx,
+      composer.indexOf('function onAddMenuSelectMode', agentIdx)
+    )
+    expect(agentBody).toContain('selectWorkerAgent(agent)')
+    expect(agentBody).toContain('showAddMenu.value = false')
+    const modeIdx = composer.indexOf('function onAddMenuSelectMode')
+    const modeBody = composer.slice(modeIdx, composer.indexOf('function onAddMenuOpenConnectors', modeIdx))
+    expect(modeBody).toContain('selectMode(mode)')
+    expect(modeBody).toContain('showAddMenu.value = false')
+    // 桌面端底部工具栏的智能体/档位选择器保持原样
+    expect(composer).toContain(
+      'relative hidden min-w-0 flex-1 items-center gap-x-1.5 px-1 md:flex md:flex-nowrap'
+    )
   })
 
   it('lists connectors in the connector panel with search, status, toggle and empty state', () => {

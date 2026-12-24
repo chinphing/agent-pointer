@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useChatStore } from '../../stores/chat'
 import { useConversationScopedStore } from '../../lib/conversationScoped'
@@ -11,7 +11,9 @@ import {
   type AskUserBannerLinger
 } from '../../lib/askUserBanner'
 import { buildSubAgentTraceTree } from '../../lib/subAgentTraceTree'
-import AskUserQuestions from './AskUserQuestions.vue'
+// 异步组件：AskUserQuestions 经 markdownConfig 拉入 katex/dompurify（约 700 KB），
+// 静态引入会把这些塞进首屏主 chunk；只有子 Agent 真正提问时才需要加载。
+const AskUserQuestions = defineAsyncComponent(() => import('./AskUserQuestions.vue'))
 
 
 /**

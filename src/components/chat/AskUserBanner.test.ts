@@ -74,8 +74,16 @@ function mountBanner() {
   return host
 }
 
+// AskUserQuestions is a defineAsyncComponent — the card only renders after its
+// dynamic import resolves, so every flush waits for that module first.
+const questionsModule = import('./AskUserQuestions.vue')
+
 async function flush() {
-  for (let i = 0; i < 4; i += 1) await nextTick()
+  await questionsModule
+  for (let i = 0; i < 20; i += 1) {
+    await Promise.resolve()
+    await nextTick()
+  }
 }
 
 beforeEach(() => {

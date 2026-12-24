@@ -335,6 +335,24 @@ function selectMode(mode: PerformanceMode) {
   modePickerOpen.value = false
 }
 
+/** 移动端加号菜单里的执行智能体选项（与底部工具栏同一个 workers 列表）。 */
+const addMenuAgentOptions = computed(() =>
+  workers.value.map(w => ({
+    id: w.id,
+    label: composerAgentLabel(w, settings.settings),
+    icon: iconForAgent(w, settings.settings)
+  }))
+)
+
+/** 移动端加号菜单里的模式档位选项（与底部工具栏同一组档位）。 */
+const addMenuModeOptions = computed(() =>
+  PERFORMANCE_MODE_OPTIONS.map(m => ({
+    value: m.value,
+    label: t(m.value === 'fast' ? 'chat.modeFast' : m.value === 'expert' ? 'chat.modeExpert' : 'chat.modeStandard'),
+    icon: PERFORMANCE_MODE_ICONS[m.value]
+  }))
+)
+
 function openAgentSettings() {
   modePickerOpen.value = false
   openSettings?.('assistant')
@@ -744,6 +762,17 @@ function removeSummonExpert() {
 function onAddMenuUploadFile() {
   showAddMenu.value = false
   void openAttachmentPicker()
+}
+
+function onAddMenuSelectAgent(id: string) {
+  const agent = workers.value.find(w => w.id === id)
+  if (agent) selectWorkerAgent(agent)
+  showAddMenu.value = false
+}
+
+function onAddMenuSelectMode(mode: PerformanceMode) {
+  selectMode(mode)
+  showAddMenu.value = false
 }
 
 function onAddMenuOpenConnectors() {
@@ -2473,9 +2502,15 @@ onUnmounted(() => {
           :usage="addMenuUsage"
           :selected-skill-ids="summonSkillIds"
           :selected-expert-id="summonExpertId"
+          :agent-options="addMenuAgentOptions"
+          :selected-agent-id="selectedWorkerId"
+          :mode-options="addMenuModeOptions"
+          :selected-mode="performanceMode"
           @upload-file="onAddMenuUploadFile"
           @select-skill="selectSummonSkill"
           @select-expert="selectSummonExpert"
+          @select-agent="onAddMenuSelectAgent"
+          @select-mode="onAddMenuSelectMode"
           @toggle-connector="onAddMenuToggleConnector"
           @authorize-connector="onAddMenuAuthorizeConnector"
           @open-connectors="onAddMenuOpenConnectors"

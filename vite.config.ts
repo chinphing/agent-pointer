@@ -223,7 +223,14 @@ export default defineConfig({
           { inlineDynamicImports: true }
         : {
             manualChunks(id) {
+              // 语言包（src/locales/*.json）与 vue-i18n 运行时长期不变、首屏即用：
+              // 单独成 chunk 让 index 不再越过 700 kB 警告线，也不影响缓存命中。
+              // 必须在 node_modules 早退之前命中。
+              if (/[/\\]src[/\\]locales[/\\]/.test(id)) return 'locale-data'
           if (!id.includes('node_modules')) return
+          if (/[/\\]node_modules[/\\](?:vue-i18n|@intlify)[/\\]/.test(id)) {
+            return 'i18n-vendor'
+          }
           if (/[/\\]node_modules[/\\](?:vue|@vue|pinia)[/\\]/.test(id)) {
             return 'vue-vendor'
           }

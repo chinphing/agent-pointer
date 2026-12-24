@@ -552,15 +552,24 @@ const hasSummonChips = computed(
   () => summonChipSkills.value.length > 0 || summonExpertChip.value !== null
 )
 
-async function ensureExpertsLoaded() {
-  if (expertsLoaded.value) return
-  try {
-    expertPlugins.value = await listPlugins()
-  } catch (e) {
-    console.error('[composer] load expert plugins failed', e)
-  } finally {
-    expertsLoaded.value = true
-  }
+let expertsLoadPromise: Promise<void> | null = null
+
+function ensureExpertsLoaded(): Promise<void> {
+  if (expertsLoaded.value) return Promise.resolve()
+  // 预热与打开菜单可能同时触发：复用在途请求，避免重复打 /api/plugins。
+  if (expertsLoadPromise) return expertsLoadPromise
+  expertsLoadPromise = (async () => {
+    try {
+      expertPlugins.value = await listPlugins()
+      // 只在成功时置位：失败（如登录前的 401）后下次仍可重试。
+      expertsLoaded.value = true
+    } catch (e) {
+      console.error('[composer] load expert plugins failed', e)
+    } finally {
+      expertsLoadPromise = null
+    }
+  })()
+  return expertsLoadPromise
 }
 
 async function ensureConnectorsLoaded() {
@@ -581,6 +590,16 @@ function ensureSummonCatalogLoaded() {
   void ensureExpertsLoaded()
   void ensureConnectorsLoaded()
 }
+
+// 预热专家目录：加号菜单的「最近使用」依赖专家目录，挂载后即加载，避免首次打开才请求。
+// 登录前（needsPlatformLogin）不发请求，登录态就绪后再补；失败不置 loaded，后续仍会重试。
+watch(
+  needsPlatformLogin,
+  needsLogin => {
+    if (!needsLogin) void ensureExpertsLoaded()
+  },
+  { immediate: true }
+)
 
 function openAddMenu() {
   showAddMenu.value = true

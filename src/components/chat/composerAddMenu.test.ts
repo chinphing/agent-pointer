@@ -139,6 +139,21 @@ describe('composer add menu', () => {
     expect(menu).not.toContain('h-7 w-7')
   })
 
+  it('preheats the expert catalog once login is ready and dedupes concurrent loads', () => {
+    // 预热：登录态就绪即开始加载专家目录，首次打开加号菜单即可显示专家最近记录
+    expect(composer).toContain('watch(\n  needsPlatformLogin,')
+    expect(composer).toContain('if (!needsLogin) void ensureExpertsLoaded()')
+    // 并发去重：预热与打开菜单同时触发时复用在途 promise
+    expect(composer).toContain('if (expertsLoadPromise) return expertsLoadPromise')
+    // 失败（如登录前的 401）不置 expertsLoaded，后续仍可重试
+    const start = composer.indexOf('function ensureExpertsLoaded')
+    const body = composer.slice(start, composer.indexOf('async function ensureConnectorsLoaded', start))
+    const catchAt = body.indexOf('} catch')
+    expect(catchAt).toBeGreaterThan(0)
+    expect(body.slice(0, catchAt)).toContain('expertsLoaded.value = true')
+    expect(body.slice(catchAt)).not.toContain('expertsLoaded.value = true')
+  })
+
   it('renders connector rows with the shared glyph and connector avatar', () => {
     expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
     expect(menu).toContain('connectorAvatarSrc')

@@ -919,6 +919,9 @@ pub fn run_terminal_command_streaming(
             break status;
         }
 
+        // 本轮是否真的进入了提示框等待分支。空闲超时判断必须在提示检测外层之外，
+        // 否则静默命令（输出长度始终为 0 == answered_len）永远进不来，timeoutMs 形同虚设。
+        let mut prompt_modal_opened = false;
         if last_output_at.elapsed() >= Duration::from_millis(PROMPT_DETECT_IDLE_MS)
             && stdout_buf.len() + stderr_buf.len() != answered_len
         {
@@ -972,6 +975,7 @@ pub fn run_terminal_command_streaming(
                 };
 
             let open_heuristic_modal = prompt.needs_input_likely && !askpass_defers;
+            prompt_modal_opened = open_heuristic_modal;
 
             if prompt.needs_input_likely {
                 needs_input_likely = true;
@@ -1113,17 +1117,22 @@ pub fn run_terminal_command_streaming(
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
-            } else if last_output_at.elapsed() >= Duration::from_millis(timeout_ms)
-                && !using_pty
-                && !ssh_askpass_active
-            {
-                timed_out = true;
-                child.kill_best_effort();
-                let status = child.wait()?;
-                drain_pipe_chunks(&rx, &mut stdout_buf, &mut stderr_buf, &on_output);
-                on_output("\n进程已超时（长时间无输出），已终止执行\n");
-                break status;
             }
+        }
+
+        // 空闲超时放在提示检测外层：静默命令没有新输出、也进不了提示检测分支，
+        // 必须在主循环顶层按 timeout_ms 收掉（PTY / askpass 仍由各自分支负责）。
+        if !prompt_modal_opened
+            && last_output_at.elapsed() >= Duration::from_millis(timeout_ms)
+            && !using_pty
+            && !ssh_askpass_active
+        {
+            timed_out = true;
+            child.kill_best_effort();
+            let status = child.wait()?;
+            drain_pipe_chunks(&rx, &mut stdout_buf, &mut stderr_buf, &on_output);
+            on_output("\n进程已超时（长时间无输出），已终止执行\n");
+            break status;
         }
 
         thread::sleep(Duration::from_millis(50));
@@ -2569,6 +2578,78 @@ mod process_tree_tests {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         assert!(!alive, "grandchild pid {pid} outlived the cancelled run");
+    }
+
+    /// 回归：完全无输出的本地命令也必须走空闲超时。
+    /// 修复前空闲超时被嵌在提示检测外层条件（输出长度 != answered_len）里，
+    /// 静默 `sleep` 的输出长度恒为 0 == answered_len，`timeoutMs` 永远不生效。
+    #[test]
+    fn local_pipe_idle_timeout_kills_silent_command() {
+        let _path_lock = crate::test_support::path_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _env_guard = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
+                .expect("session"),
+        );
+        let ctx = test_ctx(dir.path());
+        let ws = dir.path().display().to_string();
+        let pidfile = dir.path().join("silent.pid");
+        // `exec` 让 shell 原地变成 sleep：pidfile 里的 pid 就是长驻进程本身。
+        let command = format!("echo $$ > '{}'; exec sleep 5", pidfile.display());
+
+        let started = Instant::now();
+        let result = run_terminal_command_streaming(
+            &ctx,
+            serde_json::json!({
+                "command": command,
+                "cwd": ws.clone(),
+                "timeoutMs": 1_000_u64,
+                "maxWallMs": 30_000_u64,
+            }),
+            ws,
+            |_| {},
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("terminal run");
+        let elapsed = started.elapsed();
+
+        assert!(
+            result.timed_out,
+            "静默命令应被空闲超时终止：exit={:?} duration={}ms",
+            result.exit_code, result.duration_ms
+        );
+        assert!(!result.cancelled);
+        // 本地管道被 SIGKILL 收掉时 `ExitStatus::code()` 为 None，只能断言整体不成功。
+        assert!(!result.success, "超时被杀的运行不能算成功");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "timeoutMs=1000 应明显早于 sleep 5 结束：{:?}",
+            elapsed
+        );
+
+        // 进程必须真的被收掉（kill 是异步的，给个上限等它退出）。
+        let pid_deadline = Instant::now() + Duration::from_secs(2);
+        while !pidfile.exists() && Instant::now() < pid_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("silent command must record its pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut alive = process_is_alive(pid);
+        while alive && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            alive = process_is_alive(pid);
+        }
+        if alive {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!alive, "silent command pid {pid} outlived the timed-out run");
     }
 }
 

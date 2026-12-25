@@ -1078,7 +1078,7 @@ fn org_avatar_root(kind: PackageKind) -> Result<PathBuf> {
 }
 
 /// 企业下发包（技能 / 插件）头像：读目录缓存 → 取该 slug 的 `avatarUrl` →
-/// 带 Bearer 拉取并缓存到 `{app_data}/org-marketplace/avatars/<kind>/<slug>/<version>`。
+/// 带 Bearer 拉取并缓存到 `{app_data}/org-marketplace/avatars/<kind>/<slug>/<version>.<ext>`。
 ///
 /// 拉取 / 缓存逻辑与连接器市场共用 [`crate::marketplace_avatar::cached_avatar_path`]。
 /// - 目录缓存里没有该 slug，或条目没有 `avatarUrl` → `Ok(None)`（前端回退首字占位）。
@@ -3018,6 +3018,14 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"></svg>"#;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/skills/vector/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(svg.to_vec(), "image/svg+xml"))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/auth/partner/skills/gone/1.0.0/avatar"))
             .respond_with(ResponseTemplate::new(404))
@@ -3031,11 +3039,16 @@ mod tests {
         gone.avatar_url = "/auth/partner/skills/gone/1.0.0/avatar".into();
         let mut expert = remote("expert", "h3");
         expert.avatar_url = "/auth/partner/plugins/expert/1.0.0/avatar".into();
+        let mut vector = remote("vector", "h5");
+        vector.avatar_url = "/auth/partner/skills/vector/1.0.0/avatar".into();
 
         // 目录缓存：技能放 org-skills 缓存根，插件放 org-plugins 缓存根。
         let skill_cache = external::org_skills_cache_dir().expect("skill cache");
-        write_catalog_cache(&skill_cache, &catalog_with(vec![travel, gone, remote("plain", "h4")]))
-            .expect("write skill catalog");
+        write_catalog_cache(
+            &skill_cache,
+            &catalog_with(vec![travel, gone, remote("plain", "h4"), vector]),
+        )
+        .expect("write skill catalog");
         let plugin_cache = org_plugins_cache_dir().expect("plugin cache");
         write_catalog_cache(&plugin_cache, &catalog_with(vec![expert])).expect("write plugin catalog");
 
@@ -3062,7 +3075,8 @@ mod tests {
             .expect("skill avatar present");
         assert_eq!(
             skill_path,
-            temp.path().join("org-marketplace/avatars/skills/travel/1.0.0")
+            temp.path()
+                .join("org-marketplace/avatars/skills/travel/1.0.0.png")
         );
         assert_eq!(std::fs::read(&skill_path).expect("read"), png);
         // 缓存根不能落在会被扫描 / 清理的包目录下面。
@@ -3076,13 +3090,26 @@ mod tests {
             .expect("present");
         assert_eq!(again, skill_path);
 
+        // SVG 头像必须带 .svg 后缀：无扩展名会被 Tauri asset 协议判成 text/html。
+        let vector_path = org_package_avatar_path(&auth, PackageKind::Skill, "vector")
+            .await
+            .expect("svg avatar")
+            .expect("svg avatar present");
+        assert_eq!(
+            vector_path,
+            temp.path()
+                .join("org-marketplace/avatars/skills/vector/1.0.0.svg")
+        );
+        assert_eq!(std::fs::read(&vector_path).expect("read svg"), svg);
+
         let plugin_path = org_package_avatar_path(&auth, PackageKind::Plugin, "expert")
             .await
             .expect("plugin avatar")
             .expect("plugin avatar present");
         assert_eq!(
             plugin_path,
-            temp.path().join("org-marketplace/avatars/plugins/expert/1.0.0")
+            temp.path()
+                .join("org-marketplace/avatars/plugins/expert/1.0.0.png")
         );
         assert!(!plugin_path.starts_with(&plugin_cache));
         assert_eq!(std::fs::read(&plugin_path).expect("read"), png);
@@ -3094,7 +3121,7 @@ mod tests {
             .is_none());
         assert!(!temp
             .path()
-            .join("org-marketplace/avatars/skills/gone/1.0.0")
+            .join("org-marketplace/avatars/skills/gone/1.0.0.png")
             .exists());
         assert!(org_package_avatar_path(&auth, PackageKind::Skill, "plain")
             .await

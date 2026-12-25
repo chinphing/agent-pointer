@@ -231,7 +231,7 @@ fn market_avatar_root() -> Result<PathBuf> {
 }
 
 /// 市场连接器头像：读目录缓存（缺失时拉一次远端目录）→ 取该 slug 的 `avatarUrl` →
-/// 带 Bearer 拉取并缓存到 `{app_data}/connectors-marketplace/avatars/<slug>/<version>`。
+/// 带 Bearer 拉取并缓存到 `{app_data}/connectors-marketplace/avatars/<slug>/<version>.<ext>`。
 ///
 /// 拉取 / 缓存逻辑与技能、插件共用 [`crate::marketplace_avatar::cached_avatar_path`]。
 /// - 目录里没有该 slug，或条目没有 `avatarUrl` → `Ok(None)`（前端回退首字占位）。
@@ -1189,7 +1189,7 @@ mod tests {
             path,
             app_data
                 .path()
-                .join("connectors-marketplace/avatars/demo/1.0.0")
+                .join("connectors-marketplace/avatars/demo/1.0.0.png")
         );
         assert_eq!(std::fs::read(&path).unwrap(), png);
 
@@ -1207,7 +1207,7 @@ mod tests {
             .is_none());
         assert!(!app_data
             .path()
-            .join("connectors-marketplace/avatars/gone/1.0.0")
+            .join("connectors-marketplace/avatars/gone/1.0.0.png")
             .exists());
         // 没有 avatarUrl 的条目 / 目录里没有的 slug：直接 None，不发请求。
         assert!(connector_market_avatar_path(&auth, "plain")

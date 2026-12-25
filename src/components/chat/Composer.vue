@@ -13,7 +13,7 @@ import { resolveAgentUi, resolveLeadAgentUi, composerAgentLabel } from '../../li
 import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
 import { hasAnyProviderKey } from '../../lib/providerKeys'
 import { useAgentsCatalog } from '../../composables/useAgentUi'
-import type { AgentDef, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
+import type { AgentDef, AvailableOrgSkill, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
 import type { OrgPluginView, PluginView } from '../../types/plugin'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
 import {
@@ -33,6 +33,7 @@ import {
   listOrgPlugins,
   installOrgPlugin,
   orgPluginAvatarPath,
+  skillOrgAvatarPath,
   saveChatAttachment,
   setComputerConversationMonitor,
   setConversationSummons,
@@ -482,6 +483,9 @@ const orgExpertAvatars = ref<Record<string, string>>({})
 const orgExpertAvatarPending = new Set<string>()
 /** 正在安装的企业专家 slug（加号菜单显示 loading）。 */
 const orgExpertInstallingSlug = ref<string | null>(null)
+/** 平台未启用技能头像本地缓存（slug → 本地路径）。 */
+const orgSkillAvatars = ref<Record<string, string>>({})
+const orgSkillAvatarPending = new Set<string>()
 const expertsLoaded = ref(false)
 const connectors = ref<ConnectorView[]>([])
 /** 本地已安装连接器（合并市场目录前的原始列表）。 */
@@ -569,9 +573,15 @@ onUnmounted(() => {
 
 const summonSkillCatalog = computed(() => {
   const items = summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)
-  return items.map(item =>
-    item.needsEnable ? { ...item, pending: skillsStore.isDownloading(item.id) } : item
-  )
+  return items.map(item => {
+    const pending = item.needsEnable ? skillsStore.isDownloading(item.id) : item.pending
+    if (!item.orgSlug || !item.avatarUrl) return pending === item.pending ? item : { ...item, pending }
+    return {
+      ...item,
+      avatar: orgSkillAvatars.value[item.orgSlug] ?? item.avatar,
+      pending
+    }
+  })
 })
 const summonExpertCatalog = computed(() => {
   const local = summonExpertsFromPlugins(expertPlugins.value)
@@ -619,11 +629,34 @@ async function resolveOrgExpertAvatar(item: OrgPluginView) {
   }
 }
 
+async function resolveOrgSkillAvatar(item: AvailableOrgSkill) {
+  if (!isTauriRuntime() || !(item.avatarUrl ?? '').trim()) return
+  if (orgSkillAvatars.value[item.slug] || orgSkillAvatarPending.has(item.slug)) return
+  orgSkillAvatarPending.add(item.slug)
+  try {
+    const path = await skillOrgAvatarPath(item.slug)
+    if (path) orgSkillAvatars.value = { ...orgSkillAvatars.value, [item.slug]: path }
+  } catch {
+    // 失败回退首字占位，下次目录刷新再试。
+  } finally {
+    orgSkillAvatarPending.delete(item.slug)
+  }
+}
+
 watch(
   orgExpertPlugins,
   items => {
     orgExpertAvatars.value = {}
     for (const item of items) void resolveOrgExpertAvatar(item)
+  },
+  { immediate: true }
+)
+
+watch(
+  () => skillsStore.available.map(item => `${item.slug}@${item.version}@${item.avatarUrl ?? ''}`).join('|'),
+  () => {
+    orgSkillAvatars.value = {}
+    for (const item of skillsStore.available) void resolveOrgSkillAvatar(item)
   },
   { immediate: true }
 )

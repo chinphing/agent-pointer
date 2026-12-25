@@ -18,8 +18,9 @@ import {
 import {
   connectorAvatarSrc,
   expertAvatarSrc,
-  skillAvatarInitial,
-  skillAvatarStyle
+  orgPluginAvatarSrc,
+  skillAvatarSrc,
+  skillOrgAvatarSrc
 } from '../../lib/summonAvatars'
 import {
   buildConnectorEntries,
@@ -89,22 +90,21 @@ const visibleCount = ref(SUMMON_PAGE_SIZE)
 const recentCount = ref(SUMMON_PAGE_SIZE)
 const maxHeight = ref<number | null>(null)
 const leftPanelHeight = ref<number | null>(null)
-const isDark = ref(
-  typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
-)
 const brokenAvatars = ref<Set<string>>(new Set())
 const showAllOverride = ref(false)
-let themeObserver: MutationObserver | null = null
 let shellObserver: ResizeObserver | null = null
 let leftPanelObserver: ResizeObserver | null = null
 
-function syncTheme() {
-  isDark.value = document.documentElement.classList.contains('dark')
-}
-
 function entryAvatarSrc(entry: SummonEntry): string | null {
-  if (entry.kind !== 'expert' || brokenAvatars.value.has(entry.id)) return null
-  return expertAvatarSrc(entry.id, entry.avatar)
+  if (brokenAvatars.value.has(entry.id)) return null
+  if (entry.orgSlug) {
+    if (!(entry.avatarUrl ?? '').trim()) return null
+    return entry.kind === 'expert'
+      ? orgPluginAvatarSrc(entry.orgSlug, entry.avatar)
+      : skillOrgAvatarSrc(entry.orgSlug, entry.avatar)
+  }
+  if (entry.kind === 'expert') return expertAvatarSrc(entry.id, entry.avatar)
+  return skillAvatarSrc(entry.id, entry.avatar)
 }
 
 function markAvatarBroken(entry: SummonEntry) {
@@ -144,7 +144,6 @@ function syncLeftPanelHeight() {
 onMounted(() => {
   updateMaxHeight()
   syncLeftPanelHeight()
-  syncTheme()
   window.addEventListener('resize', updateMaxHeight)
   const shell = menuRef.value?.closest('.composer-shell')
   if (shell && typeof ResizeObserver !== 'undefined') {
@@ -155,19 +154,10 @@ onMounted(() => {
     leftPanelObserver = new ResizeObserver(syncLeftPanelHeight)
     leftPanelObserver.observe(leftPanelRef.value)
   }
-  if (typeof MutationObserver !== 'undefined') {
-    themeObserver = new MutationObserver(syncTheme)
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class']
-    })
-  }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateMaxHeight)
-  themeObserver?.disconnect()
-  themeObserver = null
   shellObserver?.disconnect()
   shellObserver = null
   leftPanelObserver?.disconnect()
@@ -503,8 +493,15 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             @click="selectEntry(entry)"
           >
             <template v-if="entry.kind === 'expert'">
+              <PanelGlyph
+                v-if="entry.orgSlug"
+                :name="entry.name"
+                :seed="entry.orgSlug"
+                size="xs"
+                :src="entryAvatarSrc(entry)"
+              />
               <img
-                v-if="entryAvatarSrc(entry)"
+                v-else-if="entryAvatarSrc(entry)"
                 :src="entryAvatarSrc(entry)!"
                 alt=""
                 class="h-5 w-5 shrink-0 rounded-full object-cover"
@@ -518,13 +515,13 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
                 <Sparkles class="h-3 w-3" />
               </span>
             </template>
-            <span
+            <PanelGlyph
               v-else
-              class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold leading-none"
-              :style="skillAvatarStyle(entry.name, isDark)"
-            >
-              {{ skillAvatarInitial(entry.name) }}
-            </span>
+              :name="entry.name"
+              :seed="entry.id"
+              size="xs"
+              :src="entryAvatarSrc(entry)"
+            />
             <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
             <span
               v-if="entry.pending"
@@ -705,8 +702,15 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           @click="selectEntry(entry)"
         >
           <template v-if="entry.kind === 'expert'">
+            <PanelGlyph
+              v-if="entry.orgSlug"
+              :name="entry.name"
+              :seed="entry.orgSlug"
+              size="xs"
+              :src="entryAvatarSrc(entry)"
+            />
             <img
-              v-if="entryAvatarSrc(entry)"
+              v-else-if="entryAvatarSrc(entry)"
               :src="entryAvatarSrc(entry)!"
               alt=""
               class="h-5 w-5 shrink-0 rounded-full object-cover"
@@ -720,13 +724,13 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
               <Sparkles class="h-3 w-3" />
             </span>
           </template>
-          <span
+          <PanelGlyph
             v-else
-            class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold leading-none"
-            :style="skillAvatarStyle(entry.name, isDark)"
-          >
-            {{ skillAvatarInitial(entry.name) }}
-          </span>
+            :name="entry.name"
+            :seed="entry.id"
+            size="xs"
+            :src="entryAvatarSrc(entry)"
+          />
           <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
           <span
             v-if="entry.pending"

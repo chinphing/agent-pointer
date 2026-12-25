@@ -234,7 +234,10 @@ describe('composer add menu', () => {
     expect(menu).toContain('topLimit')
     expect(menu).toContain(".querySelector('.chat-topbar')")
     expect(menu).toContain('h-5 w-5 shrink-0 rounded-full object-cover')
+    expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
+    expect(menu).toContain('skillAvatarSrc(entry.id, entry.avatar)')
     expect(menu).not.toContain('h-7 w-7')
+    expect(menu).not.toContain('skillAvatarInitial')
   })
 
   it('lists uninstalled platform skills and experts in the add menu and enables them on click', () => {
@@ -244,6 +247,9 @@ describe('composer add menu', () => {
     expect(composer).toContain('enableAvailableAndWait(selectedWorkerId.value')
     expect(composer).toContain('installOrgPlugin(org.slug)')
     expect(composer).toContain('orgPluginAvatarPath(item.slug)')
+    expect(composer).toContain('skillOrgAvatarPath(item.slug)')
+    expect(menu).toContain('skillOrgAvatarSrc(entry.orgSlug, entry.avatar)')
+    expect(menu).toContain('orgPluginAvatarSrc(entry.orgSlug, entry.avatar)')
     expect(menu).not.toContain("t('chat.addMenuNotEnabled')")
     expect(menu).not.toContain('entry.needsEnable')
     expect(menu).toContain("t('chat.addMenuDownloading')")

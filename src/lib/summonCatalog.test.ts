@@ -261,6 +261,30 @@ describe('catalog mapping', () => {
     expect(mapped[0]).toMatchObject({ id: 'e1', name: 'Expert One' })
   })
 
+  it('carries local and platform avatar metadata for the add menu', () => {
+    const mapped = summonSkillsFromCatalog(
+      [skill({ id: 's1', name: 'Local', avatar: '/tmp/s1.png' })],
+      [
+        {
+          id: 's2',
+          slug: 's2',
+          name: 'Platform',
+          description: '',
+          library: 'org',
+          version: '1.0.0',
+          sizeBytes: 1,
+          enabled: false,
+          avatarUrl: 'https://cdn.example/s2.png'
+        }
+      ]
+    )
+    expect(mapped[0].avatar).toBe('/tmp/s1.png')
+    expect(mapped[1]).toMatchObject({
+      orgSlug: 's2',
+      avatarUrl: 'https://cdn.example/s2.png'
+    })
+  })
+
   it('merges available platform skills and skips ids already installed locally', () => {
     const available: AvailableOrgSkill[] = [
       {

@@ -19,8 +19,10 @@ export interface SummonItem {
   name: string
   description?: string
   tags?: readonly string[]
-  /** 专家头像路径（插件 `avatars/*.png` / `assets/avatar.png`）。 */
+  /** 本地技能/专家头像路径，或平台头像解析后的本地缓存路径。 */
   avatar?: string
+  /** 平台目录头像地址；为空时不发起头像请求，回退首字占位。 */
+  avatarUrl?: string
   /** 技能所属插件 id（用于后续按插件取头像/图标）。 */
   pluginId?: string
   /** 专家示例问题。 */
@@ -227,7 +229,8 @@ export function summonSkillsFromCatalog(
       id: skill.id,
       name: skill.name || skill.id,
       description: skill.description,
-      tags: skill.tags
+      tags: skill.tags,
+      ...(skill.avatar ? { avatar: skill.avatar } : {})
     }))
   const seen = new Set(local.map(item => item.id))
   // 平台目录里还没下载的技能也直接进加号菜单；选中时再触发启用/下载。
@@ -237,7 +240,9 @@ export function summonSkillsFromCatalog(
       id: item.id,
       name: item.name || item.id,
       description: item.description,
-      needsEnable: true
+      needsEnable: true,
+      orgSlug: item.slug,
+      ...((item.avatarUrl ?? '').trim() ? { avatarUrl: item.avatarUrl } : {})
     }))
   return [...local, ...remote]
 }
@@ -257,7 +262,8 @@ export function summonExpertsFromOrgPlugins(
         description: plugin.description ?? '',
         needsEnable: true,
         pending: pendingSlugs.has(plugin.slug),
-        orgSlug: plugin.slug
+        orgSlug: plugin.slug,
+        ...((plugin.avatarUrl ?? '').trim() ? { avatarUrl: plugin.avatarUrl } : {})
       }
     })
 }

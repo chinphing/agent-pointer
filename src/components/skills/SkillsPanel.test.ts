@@ -218,6 +218,59 @@ describe('SkillsPanel 导入入口结构', () => {
   })
 })
 
+describe('SkillsPanel 来源页签计数', () => {
+  function availableOrgSkill(slug: string): AvailableOrgSkill {
+    return {
+      id: `org:${slug}`,
+      slug,
+      name: slug,
+      description: `${slug} 描述`,
+      library: 'org',
+      version: '1.0.0',
+      sizeBytes: 2048,
+      enabled: false,
+      avatarUrl: ''
+    }
+  }
+
+  function tabCount(host: HTMLElement, label: string): string {
+    const tab = [...host.querySelectorAll('button')].find(
+      b => (b.textContent ?? '').trim().startsWith(label)
+    )
+    return (tab?.querySelector('span.tabular-nums')?.textContent ?? '').trim()
+  }
+
+  it('企业可启用技能计入「全部」与「企业」，不计入其他来源', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([
+      availableOrgSkill('alpha'),
+      availableOrgSkill('beta')
+    ])
+    const host = mountPanel()
+    await settle()
+
+    expect(tabCount(host, '全部')).toBe('3')
+    expect(tabCount(host, '企业')).toBe('3')
+    expect(tabCount(host, '用户')).toBe('0')
+    expect(tabCount(host, '系统')).toBe('0')
+    expect(tabCount(host, '外部')).toBe('0')
+  })
+
+  it('企业可启用技能卡片不显示安装包体积', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([availableOrgSkill('alpha')])
+    const host = mountPanel()
+    await settle()
+
+    const desc = [...host.querySelectorAll('p')].find(p =>
+      (p.textContent ?? '').includes('alpha 描述')
+    )
+    const card = desc?.closest('.rounded-2xl')
+    expect(card).toBeTruthy()
+    expect(card!.textContent ?? '').not.toMatch(/\d+(\.\d+)?\s*(KB|MB)/)
+  })
+})
+
 describe('SkillsPanel 头像显示', () => {
   const sfc = readFileSync('src/components/skills/SkillsPanel.vue', 'utf8')
 

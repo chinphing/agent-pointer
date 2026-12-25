@@ -134,8 +134,13 @@ function skillEnabled(skillId: string): boolean {
   return skills.enabledIdsForAgent(currentAgentId.value).includes(skillId)
 }
 
+/** 企业「可启用」（目录里还没下载）的技能只在「全部 / 企业」页签下渲染，计数与渲染保持一致。 */
 function sourceCount(id: string): number {
-  if (id === 'all') return visibleSkills.value.length
+  const availableCount = skills.available.length
+  if (id === 'all') return visibleSkills.value.length + availableCount
+  if (id === 'org') {
+    return visibleSkills.value.filter(s => skillSource(s).kind === 'org').length + availableCount
+  }
   return visibleSkills.value.filter(s => skillSource(s).kind === id).length
 }
 
@@ -229,13 +234,6 @@ async function toggleAvailable(item: AvailableOrgSkill) {
   } catch (err: unknown) {
     importMessage.value = err instanceof Error ? err.message : String(err)
   }
-}
-
-/** 目录里的 `sizeBytes` → 人类可读；未知（0）不显示。 */
-function formatSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return ''
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
 async function onImportFile(event: Event) {
@@ -338,9 +336,6 @@ async function onImportFile(event: Event) {
               <p class="truncate text-[15px] font-semibold text-foreground">{{ item.name }}</p>
               <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">
                 {{ item.description || item.slug }}
-              </p>
-              <p v-if="formatSize(item.sizeBytes)" class="mt-1.5 text-[11px] text-muted tabular-nums">
-                {{ formatSize(item.sizeBytes) }}
               </p>
             </div>
           </div>

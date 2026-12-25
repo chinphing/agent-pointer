@@ -583,6 +583,7 @@ pub fn run() {
             commands::test_connection,
             commands::list_skills,
             commands::list_available_org_skills,
+            commands::refresh_org_catalog,
             commands::reload_skill_meta,
             commands::get_effective_skill_ids,
             commands::import_skill_zip,

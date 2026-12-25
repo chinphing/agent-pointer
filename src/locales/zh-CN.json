@@ -1251,7 +1251,7 @@
       "tabDisconnected": "未连接",
       "customConnector": "自定义连接器",
       "addCustomConnector": "添加自定义连接器",
-      "addCustomConnectorHint": "从本地包或连接器市场导入",
+      "addCustomConnectorHint": "从本地包导入",
       "rescanTitle": "重新扫描本地包与连接器市场",
       "typeCli": "CLI",
       "typeMcp": "MCP",

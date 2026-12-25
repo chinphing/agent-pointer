@@ -22,6 +22,7 @@ const apiState = vi.hoisted(() => ({
   testConnection: vi.fn(),
   listSkills: vi.fn(async () => apiState.skills),
   reloadSkillMeta: vi.fn(async () => apiState.skills),
+  refreshOrgCatalog: vi.fn(async () => undefined),
   importSkillZip: vi.fn(),
   listAvailableOrgSkills: vi.fn(async () => []),
   getEffectiveSkillIds: vi.fn(async (agentId: string) => {
@@ -169,6 +170,30 @@ describe('SkillsPanel 统一有效启用列表', () => {
       expect.stringContaining('lucide-code'),
       expect.stringContaining('lucide-monitor')
     ])
+  })
+})
+
+describe('SkillsPanel 打开时刷新企业目录元数据', () => {
+  it('挂载时先刷新企业目录元数据，再拉本地技能列表', async () => {
+    const host = mountPanel()
+    await settle()
+
+    expect(apiState.refreshOrgCatalog).toHaveBeenCalledTimes(1)
+    expect(apiState.reloadSkillMeta).toHaveBeenCalled()
+    const orgOrder = apiState.refreshOrgCatalog.mock.invocationCallOrder[0]
+    const listOrder = apiState.reloadSkillMeta.mock.invocationCallOrder[0]
+    expect(orgOrder).toBeLessThan(listOrder)
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('元数据刷新失败不阻断本地技能列表', async () => {
+    apiState.refreshOrgCatalog.mockRejectedValueOnce(new Error('network down'))
+    const host = mountPanel()
+    await settle()
+
+    expect(apiState.refreshOrgCatalog).toHaveBeenCalledTimes(1)
+    expect(apiState.reloadSkillMeta).toHaveBeenCalled()
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
   })
 })
 

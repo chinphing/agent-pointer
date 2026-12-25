@@ -1021,6 +1021,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
         .route("/api/skills/available", get(list_available_skills))
+        .route("/api/org/refresh", post(refresh_org_catalog))
         .route("/api/skills/effective", get(get_effective_skill_ids))
         .route("/api/skills/external-probe", get(probe_external_skills))
         .route("/api/skills/import-external", post(import_external_skills))
@@ -1584,6 +1585,21 @@ async fn list_available_skills(
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(skills))
+}
+
+/// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
+///
+/// 后台不再按周期轮询；打开面板时调它把「可启用」列表刷到最新。
+async fn refresh_org_catalog(
+    State(state): State<ServerState>,
+) -> Result<StatusCode, ApiError> {
+    require_platform_access(&state)?;
+    state
+        .core
+        .refresh_org_catalog()
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 某 agent 的最终技能启用列表（与运行时 `build_plan` 同源）。

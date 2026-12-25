@@ -78,3 +78,35 @@ describe('PluginsPanel 导入菜单稳定性', () => {
     expect(sfc).toContain('settings.plugins.importZip')
   })
 })
+
+describe('PluginsPanel 打开时刷新企业目录元数据', () => {
+  it('头部不再有手动刷新按钮', () => {
+    expect(sfc).not.toContain('RefreshCw')
+    expect(sfc).not.toContain('settings.plugins.refreshTitle')
+    const headerStart = sfc.indexOf('<PanelHeader')
+    const header = sfc.slice(headerStart, sfc.indexOf('</PanelHeader>', headerStart))
+    expect(header).not.toContain('@click="refresh"')
+  })
+
+  it('onMounted 先 await refreshOrgCatalog 再刷新列表，probeExternal 并行', () => {
+    expect(sfc).toContain('refreshOrgCatalog')
+    const mountStart = sfc.indexOf('onMounted(')
+    expect(mountStart).toBeGreaterThanOrEqual(0)
+    const mount = sfc.slice(mountStart, sfc.indexOf('onUnmounted', mountStart))
+    expect(mount).toContain('void loadPanel()')
+    expect(mount).toContain('void probeExternal()')
+
+    const loadStart = sfc.indexOf('async function loadPanel()')
+    expect(loadStart).toBeGreaterThanOrEqual(0)
+    const loadBody = sfc.slice(loadStart, sfc.indexOf('async function refresh()', loadStart))
+    const orgIdx = loadBody.indexOf('await refreshOrgCatalog().catch(() => {})')
+    const refreshIdx = loadBody.indexOf('await refresh()')
+    expect(orgIdx, 'loadPanel 应先拉企业目录元数据').toBeGreaterThanOrEqual(0)
+    expect(refreshIdx, '元数据刷新后再刷新列表').toBeGreaterThan(orgIdx)
+  })
+
+  it('refresh() 保留给安装 / 启用 / 停用等操作后的列表刷新', () => {
+    expect(sfc).toContain('async function refresh()')
+    expect(sfc).toContain('await refresh()')
+  })
+})

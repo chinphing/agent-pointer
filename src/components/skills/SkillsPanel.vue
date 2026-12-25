@@ -8,6 +8,7 @@ import PanelSearch from '../settings/PanelSearch.vue'
 import PanelTabs from '../settings/PanelTabs.vue'
 import { useSkillsStore } from '../../stores/skills'
 import { iconForAgentAvatar } from '../../lib/agentIcons'
+import { refreshOrgCatalog } from '../../lib/api'
 import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
 
 const { t } = useI18n()
@@ -51,8 +52,10 @@ const sourceFilters = computed(() =>
   ).map(([id, key]) => ({ id, label: t(key) }))
 )
 
-onMounted(() => {
-  void refreshSkills()
+onMounted(async () => {
+  // 打开面板先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。
+  await refreshOrgCatalog().catch(() => {})
+  await refreshSkills()
 })
 
 watch(selectedAgentId, agentId => {

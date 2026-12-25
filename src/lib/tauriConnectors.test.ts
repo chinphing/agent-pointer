@@ -29,6 +29,7 @@ import {
   installConnectorFromMarket,
   listConnectorMarket,
   listConnectors,
+  refreshOrgCatalog,
   rescanConnectors
 } from './tauri'
 
@@ -108,6 +109,11 @@ describe('tauri connector commands', () => {
     hoisted.invoke.mockResolvedValue(catalog)
     await expect(listConnectorMarket()).resolves.toEqual(catalog)
     expect(hoisted.invoke).toHaveBeenCalledWith('connector_market_catalog')
+  })
+
+  it('refreshOrgCatalog invokes refresh_org_catalog', async () => {
+    await refreshOrgCatalog()
+    expect(hoisted.invoke).toHaveBeenCalledWith('refresh_org_catalog')
   })
 
   it('installConnectorFromMarket invokes connector_market_install with slug', async () => {

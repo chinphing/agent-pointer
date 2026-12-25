@@ -1,6 +1,6 @@
 //! 连接器市场目录缓存与后台同步。
 //!
-//! 流程：定时拉 `GET /auth/partner/connectors` → 写目录缓存
+//! 流程：启动后拉一次 `GET /auth/partner/connectors` → 写目录缓存
 //! （`{app_data}/connectors-marketplace/.catalog.json`）→ 规划 → 只下载
 //! 「已启用（`connector-states.json` 的 `is_active()`）或 `activation=default_on`」
 //! 的条目 → 按平台 `scope` 落到对应桶（`org` 共享桶 / `user` 个人桶）。
@@ -263,75 +263,31 @@ pub(crate) async fn sync_catalog(
     Ok(report)
 }
 
-/// 同步真失败（网络 / 解析 / 5xx）后的重试间隔（与技能/插件后台同步同一节奏）。
-const SYNC_RETRY_FAILED: Duration = Duration::from_secs(120);
-
-/// 正常（同步成功）时的周期。
-const SYNC_INTERVAL_OK: Duration = Duration::from_secs(6 * 3600);
-
-/// 未登录时的退避阶梯（2 → 5 → 10 分钟封顶）。
-const LOGIN_REQUIRED_BACKOFF: [Duration; 3] = [
-    Duration::from_secs(2 * 60),
-    Duration::from_secs(5 * 60),
-    Duration::from_secs(10 * 60),
-];
-
-/// 下一轮等多久：真失败 > 未登录 > 正常。
-fn next_sync_delay(failed: bool, login_required_streak: usize) -> Duration {
-    if failed {
-        return SYNC_RETRY_FAILED;
-    }
-    if login_required_streak == 0 {
-        return SYNC_INTERVAL_OK;
-    }
-    let step = (login_required_streak - 1).min(LOGIN_REQUIRED_BACKOFF.len() - 1);
-    LOGIN_REQUIRED_BACKOFF[step]
-}
-
-/// 启动后台同步：首次延迟 15s，之后按 [`next_sync_delay`] 节奏。
+/// 启动后台同步：延迟 15s 执行一次即结束（不按周期轮询）。
 ///
-/// 与技能 / 插件后台同步同一节奏；只在目录有新增 / 升级 / 需要启用时才会
-/// 触发会话重建（由 `AppState::connector_sync_once` 按需处理）。
-pub fn start_background_loop(state: Arc<crate::chat_service::AppState>) {
+/// 只在目录有新增 / 升级 / 需要启用时才会触发会话重建（由
+/// `AppState::connector_sync_once` 按需处理）。打开面板等按需刷新走
+/// `AppState::connector_market_catalog`。
+pub fn start_background_sync(state: Arc<crate::chat_service::AppState>) {
     if !crate::platform_endpoints::control_plane_bound() {
-        log::debug!("connector sync: control plane not bound, skip sync loop");
+        log::debug!("connector sync: control plane not bound, skip background sync");
         return;
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        let mut login_required_streak: usize = 0;
-        loop {
-            let mut failed = false;
-            let mut login_required = false;
-            match state.connector_sync_once().await {
-                Ok(report) => {
-                    for (slug, reason) in &report.failed {
-                        log::warn!("connector sync: {slug} 未处理: {reason}");
-                    }
-                }
-                Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
-                    login_required = true;
-                }
-                Err(err) => {
-                    failed = true;
-                    log::warn!("connector sync failed: {err:#}");
+        match state.connector_sync_once().await {
+            Ok(report) => {
+                for (slug, reason) in &report.failed {
+                    log::warn!("connector sync: {slug} 未处理: {reason}");
                 }
             }
-            if login_required {
+            Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
                 crate::log_once::log_when_changed(
                     crate::log_once::CHANNEL_CONNECTOR_SYNC,
-                    "connector sync: 需要登录平台，暂不同步（未登录时按 2 → 5 → 10 分钟退避，登录后自动恢复）"
-                        .to_string(),
+                    "connector sync: 需要登录平台，启动同步跳过".to_string(),
                 );
             }
-            if failed {
-                login_required_streak = 0;
-            } else if login_required {
-                login_required_streak += 1;
-            } else {
-                login_required_streak = 0;
-            }
-            tokio::time::sleep(next_sync_delay(failed, login_required_streak)).await;
+            Err(err) => log::warn!("connector sync failed: {err:#}"),
         }
     });
 }
@@ -567,22 +523,6 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, "demo");
         assert!(report.failed[0].1.contains("未下载"));
-    }
-
-    #[test]
-    fn sync_delay_backs_off_on_failure_and_login_required() {
-        // 真失败：保持 120s 快重试。
-        assert_eq!(next_sync_delay(true, 0), Duration::from_secs(120));
-        assert_eq!(next_sync_delay(true, 3), Duration::from_secs(120));
-
-        // 未登录：2 → 5 → 10 分钟封顶。
-        assert_eq!(next_sync_delay(false, 1), Duration::from_secs(2 * 60));
-        assert_eq!(next_sync_delay(false, 2), Duration::from_secs(5 * 60));
-        assert_eq!(next_sync_delay(false, 3), Duration::from_secs(10 * 60));
-        assert_eq!(next_sync_delay(false, 99), Duration::from_secs(10 * 60));
-
-        // 成功：6 小时。
-        assert_eq!(next_sync_delay(false, 0), Duration::from_secs(6 * 3600));
     }
 
     #[tokio::test]

@@ -380,6 +380,11 @@ export async function listAvailableOrgSkills(): Promise<
   return await invoke<import('../types/chat').AvailableOrgSkill[]>('list_available_org_skills')
 }
 
+/** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
+export async function refreshOrgCatalog(): Promise<void> {
+  await invoke('refresh_org_catalog')
+}
+
 export async function importSkillZip(file: File): Promise<SkillImportResult> {
   const data = Array.from(new Uint8Array(await file.arrayBuffer()))
   return await invoke<SkillImportResult>('import_skill_zip', { zipData: data })

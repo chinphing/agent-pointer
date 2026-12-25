@@ -14,7 +14,8 @@ import {
   connectorCliLogout,
   listConnectorMarket,
   installConnectorFromMarket,
-  importConnectorLocal
+  importConnectorLocal,
+  refreshOrgCatalog
 } from './web'
 
 /** 连接器 API 的前端封装：路径、方法与参数编码必须与 pointer-server 路由一致。 */
@@ -120,6 +121,14 @@ describe('web connector API', () => {
     expect(url.pathname).toBe('/api/connectors/import-local')
     expect(init?.method).toBe('POST')
     expect(JSON.parse(String(init?.body))).toEqual({ path: '/tmp/connector' })
+  })
+
+  it('refreshes the org catalog via POST /api/org/refresh and tolerates 204', async () => {
+    fetchMock.mockImplementation(async () => new Response(null, { status: 204 }))
+    await expect(refreshOrgCatalog()).resolves.toBeUndefined()
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/org/refresh')
+    expect(init?.method).toBe('POST')
   })
 
   it('passes through CLI status streaming fields', async () => {

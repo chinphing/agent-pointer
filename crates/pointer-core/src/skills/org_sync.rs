@@ -1238,6 +1238,41 @@ fn merge_sync_reports(mut a: SyncReport, b: SyncReport) -> SyncReport {
     a
 }
 
+/// 目录里 `default_on` 的包 id 列表（策略文件内容）。
+fn default_on_keys(kind: PackageKind, catalog: &Catalog) -> Vec<String> {
+    catalog
+        .skills
+        .iter()
+        .filter(|item| item.is_default_on())
+        .filter_map(|item| install_key(kind, item).ok())
+        .collect()
+}
+
+/// 写目录元数据缓存（目录 + `default_on` 策略），**不下载任何包**。
+///
+/// `sync` 与 [`refresh_catalog`] 共用：两边写出的缓存形状必须一致。
+fn write_metadata_cache(kind: PackageKind, catalog: &Catalog) -> Result<()> {
+    match kind {
+        PackageKind::Skill => {
+            let (org_catalog, user_catalog) = split_skill_catalog(catalog);
+            let org_root = external::org_skills_cache_dir()?;
+            let user_root = user_skills_dist_cache_dir()?;
+
+            write_catalog_cache(&org_root, &org_catalog)?;
+            write_catalog_cache(&user_root, &user_catalog)?;
+            // Merged default_on (both libraries) lives on the org cache so
+            // `is_default_on` keeps a single host-readable policy file.
+            write_policy(&org_root, default_on_keys(kind, catalog))?;
+            write_policy(&user_root, default_on_keys(kind, &user_catalog))?;
+        }
+        PackageKind::Plugin => {
+            let root = kind.cache_root()?;
+            write_catalog_cache(&root, catalog)?;
+        }
+    }
+    Ok(())
+}
+
 async fn sync_root(
     auth: &crate::platform_auth::PlatformAuthManager,
     kind: PackageKind,
@@ -1260,7 +1295,6 @@ async fn sync_root(
         }
     }
     let report = apply(root, kind, &plan, &packages)?;
-    write_catalog_cache(root, catalog)?;
     Ok(report)
 }
 
@@ -1346,28 +1380,12 @@ pub async fn sync(
         let org_report = sync_root(auth, kind, &org_root, &org_catalog, enabled).await?;
         let user_report = sync_root(auth, kind, &user_root, &user_catalog, enabled).await?;
 
-        // Merged default_on (both libraries) lives on the org cache so
-        // `is_default_on` keeps a single host-readable policy file.
-        let default_on: Vec<String> = catalog
-            .skills
-            .iter()
-            .filter(|item| item.is_default_on())
-            .filter_map(|item| install_key(kind, item).ok())
-            .collect();
-        write_policy(&org_root, default_on)?;
-        let user_default_on: Vec<String> = user_catalog
-            .skills
-            .iter()
-            .filter(|item| item.is_default_on())
-            .filter_map(|item| install_key(kind, item).ok())
-            .collect();
-        write_policy(&user_root, user_default_on)?;
-
         merge_sync_reports(org_report, user_report)
     } else {
         let root = kind.cache_root()?;
         sync_root(auth, kind, &root, &catalog, enabled).await?
     };
+    write_metadata_cache(kind, &catalog)?;
 
     log::info!(
         "org {} sync: cache updated (+{} -{} deferred {})",
@@ -1378,6 +1396,23 @@ pub async fn sync(
     );
 
     Ok(report)
+}
+
+/// 只刷新目录元数据：拉目录 → 写目录缓存与 `default_on` 策略，**不下载包**。
+///
+/// 后台不再按周期轮询；应用启动与打开面板时用它把「可启用」列表刷到最新。
+pub async fn refresh_catalog(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+) -> Result<()> {
+    let catalog = fetch_catalog(auth, kind).await?;
+    write_metadata_cache(kind, &catalog)?;
+    log::info!(
+        "org {} catalog refreshed: {} entries",
+        kind.segment(),
+        catalog.skills.len()
+    );
+    Ok(())
 }
 
 /// 按需安装一个企业包（插件 `optional` 用）。
@@ -1588,125 +1623,76 @@ fn enabled_install_keys(state: &crate::chat_service::AppState, kind: PackageKind
     }
 }
 
-/// 同步真失败（网络 / 解析 / 5xx）后的重试间隔。
+/// 启动后台同步：延迟 15s 对技能 / 插件各同步一次即结束（不按周期轮询）。
 ///
-/// 「先启动后登录」的用户要能快速恢复，所以真失败仍然 120s 快重试。
-const SYNC_RETRY_FAILED: Duration = Duration::from_secs(120);
-
-/// 正常（同步成功）时的周期。
-const SYNC_INTERVAL_OK: Duration = Duration::from_secs(6 * 3600);
-
-/// 未登录时的退避阶梯，按**连续**轮次取，最后一档封顶。
-///
-/// 未登录 / 没接平台是**正常状态**（standalone 部署就是这样），原来和真失败一样
-/// 每 120s 重试一次，日志每 2 分钟刷一遍。但也不能一步跳到 6 小时：下发目录只有这个
-/// 后台循环在拉（没有登录钩子），「先启动后登录」的用户还得等得起。所以
-/// 2 分钟 → 5 分钟 → 10 分钟封顶。
-const LOGIN_REQUIRED_BACKOFF: [Duration; 3] = [
-    Duration::from_secs(2 * 60),
-    Duration::from_secs(5 * 60),
-    Duration::from_secs(10 * 60),
-];
-
-/// 下一轮等多久：真失败 > 未登录 > 正常。
-///
-/// `login_required_streak` 是「连续多少轮以未登录结束」（0 = 本轮成功）。
-fn next_sync_delay(failed: bool, login_required_streak: usize) -> Duration {
-    if failed {
-        return SYNC_RETRY_FAILED;
-    }
-    if login_required_streak == 0 {
-        return SYNC_INTERVAL_OK;
-    }
-    let step = (login_required_streak - 1).min(LOGIN_REQUIRED_BACKOFF.len() - 1);
-    LOGIN_REQUIRED_BACKOFF[step]
-}
-
-/// 启动后台同步：首次延迟 15s（别和登录/启动抢资源），之后每 6 小时一次。
-///
-/// 循环只更新共享缓存与目录（`write_catalog_cache`），**不写任何用户树**：
+/// 只更新共享缓存与目录（`write_metadata_cache`），**不写任何用户树**：
 /// 物化由「启用动作」与「建环境」（`SessionEnv::open_local*`）负责。
-pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState>) {
+/// 打开面板等按需刷新走 [`refresh_catalog`]（只拉元数据）。
+pub fn start_background_sync(state: std::sync::Arc<crate::chat_service::AppState>) {
     if !crate::platform_endpoints::control_plane_bound() {
-        log::debug!("org skills: control plane not bound, skip sync loop");
+        log::debug!("org skills: control plane not bound, skip background sync");
         return;
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        // 连续多少轮「需要登录」。未登录不是故障，退避随轮次拉长（见 `next_sync_delay`）。
-        let mut login_required_streak: usize = 0;
-        loop {
-            let mut skills_changed = false;
-            let mut plugins_changed = false;
-            let mut failed = false;
-            let mut login_required = false;
-            for kind in [PackageKind::Skill, PackageKind::Plugin] {
-                let enabled = enabled_install_keys(&state, kind);
-                match sync(state.platform_auth.as_ref(), kind, &enabled).await {
-                    Ok(report) => {
-                        if !report.installed.is_empty() || !report.removed.is_empty() {
-                            match kind {
-                                PackageKind::Skill => skills_changed = true,
-                                PackageKind::Plugin => plugins_changed = true,
-                            }
-                            log::info!(
-                                "org {} synced: +{} -{} (unchanged {})",
-                                kind.segment(),
-                                report.installed.len(),
-                                report.removed.len(),
-                                report.unchanged.len()
-                            );
+        let mut skills_changed = false;
+        let mut plugins_changed = false;
+        let mut login_required = false;
+        for kind in [PackageKind::Skill, PackageKind::Plugin] {
+            let enabled = enabled_install_keys(&state, kind);
+            match sync(state.platform_auth.as_ref(), kind, &enabled).await {
+                Ok(report) => {
+                    if !report.installed.is_empty() || !report.removed.is_empty() {
+                        match kind {
+                            PackageKind::Skill => skills_changed = true,
+                            PackageKind::Plugin => plugins_changed = true,
                         }
-                        for (key, reason) in &report.failed {
-                            log::warn!("org {} {key} 未处理: {reason}", kind.segment());
-                        }
+                        log::info!(
+                            "org {} synced: +{} -{} (unchanged {})",
+                            kind.segment(),
+                            report.installed.len(),
+                            report.removed.len(),
+                            report.unchanged.len()
+                        );
                     }
-                    // 未登录 / 未接平台：预期状态，不是故障。不按失败快重试、不打 WARN，
-                    // 只按状态打一条 INFO（进程内一次），间隔交给 `next_sync_delay` 退避。
-                    Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
-                        login_required = true;
-                    }
-                    Err(err) => {
-                        failed = true;
-                        log::warn!("org {} sync failed: {err:#}", kind.segment());
+                    for (key, reason) in &report.failed {
+                        log::warn!("org {} {key} 未处理: {reason}", kind.segment());
                     }
                 }
-            }
-            if login_required {
-                crate::log_once::log_when_changed(
-                    crate::log_once::CHANNEL_ORG_SYNC,
-                    "org sync: 需要登录平台，暂不同步（未登录时按 2 → 5 → 10 分钟退避，登录后自动恢复）"
-                        .to_string(),
-                );
-            }
-            if failed {
-                login_required_streak = 0;
-            } else if login_required {
-                login_required_streak += 1;
-            } else {
-                login_required_streak = 0;
-            }
-            if skills_changed || plugins_changed {
-                match state.settings_user_env() {
-                    Ok((env, _guard)) => {
-                        if skills_changed {
-                            if let Err(err) = state.skills().reload_meta(Some(env.as_ref())) {
-                                log::warn!("org skills: reload registry failed: {err:#}");
-                            }
-                        }
-                        if plugins_changed {
-                            // 插件落了盘还要重扫 + 装配；只扫不激活。
-                            match state.plugins.scan_bound() {
-                                Ok(_) => state.apply_plugins(Some(&env)),
-                                Err(err) => log::warn!("org plugins: rescan failed: {err:#}"),
-                            }
-                        }
-                    }
-                    Err(err) => log::warn!("org sync: bind user env before reload failed: {err:#}"),
+                // 未登录 / 未接平台：预期状态，不是故障。不按失败重试、不打 WARN，
+                // 只按状态打一条 INFO（进程内一次）。
+                Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
+                    login_required = true;
+                }
+                Err(err) => {
+                    log::warn!("org {} sync failed: {err:#}", kind.segment());
                 }
             }
-            let next = next_sync_delay(failed, login_required_streak);
-            tokio::time::sleep(next).await;
+        }
+        if login_required {
+            crate::log_once::log_when_changed(
+                crate::log_once::CHANNEL_ORG_SYNC,
+                "org sync: 需要登录平台，启动同步跳过".to_string(),
+            );
+        }
+        if skills_changed || plugins_changed {
+            match state.settings_user_env() {
+                Ok((env, _guard)) => {
+                    if skills_changed {
+                        if let Err(err) = state.skills().reload_meta(Some(env.as_ref())) {
+                            log::warn!("org skills: reload registry failed: {err:#}");
+                        }
+                    }
+                    if plugins_changed {
+                        // 插件落了盘还要重扫 + 装配；只扫不激活。
+                        match state.plugins.scan_bound() {
+                            Ok(_) => state.apply_plugins(Some(&env)),
+                            Err(err) => log::warn!("org plugins: rescan failed: {err:#}"),
+                        }
+                    }
+                }
+                Err(err) => log::warn!("org sync: bind user env before reload failed: {err:#}"),
+            }
         }
     });
 }
@@ -1794,24 +1780,6 @@ mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
-
-    /// 退避策略：真失败仍 120s（「先启动后登录」的体感），未登录逐轮拉长并封顶，
-    /// 成功才回到 6 小时。
-    #[test]
-    fn sync_delay_backs_off_when_not_logged_in() {
-        // 真失败：不论已经连续几轮，都保持快重试。
-        assert_eq!(next_sync_delay(true, 0), Duration::from_secs(120));
-        assert_eq!(next_sync_delay(true, 3), Duration::from_secs(120));
-
-        // 未登录：2 分钟 → 5 分钟 → 10 分钟封顶。
-        assert_eq!(next_sync_delay(false, 1), Duration::from_secs(2 * 60));
-        assert_eq!(next_sync_delay(false, 2), Duration::from_secs(5 * 60));
-        assert_eq!(next_sync_delay(false, 3), Duration::from_secs(10 * 60));
-        assert_eq!(next_sync_delay(false, 99), Duration::from_secs(10 * 60));
-
-        // 同步成功：6 小时。
-        assert_eq!(next_sync_delay(false, 0), Duration::from_secs(6 * 3600));
-    }
 
     fn catalog_with(skills: Vec<RemoteSkill>) -> Catalog {
         Catalog {
@@ -2344,6 +2312,51 @@ mod tests {
         assert_eq!(user_c.skills.len(), 1);
         assert_eq!(user_c.skills[0].slug, "notes");
         assert!(user_c.skills[0].is_user_library());
+    }
+
+    /// 只刷元数据的写入：技能落 org/user 两份目录 + 各自 policy，插件落插件目录。
+    #[test]
+    fn metadata_cache_writes_skill_catalogs_policies_and_plugin_catalog() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let mut org = remote("travel", "h1");
+        org.activation = "default_on".into();
+        let mut user = remote("notes", "h2");
+        user.library = "user".into();
+        user.activation = "default_on".into();
+        let optional = remote("opt", "h3");
+        let catalog = catalog_with(vec![org, user, optional]);
+
+        write_metadata_cache(PackageKind::Skill, &catalog).expect("write skill metadata");
+
+        let org_cache = external::org_skills_cache_dir().unwrap();
+        let user_cache = user_skills_dist_cache_dir().unwrap();
+        let org_slugs: Vec<String> = read_catalog_cache_at(&org_cache)
+            .into_iter()
+            .map(|item| item.slug)
+            .collect();
+        assert_eq!(org_slugs, vec!["travel", "opt"]);
+        let user_slugs: Vec<String> = read_catalog_cache_at(&user_cache)
+            .into_iter()
+            .map(|item| item.slug)
+            .collect();
+        assert_eq!(user_slugs, vec!["notes"]);
+        assert_eq!(read_policy(&org_cache), vec!["travel", "notes"]);
+        assert_eq!(read_policy(&user_cache), vec!["notes"]);
+
+        let mut plugin = remote("plug", "h4");
+        plugin.plugin_id = Some("demo".into());
+        plugin.activation = "default_on".into();
+        let plugin_catalog = catalog_with(vec![plugin]);
+        write_metadata_cache(PackageKind::Plugin, &plugin_catalog).expect("write plugin metadata");
+        let plugin_cache = org_plugins_cache_dir().unwrap();
+        let plugin_slugs: Vec<String> = read_catalog_cache_at(&plugin_cache)
+            .into_iter()
+            .map(|item| item.slug)
+            .collect();
+        assert_eq!(plugin_slugs, vec!["plug"]);
     }
 
     #[test]

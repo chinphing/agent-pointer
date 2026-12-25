@@ -6,7 +6,7 @@ const { t, locale } = useI18n()
 const emit = defineEmits<{ (e: 'summoned'): void }>()
 
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { RefreshCw, Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal } from 'lucide-vue-next'
+import { Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal } from 'lucide-vue-next'
 import PanelHeader from '../PanelHeader.vue'
 import PanelGlyph from '../PanelGlyph.vue'
 import PanelSearch from '../PanelSearch.vue'
@@ -20,6 +20,7 @@ import { useChatStore } from '../../../stores/chat'
 import {
   listPlugins,
   listOrgPlugins,
+  refreshOrgCatalog,
   installOrgPlugin,
   enablePlugin,
   disablePlugin,
@@ -183,7 +184,7 @@ const onGlobalScroll = () => {
 }
 
 onMounted(() => {
-  void refresh()
+  void loadPanel()
   void probeExternal()
   document.addEventListener('click', onGlobalClick)
   document.addEventListener('keydown', onGlobalKeydown)
@@ -239,6 +240,12 @@ const importMenuStyle = computed(() => {
     ? { top: `${rect.bottom + gap}px`, left: `${left}px` }
     : { bottom: `${viewH - rect.top + gap}px`, left: `${left}px` }
 })
+
+/** 打开面板：先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。 */
+async function loadPanel() {
+  await refreshOrgCatalog().catch(() => {})
+  await refresh()
+}
 
 async function refresh() {
   loading.value = true
@@ -452,16 +459,6 @@ async function dismissExternal() {
   <div class="space-y-5">
     <PanelHeader :title="t('settings.plugins.title')" :subtitle="t('settings.plugins.subtitle')">
       <PanelSearch v-model="q" :placeholder="t('settings.plugins.searchPlaceholder')" />
-      <button
-        type="button"
-        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-muted hover:bg-hover hover:text-foreground cursor-pointer transition-colors disabled:opacity-50"
-        :disabled="loading"
-        :title="t('settings.plugins.refreshTitle')"
-        :aria-label="t('settings.plugins.refreshTitle')"
-        @click="refresh"
-      >
-        <RefreshCw class="h-4 w-4" aria-hidden="true" />
-      </button>
       <button
         v-if="isDesktop"
         ref="importTriggerRef"

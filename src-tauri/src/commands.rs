@@ -823,6 +823,19 @@ pub fn list_available_org_skills(
         .map_err(|e| e.to_string())
 }
 
+/// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
+///
+/// 后台不再按周期轮询；打开设置面板时调它把「可启用」列表刷到最新。
+#[tauri::command]
+pub async fn refresh_org_catalog(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .refresh_org_catalog()
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub fn import_skill_zip(
     state: State<'_, Arc<AppState>>,

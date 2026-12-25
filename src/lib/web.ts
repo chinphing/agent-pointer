@@ -585,6 +585,12 @@ export async function listAvailableOrgSkills(): Promise<
   return await request<import('../types/chat').AvailableOrgSkill[]>('/api/skills/available')
 }
 
+/** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
+export async function refreshOrgCatalog(): Promise<void> {
+  // 204 No Content → request() 返回 undefined。
+  await request<void>('/api/org/refresh', { method: 'POST' })
+}
+
 /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
 export async function getEffectiveSkillIds(
   agentId: string

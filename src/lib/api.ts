@@ -310,6 +310,8 @@ export interface RuntimeApi {
   reloadSkillMeta(): Promise<SkillDef[]>
   /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
   listAvailableOrgSkills(): Promise<import('../types/chat').AvailableOrgSkill[]>
+  /** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
+  refreshOrgCatalog(): Promise<void>
   /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
   getEffectiveSkillIds(agentId: string): Promise<import('../types/chat').EffectiveSkillIds>
   importSkillZip(file: File): Promise<SkillImportResult>
@@ -497,6 +499,7 @@ export const setConversationSummons = api.setConversationSummons
 export const listSkills = api.listSkills
 export const reloadSkillMeta = api.reloadSkillMeta
 export const listAvailableOrgSkills = api.listAvailableOrgSkills
+export const refreshOrgCatalog = api.refreshOrgCatalog
 export const getEffectiveSkillIds = api.getEffectiveSkillIds
 export const importSkillZip = api.importSkillZip
 export const probeExternalSkills = api.probeExternalSkills

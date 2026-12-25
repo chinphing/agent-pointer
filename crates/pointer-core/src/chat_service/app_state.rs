@@ -3118,6 +3118,34 @@ impl AppState {
         ))
     }
 
+    /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
+    ///
+    /// 后台不再按周期轮询；应用启动与打开面板时各调一次即可让「可启用」
+    /// 列表反映控制面最新目录。两类包各试一次，单个失败不影响另一个，
+    /// 最后把首个错误抛给调用方。
+    pub async fn refresh_org_catalog(&self) -> anyhow::Result<()> {
+        let auth = self.active_platform_auth();
+        let mut first_err: Option<anyhow::Error> = None;
+        for kind in [
+            crate::skills::org_sync::PackageKind::Skill,
+            crate::skills::org_sync::PackageKind::Plugin,
+        ] {
+            if let Err(err) =
+                crate::skills::org_sync::refresh_catalog(auth.as_ref(), kind).await
+            {
+                log::warn!(
+                    "org {} refresh catalog failed: {err:#}",
+                    kind.segment()
+                );
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// 设置页 zip 导入：写入当前用户 `skills/user` 并刷新注册表。
     pub fn import_skill_zip_for_ui(
         &self,
@@ -3323,8 +3351,8 @@ impl AppState {
 
     pub fn start_background_tasks(self: &Arc<Self>) {
         crate::skills::curator::start_background_loop(self.clone());
-        crate::skills::org_sync::start_background_loop(self.clone());
-        crate::connectors::sync::start_background_loop(self.clone());
+        crate::skills::org_sync::start_background_sync(self.clone());
+        crate::connectors::sync::start_background_sync(self.clone());
     }
 
     /// Build a [`crate::dispatcher::RunDispatcher`] backed by this state.

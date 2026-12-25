@@ -1251,7 +1251,7 @@
       "tabDisconnected": "Not connected",
       "customConnector": "Custom connector",
       "addCustomConnector": "Add custom connector",
-      "addCustomConnectorHint": "Import from a local package or the connector marketplace",
+      "addCustomConnectorHint": "Import from a local package",
       "rescanTitle": "Rescan local packages and the connector marketplace",
       "typeCli": "CLI",
       "typeMcp": "MCP",

@@ -79,15 +79,13 @@ describe('ConnectorsPanel wiring', () => {
     expect(addCard).not.toContain('@click="refresh"')
   })
 
-  it('implements the custom connector modal with local import and marketplace tabs', () => {
+  it('implements the custom connector modal as local-package import only', () => {
     for (const fn of [
       'openCustomModal',
       'closeCustomModal',
-      'switchCustomTab',
-      'loadMarketCatalog',
       'pickLocalDir',
       'submitLocalImport',
-      'submitMarketInstall',
+      'loadMarketCatalog',
       'listConnectorMarket',
       'installConnectorFromMarket',
       'importConnectorLocal'
@@ -97,27 +95,95 @@ describe('ConnectorsPanel wiring', () => {
     expect(panel).toContain('role="dialog"')
     expect(panel).toContain('aria-modal="true"')
     expect(panel).toContain('@tauri-apps/plugin-dialog')
-    expect(panel).toContain("customTab === 'local'")
-    expect(panel).toContain("switchCustomTab('market')")
-    expect(panel).toContain('marketInstalled')
-    expect(panel).toContain('marketDownloadEnable')
-    expect(panel).toContain("item.activation === 'default_on'")
     expect(panel).toContain('localImportFailed')
     expect(panel).toContain('marketLoadFailed')
-    expect(panel).toContain('marketInstallFailed')
     expect(panel).toContain('max-h-[90vh]')
+    // 市场连接器已并入主列表：弹窗里不再有市场 tab / 独立下载按钮。
+    for (const removed of [
+      'customTab',
+      'switchCustomTab',
+      'submitMarketInstall',
+      'installingSlug',
+      'marketInstallLabel',
+      'marketDownloadEnable',
+      'tabLocalPackage',
+      'tabMarket',
+      'marketInstalled',
+      'marketInstalling'
+    ]) {
+      expect(panel, `should not contain ${removed}`).not.toContain(removed)
+    }
+    // 本地导入只刷新本地列表，不重新拉取市场目录。
+    const start = panel.indexOf('async function submitLocalImport')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('// ---- 卡片 / 弹窗视图 ----', start))
+    expect(body).toContain('await refreshLocal()')
+    expect(body).not.toContain('await refresh()')
   })
 
-  it('rescans connector packages before refreshing the list', () => {
+  it('rescans connector packages before refreshing the local list', () => {
     expect(panel).toContain('rescanConnectors')
+    const start = panel.indexOf('async function refreshLocal()')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function loadMarketCatalog', start))
+    const rescanIdx = body.indexOf('await rescanConnectors()')
+    const listIdx = body.indexOf('await listConnectors()')
+    expect(rescanIdx, 'refreshLocal 应先调用 rescanConnectors()').toBeGreaterThanOrEqual(0)
+    expect(listIdx, '重扫后应继续拉取连接器列表').toBeGreaterThan(rescanIdx)
+    expect(panel).toContain('settings.connectors.rescanFailed')
+  })
+
+  it('loads local connectors and the market catalog in parallel on mount', () => {
     const start = panel.indexOf('async function refresh()')
     expect(start).toBeGreaterThanOrEqual(0)
     const body = panel.slice(start, panel.indexOf('onMounted', start))
-    const rescanIdx = body.indexOf('await rescanConnectors()')
-    const listIdx = body.indexOf('await listConnectors()')
-    expect(rescanIdx, 'refresh 应先调用 rescanConnectors()').toBeGreaterThanOrEqual(0)
-    expect(listIdx, '重扫后应继续拉取连接器列表').toBeGreaterThan(rescanIdx)
-    expect(panel).toContain('settings.connectors.rescanFailed')
+    expect(body).toContain('Promise.all([refreshLocal(), loadMarketCatalog()])')
+
+    const mount = panel.slice(panel.indexOf('onMounted('), panel.indexOf('function applyCliStatus'))
+    expect(mount).toContain('void refresh()')
+  })
+
+  it('removes the header refresh button', () => {
+    expect(panel).not.toContain('RefreshCw')
+    expect(panel).not.toContain('rescanTitle')
+    const headerStart = panel.indexOf('<PanelHeader')
+    const header = panel.slice(headerStart, panel.indexOf('</PanelHeader>', headerStart))
+    expect(header).not.toContain('@click="refresh"')
+    expect(header).toContain('@click="openCustomModal"')
+  })
+
+  it('merges not-yet-installed market connectors into the main list', () => {
+    const start = panel.indexOf('const allConnectors = computed<ConnectorView[]>')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('const statusTabs', start))
+    expect(body).toContain('marketCatalog.value?.connectors')
+    expect(body).toContain('item => !item.installed && !localIds.has(item.slug)')
+    expect(body).toContain("kind: 'market'")
+    expect(body).toContain('[...connectors.value, ...marketOnly]')
+    expect(panel).toContain('function isMarketOnly')
+    expect(panel).toContain("return c.kind === 'market'")
+    expect(panel).toContain('allConnectors.value.filter')
+    expect(panel).toContain('allConnectors.value.find')
+  })
+
+  it('auto-installs a market connector when the user connects it', () => {
+    const connectStart = panel.indexOf('async function connectConnector')
+    expect(connectStart).toBeGreaterThanOrEqual(0)
+    const connectBody = panel.slice(connectStart, panel.indexOf('async function installAndConnect', connectStart))
+    expect(connectBody).toContain('if (isMarketOnly(c))')
+    expect(connectBody).toContain('await installAndConnect(c)')
+
+    const installStart = panel.indexOf('async function installAndConnect')
+    const installBody = panel.slice(installStart, panel.indexOf('function markMarketInstalled', installStart))
+    expect(installBody).toContain('await installConnectorFromMarket(id)')
+    expect(installBody).toContain('replaceConnector(installed)')
+    expect(installBody).toContain('markMarketInstalled(id)')
+    expect(installBody).toContain('if (installed.enabled)')
+    expect(installBody).toContain('await connectConnector(installed)')
+
+    // 市场连接器不展示本地连接器类型 / 能力标签。
+    expect(panel).toContain('v-if="!isMarketOnly(c)"')
+    expect(panel).toContain('v-if="!isMarketOnly(detailConnector)"')
   })
 
   it('surfaces loading, empty, load failure and version-not-ok states', () => {
@@ -348,5 +414,15 @@ describe('ConnectorsPanel wiring', () => {
     expect(panel).toContain(
       ':src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"'
     )
+  })
+
+  it('describes the add-custom-connector card as local package import only', () => {
+    const zh = JSON.parse(readFileSync(new URL('../../../locales/zh-CN.json', import.meta.url), 'utf8'))
+    const en = JSON.parse(readFileSync(new URL('../../../locales/en.json', import.meta.url), 'utf8'))
+    expect(zh.settings.connectors.addCustomConnectorHint).toBe('从本地包导入')
+    expect(en.settings.connectors.addCustomConnectorHint).toBe('Import from a local package')
+    for (const locale of [zh, en]) {
+      expect(locale.settings.connectors.addCustomConnectorHint).not.toMatch(/marketplace|市场/)
+    }
   })
 })

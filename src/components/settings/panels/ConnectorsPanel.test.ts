@@ -22,6 +22,7 @@ describe('ConnectorsPanel wiring', () => {
       'getConnector',
       'enableConnector',
       'disableConnector',
+      'unbindConnector',
       'authorizeConnector',
       'connectorCliStatus',
       'connectorCliInstall',
@@ -293,31 +294,64 @@ describe('ConnectorsPanel wiring', () => {
     expect(cancelBody).toContain('autoOpenAuth.delete(c.connectorId)')
   })
 
-  it('exposes only one connect action per connector (connect / connecting / connected)', () => {
-    // 卡片按钮只有三种状态。
-    expect(panel).toContain("type CardActionKey = 'connect' | 'connecting' | 'connected'")
+  it('exposes connect / enable / disable on cards and unbind in detail', () => {
+    // 卡片 hover 入口：连接 / 连接中… / 禁用 / 启用。
+    expect(panel).toContain("type CardActionKey = 'connect' | 'connecting' | 'disable' | 'enable'")
     const cardKeyStart = panel.indexOf('function cardActionKey')
     const cardKeyBody = panel.slice(cardKeyStart, panel.indexOf('function cardActionLabel', cardKeyStart))
     expect(cardKeyBody).toContain('isConnected(c)')
     expect(cardKeyBody).toContain('isConnecting(c)')
+    expect(cardKeyBody).toContain('hasCredential(c)')
     expect(cardKeyBody).not.toContain('oauth-authorize')
     expect(cardKeyBody).not.toContain('cli-install')
     expect(cardKeyBody).not.toContain('cli-auth')
 
-    // 文案：连接 / 连接中… / 已连接 / 断开连接 / 未连接。
-    for (const key of ['connect', 'connecting', 'disconnect', 'statusConnected', 'statusNotConnected']) {
+    // 文案：连接 / 连接中… / 禁用 / 启用 / 已连接 / 已禁用 / 未连接 / 解绑。
+    for (const key of [
+      'connect',
+      'connecting',
+      'disable',
+      'enable',
+      'statusConnected',
+      'statusDisabled',
+      'statusNotConnected',
+      'unbind',
+      'unbindConfirm',
+      'unbindSuccess'
+    ]) {
       expect(panel, `missing locale key ${key}`).toContain(`settings.connectors.${key}`)
     }
-    for (const fn of ['connectConnector', 'cancelConnect', 'disconnectConnector', 'primaryActionLabel', 'onPrimaryAction']) {
+    for (const fn of [
+      'connectConnector',
+      'cancelConnect',
+      'disconnectConnector',
+      'enableConnectorById',
+      'unbindConnectorById',
+      'primaryActionLabel',
+      'onPrimaryAction'
+    ]) {
       expect(panel, `missing ${fn}`).toContain(fn)
     }
 
-    // 不再出现独立的授权 / 启用 / 安装 / 登录 / 退出登录 / 状态按钮文案。
+    // 卡片 hover 切换状态徽标 / 操作按钮；解绑只在详情弹窗出现。
+    expect(panel).toContain('group-hover:opacity-0')
+    expect(panel).toContain('group-hover:opacity-100')
+    expect(panel).toContain('v-if="hasCredential(detailConnector)"')
+    expect(panel).toContain('@click="unbindConnectorById(detailConnector)"')
+    expect(panel).toContain('unbindConnector(c.connectorId)')
+    // 详情里不再提供启用 / 禁用，已授权时只显示解绑。
+    expect(panel).toContain(
+      'v-if="!hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"'
+    )
+    const primaryStart = panel.indexOf('function primaryActionLabel')
+    const primaryBody = panel.slice(primaryStart, panel.indexOf('function onPrimaryAction', primaryStart))
+    expect(primaryBody).not.toContain('settings.connectors.enable')
+    expect(primaryBody).not.toContain('settings.connectors.disable')
+
+    // 不再出现独立的授权 / 安装 / 登录 / 退出登录文案。
     for (const key of [
       'authorize',
       'authorized',
-      'enable',
-      'disable',
       'cliStatus',
       'cliInstall',
       'cliAuth',
@@ -344,8 +378,27 @@ describe('ConnectorsPanel wiring', () => {
     const badgeStart = panel.indexOf('function detailStatusLabel')
     const badgeBody = panel.slice(badgeStart, panel.indexOf('function errText', badgeStart))
     expect(badgeBody).toContain('statusConnected')
+    expect(badgeBody).toContain('statusDisabled')
     expect(badgeBody).toContain('statusNotConnected')
     expect(badgeBody).toContain('connecting')
+  })
+
+  it('hides the duplicated CLI status line when connected with a valid CLI version', () => {
+    const start = panel.indexOf('function showCliStatus')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('function openCustomModal', start))
+    // 非 CLI 不展示；已连接且版本正常时不重复「已连接」；版本过旧仍需展示。
+    expect(body).toContain('if (!isCli(c)) return false')
+    expect(body).toContain(
+      "if (isConnected(c) && cliStatuses[c.connectorId]?.versionOk !== false) return false"
+    )
+    expect(body).toContain('return true')
+    // 卡片与详情弹窗的状态行都改走 showCliStatus。
+    expect(panel).toContain('<p v-if="showCliStatus(c)"')
+    expect(panel).toContain('v-if="showCliStatus(detailConnector)"')
+    expect(panel).not.toContain('<p v-if="isCli(c)"')
+    // 版本过旧文案保留在 cliStatusText 中。
+    expect(panel).toContain("if (st.versionOk === false) return t('settings.connectors.cliVersionOutdated')")
   })
 
   it('derives connected / connecting state from enabled + credentials + CLI status', () => {
@@ -418,10 +471,20 @@ describe('ConnectorsPanel wiring', () => {
   it('disconnects by disabling the connector and refreshes the view', () => {
     const start = panel.indexOf('async function disconnectConnector')
     expect(start).toBeGreaterThanOrEqual(0)
-    const body = panel.slice(start, panel.indexOf('async function connectConnector', start))
+    const body = panel.slice(start, panel.indexOf('async function unbindConnectorById', start))
     expect(body).toContain('disableConnector(c.connectorId)')
     expect(body).toContain('replaceConnector(updated)')
     expect(body).toContain('cliAutoConnect.delete(c.connectorId)')
+  })
+
+  it('unbinds from detail after confirmation and clears the connector view', () => {
+    const start = panel.indexOf('async function unbindConnectorById')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function connectConnector', start))
+    expect(body).toContain('window.confirm')
+    expect(body).toContain('unbindConnector(c.connectorId)')
+    expect(body).toContain('replaceConnector(updated)')
+    expect(body).toContain('unbindSuccess')
   })
 
   it('silently refreshes CLI status when opening the detail dialog', () => {
@@ -458,14 +521,16 @@ describe('ConnectorsPanel wiring', () => {
     const cardTag = panel.slice(cardTagStart, panel.indexOf('>', cardStart))
     expect(cardTag).toContain('group')
 
-    // 仅「连接」态默认透明，hover / focus-visible 时显示；连接中 / 已连接保持可见。
+    // 非连接中状态默认透明，hover / focus-visible 时显示；连接中保持可见。
     const actionStart = panel.indexOf('cardActionClass(c)')
     expect(actionStart).toBeGreaterThanOrEqual(0)
-    const actionButton = panel.slice(panel.lastIndexOf('<button', actionStart), actionStart + 400)
-    expect(actionButton).toContain("cardActionKey(c) === 'connect'")
+    const actionButton = panel.slice(panel.lastIndexOf('<button', actionStart), actionStart + 500)
+    expect(actionButton).toContain("cardActionKey(c) === 'connecting'")
     expect(actionButton).toContain('opacity-0')
     expect(actionButton).toContain('group-hover:opacity-100')
     expect(actionButton).toContain('focus-visible:opacity-100')
+    // 状态徽标在 hover 时让位给操作按钮。
+    expect(panel).toContain('group-hover:opacity-0')
   })
 
   it('ships an avatar image inside the built-in pointer-admin connector package', () => {

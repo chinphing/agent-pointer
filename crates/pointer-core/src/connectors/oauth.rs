@@ -149,6 +149,35 @@ pub struct AuthorizationServerMetadata {
     pub scopes_supported: Vec<String>,
     #[serde(default)]
     pub code_challenge_methods_supported: Vec<String>,
+    /// 服务器支持的 token 端点客户端认证方式（RFC 8414
+    /// `token_endpoint_auth_methods_supported`）。为空表示服务器未声明。
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+    /// RFC 7009 令牌撤销端点；未声明时解绑只清理本地凭据。
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
+}
+
+/// 按授权服务器声明的 `token_endpoint_auth_methods_supported` 选择注册时使用的
+/// token 端点认证方式。
+///
+/// - 未声明或声明包含 `none` → `none`（公开客户端 + PKCE）；
+/// - 否则声明包含 `client_secret_post` → `client_secret_post`；
+/// - 其他声明（当前客户端不支持的认证方式）→ 仍按 `none` 注册。
+pub fn negotiate_token_endpoint_auth_method(server: &AuthorizationServerMetadata) -> &'static str {
+    let supports = |method: &str| {
+        server
+            .token_endpoint_auth_methods_supported
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(method))
+    };
+    if server.token_endpoint_auth_methods_supported.is_empty() || supports("none") {
+        "none"
+    } else if supports("client_secret_post") {
+        "client_secret_post"
+    } else {
+        "none"
+    }
 }
 
 /// 授权服务器返回的客户端信息（RFC 7591 动态客户端注册 / 持久化复用）。
@@ -173,6 +202,9 @@ pub struct OAuthMeta {
     pub token_endpoint: String,
     #[serde(default)]
     pub resource: Option<String>,
+    /// 授权服务器声明的令牌撤销端点（RFC 7009），解绑时用于撤销远端授权。
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
 }
 
 /// 一次完整的发现结果。
@@ -724,13 +756,15 @@ pub fn build_authorize_url(
 
 /// RFC 7591 动态客户端注册（公开客户端 + PKCE）。
 ///
-/// 请求体声明 `token_endpoint_auth_method: "none"`；若服务器仍返回
-/// `client_secret`，换 token / 刷新时一并带上（`client_secret_post`）。
+/// 请求体按 `token_endpoint_auth_method`（由 [`negotiate_token_endpoint_auth_method`]
+/// 依据服务器元数据选出）声明认证方式。若服务器返回 `client_secret`，
+/// 换 token / 刷新时以 `client_secret_post` 一并带上。
 pub fn register_client(
     registration_endpoint: &str,
     redirect_uris: &[String],
     client_name: &str,
     scopes: &[String],
+    token_endpoint_auth_method: &str,
     timeout: Duration,
 ) -> Result<OAuthClient> {
     let mut body = serde_json::json!({
@@ -738,7 +772,7 @@ pub fn register_client(
         "redirect_uris": redirect_uris,
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_method": token_endpoint_auth_method,
     });
     if !scopes.is_empty() {
         body["scope"] = serde_json::Value::String(scopes.join(" "));
@@ -765,6 +799,16 @@ pub fn register_client(
     })?;
     if client.client_id.trim().is_empty() {
         return Err(anyhow!("动态客户端注册响应缺少 client_id"));
+    }
+    // 响应未回显认证方式时按请求声明的方式回填，供后续复用判断。
+    let mut client = client;
+    if client
+        .token_endpoint_auth_method
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        client.token_endpoint_auth_method = Some(token_endpoint_auth_method.to_string());
     }
     Ok(client)
 }
@@ -892,6 +936,49 @@ pub fn refresh_access_token(
         token.refresh_token = Some(refresh_token.to_string());
     }
     Ok(token)
+}
+
+/// RFC 7009 令牌撤销：POST 到授权服务器的 `revocation_endpoint`。
+///
+/// 客户端认证方式与 token 端点一致：动态注册返回了 `client_secret` 时以
+/// `client_secret_post` 一并提交。成功状态码为 200 或 204。
+pub fn revoke_token(
+    revocation_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    token: &str,
+    token_type_hint: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let mut form: Vec<(&str, String)> = vec![
+        ("token", token.to_string()),
+        ("token_type_hint", token_type_hint.to_string()),
+        ("client_id", client_id.to_string()),
+    ];
+    if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret.to_string()));
+    }
+    let resp = http_request(
+        "POST",
+        revocation_endpoint,
+        vec![(
+            "Accept".to_string(),
+            "application/json".to_string(),
+        )],
+        Some((
+            "application/x-www-form-urlencoded".to_string(),
+            form_encode(&form),
+        )),
+        timeout,
+    )?;
+    if resp.status != 200 && resp.status != 204 {
+        return Err(anyhow!(
+            "OAuth 撤销端点返回 {}: {}",
+            resp.status,
+            resp.body.chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(())
 }
 
 /// token 是否已过期（预留 `skew_secs` 余量）。
@@ -1118,12 +1205,20 @@ impl PendingAuthorization {
     }
 }
 
-/// 已保存的客户端能否复用：`client_id` 非空且登记的 `redirect_uri` 与本次一致。
+/// 已保存的客户端能否复用：`client_id` 非空、登记的 `redirect_uri` 与本次一致，
+/// 且 token 端点认证方式与本次协商结果一致。
 ///
-/// 旧凭据没有 `redirect_uri`（`None`）时不复用，按新 redirect_uri 重新注册一次。
-fn reusable_client(stored: Option<OAuthClient>, redirect_uri: &str) -> Option<OAuthClient> {
+/// 旧凭据没有 `redirect_uri`（`None`）或认证方式不一致（例如旧版固定按 `none`
+/// 注册的客户端，而服务器现在声明 `client_secret_post`）时不复用，重新注册一次。
+fn reusable_client(
+    stored: Option<OAuthClient>,
+    redirect_uri: &str,
+    token_endpoint_auth_method: &str,
+) -> Option<OAuthClient> {
     stored.filter(|c| {
-        !c.client_id.trim().is_empty() && c.redirect_uri.as_deref() == Some(redirect_uri)
+        !c.client_id.trim().is_empty()
+            && c.redirect_uri.as_deref() == Some(redirect_uri)
+            && c.token_endpoint_auth_method.as_deref() == Some(token_endpoint_auth_method)
     })
 }
 
@@ -1158,16 +1253,23 @@ pub async fn start_authorization(
         req.scopes.to_vec()
     };
     let stored_client = load_client(store, req.connector_id)?;
-    let client = match reusable_client(stored_client.clone(), &redirect_uri) {
+    let token_endpoint_auth_method = negotiate_token_endpoint_auth_method(&discovery.server);
+    let client = match reusable_client(
+        stored_client.clone(),
+        &redirect_uri,
+        token_endpoint_auth_method,
+    ) {
         Some(c) => c,
         None => {
             if let Some(old) = &stored_client {
                 if !old.client_id.trim().is_empty() {
                     log::info!(
-                        "connector {}: redirect_uri 变化（已存 {:?} → 本次 {}），重新注册客户端",
+                        "connector {}: 已存客户端不可复用（redirect_uri 已存 {:?} → 本次 {}；token 认证方式 已存 {:?} → 期望 {}），重新注册客户端",
                         req.connector_id,
                         old.redirect_uri,
-                        redirect_uri
+                        redirect_uri,
+                        old.token_endpoint_auth_method,
+                        token_endpoint_auth_method
                     );
                 }
             }
@@ -1179,6 +1281,7 @@ pub async fn start_authorization(
             let redirect_uris = vec![redirect_uri.clone()];
             let client_name = req.client_name.to_string();
             let scopes_for_reg = scopes.clone();
+            let auth_method = token_endpoint_auth_method.to_string();
             let timeout = req.timeout;
             let mut client = tokio::task::spawn_blocking(move || {
                 register_client(
@@ -1186,6 +1289,7 @@ pub async fn start_authorization(
                     &redirect_uris,
                     &client_name,
                     &scopes_for_reg,
+                    &auth_method,
                     timeout,
                 )
             })
@@ -1208,6 +1312,7 @@ pub async fn start_authorization(
         &OAuthMeta {
             token_endpoint: discovery.server.token_endpoint.clone(),
             resource: resource.clone(),
+            revocation_endpoint: discovery.server.revocation_endpoint.clone(),
         },
     )?;
 
@@ -1630,6 +1735,35 @@ mod tests {
     }
 
     #[test]
+    fn revokes_token_with_client_secret_post() {
+        let (url, seen) = spawn_mock(Arc::new(|request_line, headers, _body| {
+            if request_line.starts_with("POST /revoke") {
+                assert!(headers.to_ascii_lowercase().contains("application/x-www-form-urlencoded"));
+                (200, vec![], String::new())
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        let endpoint = format!("{url}/revoke");
+        revoke_token(
+            &endpoint,
+            "tapd-client",
+            Some("tapd-secret"),
+            "rt-1",
+            "refresh_token",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let body = &seen[0].2;
+        assert!(body.contains("token=rt-1"), "{body}");
+        assert!(body.contains("token_type_hint=refresh_token"), "{body}");
+        assert!(body.contains("client_id=tapd-client"), "{body}");
+        assert!(body.contains("client_secret=tapd-secret"), "{body}");
+    }
+
+    #[test]
     fn token_roundtrip_through_encrypted_store() {
         let temp = tempfile::tempdir().unwrap();
         let store = ConnectorCredentialsStore::in_dir(temp.path().to_path_buf(), "alice");
@@ -1681,6 +1815,7 @@ mod tests {
             &redirects,
             "Pointer",
             &["notes:read".to_string()],
+            "none",
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1701,6 +1836,7 @@ mod tests {
             &redirects,
             "bad-client",
             &[],
+            "none",
             Duration::from_secs(5),
         )
         .unwrap_err();
@@ -1711,38 +1847,161 @@ mod tests {
     fn reusable_client_requires_matching_redirect_uri() {
         let client = OAuthClient {
             client_id: "cid".into(),
+            token_endpoint_auth_method: Some("none".into()),
             redirect_uri: Some("http://127.0.0.1:19427/callback".into()),
             ..Default::default()
         };
         assert_eq!(
-            reusable_client(Some(client.clone()), "http://127.0.0.1:19427/callback"),
+            reusable_client(Some(client.clone()), "http://127.0.0.1:19427/callback", "none"),
             Some(client.clone())
         );
         // 端口变化 → redirect_uri 不一致 → 不复用。
         assert_eq!(
-            reusable_client(Some(client.clone()), "http://127.0.0.1:19428/callback"),
+            reusable_client(Some(client.clone()), "http://127.0.0.1:19428/callback", "none"),
             None
         );
         // 旧凭据没有 redirect_uri → 不复用（重新注册一次）。
         let legacy = OAuthClient {
             client_id: "legacy".into(),
+            token_endpoint_auth_method: Some("none".into()),
             ..Default::default()
         };
         assert_eq!(
-            reusable_client(Some(legacy), "http://127.0.0.1:19427/callback"),
+            reusable_client(Some(legacy), "http://127.0.0.1:19427/callback", "none"),
             None
         );
         // 空 client_id 不复用。
         let empty = OAuthClient {
             client_id: "  ".into(),
+            token_endpoint_auth_method: Some("none".into()),
             redirect_uri: Some("http://127.0.0.1:19427/callback".into()),
             ..Default::default()
         };
         assert_eq!(
-            reusable_client(Some(empty), "http://127.0.0.1:19427/callback"),
+            reusable_client(Some(empty), "http://127.0.0.1:19427/callback", "none"),
             None
         );
-        assert_eq!(reusable_client(None, "http://127.0.0.1:19427/callback"), None);
+        assert_eq!(reusable_client(None, "http://127.0.0.1:19427/callback", "none"), None);
+    }
+
+    #[test]
+    fn reusable_client_requires_matching_token_endpoint_auth_method() {
+        // 旧版按 none 注册并保存的客户端，服务器现在要求 client_secret_post → 不复用。
+        let legacy_none = OAuthClient {
+            client_id: "cid".into(),
+            token_endpoint_auth_method: Some("none".into()),
+            redirect_uri: Some("http://127.0.0.1:19427/callback".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            reusable_client(
+                Some(legacy_none),
+                "http://127.0.0.1:19427/callback",
+                "client_secret_post"
+            ),
+            None
+        );
+        // 旧凭据没有认证方式字段 → 不复用（重新注册一次）。
+        let legacy_unknown = OAuthClient {
+            client_id: "cid".into(),
+            redirect_uri: Some("http://127.0.0.1:19427/callback".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            reusable_client(
+                Some(legacy_unknown),
+                "http://127.0.0.1:19427/callback",
+                "none"
+            ),
+            None
+        );
+        // 认证方式一致 → 复用。
+        let post = OAuthClient {
+            client_id: "cid".into(),
+            client_secret: Some("sec".into()),
+            token_endpoint_auth_method: Some("client_secret_post".into()),
+            redirect_uri: Some("http://127.0.0.1:19427/callback".into()),
+        };
+        assert_eq!(
+            reusable_client(
+                Some(post.clone()),
+                "http://127.0.0.1:19427/callback",
+                "client_secret_post"
+            ),
+            Some(post)
+        );
+    }
+
+    #[test]
+    fn negotiates_token_endpoint_auth_method_from_server_metadata() {
+        let server = |methods: &[&str]| AuthorizationServerMetadata {
+            token_endpoint_auth_methods_supported: methods
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+            ..Default::default()
+        };
+        // 未声明 → none。
+        assert_eq!(negotiate_token_endpoint_auth_method(&server(&[])), "none");
+        // 声明包含 none → none。
+        assert_eq!(
+            negotiate_token_endpoint_auth_method(&server(&["none", "client_secret_post"])),
+            "none"
+        );
+        // 仅声明 client_secret_post（如 TAPD）→ client_secret_post。
+        assert_eq!(
+            negotiate_token_endpoint_auth_method(&server(&["client_secret_post"])),
+            "client_secret_post"
+        );
+        // 其他不支持的认证方式 → 仍按 none。
+        assert_eq!(
+            negotiate_token_endpoint_auth_method(&server(&["client_secret_basic"])),
+            "none"
+        );
+    }
+
+    #[test]
+    fn registers_client_with_declared_client_secret_post_auth_method() {
+        let (url, seen) = spawn_mock(Arc::new(|request_line, _headers, _body| {
+            if request_line.starts_with("POST /register") {
+                (
+                    201,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    serde_json::json!({
+                        "client_id": "tapd-client",
+                        "client_secret": "tapd-secret"
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        let endpoint = format!("{url}/register");
+        let redirects = vec!["http://127.0.0.1:19427/callback".to_string()];
+        let client = register_client(
+            &endpoint,
+            &redirects,
+            "Pointer",
+            &[],
+            "client_secret_post",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(client.client_id, "tapd-client");
+        assert_eq!(client.client_secret.as_deref(), Some("tapd-secret"));
+        // 响应未回显认证方式 → 回填请求声明的 client_secret_post。
+        assert_eq!(
+            client.token_endpoint_auth_method.as_deref(),
+            Some("client_secret_post")
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let body = &seen[0].2;
+        assert!(
+            body.contains("\"token_endpoint_auth_method\":\"client_secret_post\""),
+            "{body}"
+        );
     }
 
     /// 从授权 URL 的 query 里取指定参数（已 URL 解码）。
@@ -1970,6 +2229,148 @@ mod tests {
         save_token(&store, "no-refresh", &no_refresh).unwrap();
         let err = ensure_fresh_token(&store, "no-refresh", Duration::from_secs(5)).unwrap_err();
         assert!(format!("{err:#}").contains("refresh_token"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn tapd_like_server_registers_with_client_secret_post_and_replaces_old_none_client() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = Arc::new(Mutex::new(String::new()));
+        let base2 = base.clone();
+        let registers = Arc::new(AtomicUsize::new(0));
+        let registers2 = registers.clone();
+        let (url, _seen) = spawn_mock(Arc::new(move |request_line, _headers, body| {
+            let base = base2.lock().unwrap().clone();
+            if request_line.starts_with("POST /mcp") {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".to_string(),
+                        format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""),
+                    )],
+                    String::new(),
+                )
+            } else if request_line.starts_with("GET /.well-known/oauth-protected-resource") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [base],
+                    })
+                    .to_string(),
+                )
+            } else if request_line.starts_with("GET /.well-known/oauth-authorization-server") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "issuer": base,
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "registration_endpoint": format!("{base}/register"),
+                        "code_challenge_methods_supported": ["S256"],
+                        "token_endpoint_auth_methods_supported": ["client_secret_post"]
+                    })
+                    .to_string(),
+                )
+            } else if request_line.starts_with("POST /register") {
+                registers2.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    body.contains("\"token_endpoint_auth_method\":\"client_secret_post\""),
+                    "应按服务器声明以 client_secret_post 注册: {body}"
+                );
+                (
+                    201,
+                    vec![],
+                    serde_json::json!({
+                        "client_id": "tapd-client",
+                        "client_secret": "tapd-secret"
+                    })
+                    .to_string(),
+                )
+            } else if request_line.starts_with("POST /token") {
+                assert!(body.contains("client_id=tapd-client"), "{body}");
+                assert!(body.contains("client_secret=tapd-secret"), "{body}");
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "access_token": "at-1",
+                        "token_type": "Bearer",
+                        "refresh_token": "rt-1",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, vec![], String::new())
+            }
+        }));
+        *base.lock().unwrap() = url.clone();
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConnectorCredentialsStore::in_dir(temp.path().to_path_buf(), "alice");
+        // 旧版固定按 none 注册并保存的客户端。
+        save_client(
+            &store,
+            "tapd",
+            &OAuthClient {
+                client_id: "old-none-client".into(),
+                token_endpoint_auth_method: Some("none".into()),
+                redirect_uri: Some("http://127.0.0.1:1/callback".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let headers = HashMap::new();
+        let mcp_url = format!("{url}/mcp");
+        let req = ConnectorAuthorizeRequest {
+            connector_id: "tapd",
+            mcp_url: &mcp_url,
+            headers: &headers,
+            scopes: &[],
+            resource: None,
+            client_name: "Pointer",
+            timeout: Duration::from_secs(5),
+            callback_timeout_secs: 5,
+        };
+        let token = authorize_connector(&req, &store, |authorize_url| {
+            assert!(authorize_url.contains("client_id=tapd-client"), "{authorize_url}");
+            let state = query_param(authorize_url, "state").expect("state");
+            let redirect = query_param(authorize_url, "redirect_uri").expect("redirect_uri");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                let hostport = redirect
+                    .strip_prefix("http://")
+                    .unwrap_or(&redirect)
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut stream = std::net::TcpStream::connect(&hostport).unwrap();
+                let line = format!(
+                    "GET /callback?code=auth-code-1&state={state} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(line.as_bytes()).unwrap();
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(token.access_token, "at-1");
+        assert_eq!(registers.load(Ordering::SeqCst), 1);
+
+        let client = load_client(&store, "tapd").unwrap().unwrap();
+        assert_eq!(client.client_id, "tapd-client");
+        assert_eq!(client.client_secret.as_deref(), Some("tapd-secret"));
+        assert_eq!(
+            client.token_endpoint_auth_method.as_deref(),
+            Some("client_secret_post")
+        );
     }
 
     #[test]

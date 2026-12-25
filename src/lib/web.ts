@@ -742,6 +742,14 @@ export async function disableConnector(connectorId: string): Promise<ConnectorVi
   return await request<ConnectorView>(connectorPath(connectorId, '/disable'), { method: 'POST' })
 }
 
+/** 解绑连接器：撤销远端授权并清除本地凭据。 */
+export async function unbindConnector(connectorId: string): Promise<ConnectorView> {
+  return await request<ConnectorView>(connectorPath(connectorId, '/unbind'), {
+    method: 'POST',
+    timeoutMs: 60_000
+  })
+}
+
 export async function authorizeConnector(connectorId: string): Promise<ConnectorAuthorizeStart> {
   return await request<ConnectorAuthorizeStart>(connectorPath(connectorId, '/authorize'), {
     method: 'POST',

@@ -616,6 +616,7 @@ pub fn run() {
             commands::rescan_connectors,
             commands::enable_connector,
             commands::disable_connector,
+            commands::unbind_connector,
             commands::connector_market_catalog,
             commands::connector_market_install,
             commands::connector_import_local,

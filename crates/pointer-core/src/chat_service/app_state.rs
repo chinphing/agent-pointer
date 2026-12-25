@@ -1712,6 +1712,88 @@ impl AppState {
         Ok(())
     }
 
+    /// 连接器：解绑（撤销远端授权 + 清除本地凭据 + 禁用）。
+    ///
+    /// - CLI 连接器：执行 `unAuth`；失败则中止，避免留下本地登录态。
+    /// - OAuth 连接器：有 `revocation_endpoint` 时撤销 refresh/access token，
+    ///   再删除 token、动态客户端与元数据；远端撤销失败只记日志，仍清理本地。
+    pub fn connector_unbind(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<()> {
+        let env = self.connector_user_env(session_user_id)?;
+        let pkg = self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
+
+        if let Some(cli) = pkg.cli.as_ref() {
+            let platform = crate::connectors::cli::current_platform();
+            if crate::connectors::cli::un_auth_command(cli, platform).is_some() {
+                let result = self.connector_cli_logout(session_user_id, connector_id)?;
+                if !result.success {
+                    let detail = result
+                        .message
+                        .unwrap_or_else(|| "CLI 登出失败".to_string());
+                    anyhow::bail!("解绑失败：{detail}");
+                }
+            }
+        }
+
+        let creds = self.connector_creds_store(session_user_id)?;
+        if let Some(token) = crate::connectors::oauth::load_token(&creds, connector_id)? {
+            if let Some(client) = crate::connectors::oauth::load_client(&creds, connector_id)? {
+                let mut revocation_endpoint = crate::connectors::oauth::load_meta(&creds, connector_id)?
+                    .and_then(|meta| meta.revocation_endpoint);
+                if revocation_endpoint.is_none() {
+                    if let Ok((url, headers)) =
+                        self.connector_mcp_http_target(session_user_id, connector_id)
+                    {
+                        if let Ok(discovery) = crate::connectors::oauth::discover_from_mcp_endpoint(
+                            &url,
+                            &headers,
+                            crate::connectors::oauth::default_http_timeout(),
+                        ) {
+                            revocation_endpoint = discovery.server.revocation_endpoint;
+                        }
+                    }
+                }
+                if let Some(endpoint) = revocation_endpoint {
+                    let (token_value, hint) = match token
+                        .refresh_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(refresh) => (refresh, "refresh_token"),
+                        None => (token.access_token.as_str(), "access_token"),
+                    };
+                    if let Err(e) = crate::connectors::oauth::revoke_token(
+                        &endpoint,
+                        &client.client_id,
+                        client.client_secret.as_deref(),
+                        token_value,
+                        hint,
+                        crate::connectors::oauth::default_http_timeout(),
+                    ) {
+                        log::warn!(
+                            "connector {connector_id}: 撤销 OAuth 令牌失败（继续清理本地凭据）: {e:#}"
+                        );
+                    }
+                }
+            }
+        }
+
+        self.connector_set_enabled(session_user_id, connector_id, false)?;
+        creds.delete(connector_id)?;
+        creds.delete(&crate::connectors::oauth::oauth_client_key(connector_id))?;
+        creds.delete(&crate::connectors::oauth::oauth_meta_key(connector_id))?;
+        self.sync_connector_sessions(session_user_id)?;
+        log::info!("connector {connector_id}: 用户 {session_user_id} 解绑");
+        Ok(())
+    }
+
     /// 连接器：按用户启用状态装配 MCP 会话与连接器技能
     /// （先注销旧的 `connector:<id>` 工具、会话与技能）。
     ///
@@ -7604,6 +7686,62 @@ mod connector_tests {
     }
 
     #[test]
+    fn unbind_clears_oauth_credentials_and_disables_connector() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_connector(&root, "demo-oauth", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let creds = ConnectorCredentialsStore::for_env(state.connector_user_env(uid).unwrap());
+        oauth::save_token(
+            &creds,
+            "demo-oauth",
+            &OAuthToken {
+                access_token: "at-1".into(),
+                refresh_token: Some("rt-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        oauth::save_client(
+            &creds,
+            "demo-oauth",
+            &OAuthClient {
+                client_id: "cid".into(),
+                client_secret: Some("secret".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        oauth::save_meta(
+            &creds,
+            "demo-oauth",
+            &OAuthMeta {
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                resource: None,
+                revocation_endpoint: Some("http://127.0.0.1:1/revoke".into()),
+            },
+        )
+        .unwrap();
+        state
+            .connector_set_enabled(uid, "demo-oauth", true)
+            .unwrap();
+
+        state.connector_unbind(uid, "demo-oauth").unwrap();
+
+        let view = state.connector_view(uid, "demo-oauth").unwrap();
+        assert!(!view.enabled);
+        assert_eq!(view.status, "disabled");
+        assert!(oauth::load_token(&creds, "demo-oauth").unwrap().is_none());
+        assert!(oauth::load_client(&creds, "demo-oauth").unwrap().is_none());
+        assert!(oauth::load_meta(&creds, "demo-oauth").unwrap().is_none());
+    }
+
+    #[test]
     fn authorization_success_enables_connector_automatically() {
         let _guard = isolate_app_data_dir();
         let temp = tempfile::tempdir().unwrap();
@@ -7677,6 +7815,7 @@ mod connector_tests {
             &OAuthMeta {
                 token_endpoint,
                 resource: Some("http://127.0.0.1:1/mcp".into()),
+                revocation_endpoint: None,
             },
         )
         .unwrap();

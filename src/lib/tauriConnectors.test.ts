@@ -25,6 +25,7 @@ import {
   connectorCliStatus,
   disableConnector,
   enableConnector,
+  unbindConnector,
   importConnectorLocal,
   installConnectorFromMarket,
   getConnector,
@@ -65,6 +66,11 @@ describe('tauri connector commands', () => {
   it('disableConnector invokes disable_connector with connectorId', async () => {
     await disableConnector('getnote')
     expect(hoisted.invoke).toHaveBeenCalledWith('disable_connector', { connectorId: 'getnote' })
+  })
+
+  it('unbindConnector invokes unbind_connector with connectorId', async () => {
+    await unbindConnector('getnote')
+    expect(hoisted.invoke).toHaveBeenCalledWith('unbind_connector', { connectorId: 'getnote' })
   })
 
   it('authorizeConnector invokes authorize_connector and returns the start payload', async () => {

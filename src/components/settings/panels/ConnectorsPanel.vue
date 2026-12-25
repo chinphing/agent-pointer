@@ -15,6 +15,7 @@ import {
   rescanConnectors,
   enableConnector,
   disableConnector,
+  unbindConnector,
   authorizeConnector,
   connectorCliStatus,
   connectorCliInstall,
@@ -159,6 +160,13 @@ function isConnected(c: ConnectorView): boolean {
   return c.enabled && (c.status === 'enabled' || c.status === 'authorized')
 }
 
+/** 已授权 / 已绑定：有 OAuth token 或 CLI 登录态；禁用后仍保留，解绑才清除。 */
+function hasCredential(c: ConnectorView): boolean {
+  if (isCli(c)) return cliStatuses[c.connectorId]?.status === 'connected'
+  if (isOAuth(c)) return c.status === 'authorized'
+  return false
+}
+
 /** 连接进行中（授权等待 / CLI 安装登录 / 启用请求）。 */
 function isConnecting(c: ConnectorView): boolean {
   if (isCli(c)) {
@@ -185,16 +193,16 @@ function connectingLabel(c: ConnectorView): string {
 
 function detailStatusLabel(c: ConnectorView): string {
   if (isConnecting(c)) return connectingLabel(c)
-  return isConnected(c)
-    ? t('settings.connectors.statusConnected')
-    : t('settings.connectors.statusNotConnected')
+  if (isConnected(c)) return t('settings.connectors.statusConnected')
+  if (hasCredential(c)) return t('settings.connectors.statusDisabled')
+  return t('settings.connectors.statusNotConnected')
 }
 
 function detailStatusClass(c: ConnectorView): string {
   if (isConnecting(c)) return 'border-[#F79009]/30 bg-[#FFF3E8] text-[#B54708]'
-  return isConnected(c)
-    ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
-    : 'border-border bg-hover text-muted'
+  if (isConnected(c)) return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
+  if (hasCredential(c)) return 'border-[#FEDF89] bg-[#FFFAEB] text-[#B54708]'
+  return 'border-border bg-hover text-muted'
 }
 
 function errText(e: unknown): string {
@@ -364,6 +372,29 @@ async function disconnectConnector(c: ConnectorView) {
     const updated = await disableConnector(c.connectorId)
     replaceConnector(updated)
     if (isCli(c)) await fetchCliStatus(c.connectorId, true)
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
+/** 解绑：撤销授权并清除本地凭据（详情弹窗里的操作）。 */
+async function unbindConnectorById(c: ConnectorView) {
+  if (busy[c.connectorId]) return
+  const ok = window.confirm(t('settings.connectors.unbindConfirm', { name: c.name }))
+  if (!ok) return
+  busy[c.connectorId] = 'unbind'
+  message.value = ''
+  error.value = ''
+  cancelPoll(c.connectorId)
+  oauthWaiting[c.connectorId] = false
+  cliAutoConnect.delete(c.connectorId)
+  try {
+    const updated = await unbindConnector(c.connectorId)
+    replaceConnector(updated)
+    if (isCli(c)) await fetchCliStatus(c.connectorId, true)
+    message.value = t('settings.connectors.unbindSuccess', { name: c.name })
   } catch (e) {
     error.value = t('settings.connectors.actionFailed', { error: errText(e) })
   } finally {
@@ -722,6 +753,13 @@ function cliStatusClass(c: ConnectorView): string {
   return 'text-muted'
 }
 
+/** 已连接且版本正常时，状态徽标已表达「已连接」，不再重复展示 CLI 状态行。 */
+function showCliStatus(c: ConnectorView): boolean {
+  if (!isCli(c)) return false
+  if (isConnected(c) && cliStatuses[c.connectorId]?.versionOk !== false) return false
+  return true
+}
+
 // ---- 自定义连接器（本地包导入） ----
 
 function openCustomModal() {
@@ -867,14 +905,16 @@ function connectorTypeLabel(c: ConnectorView): string {
 function statusDotClass(c: ConnectorView): string {
   if (isConnected(c)) return 'bg-[#12B76A]'
   if (isConnecting(c)) return 'bg-[#F79009]'
+  if (hasCredential(c)) return 'bg-[#F79009]'
   return 'bg-[#98A2B3]'
 }
 
-type CardActionKey = 'connect' | 'connecting' | 'connected'
+type CardActionKey = 'connect' | 'connecting' | 'disable' | 'enable'
 
 function cardActionKey(c: ConnectorView): CardActionKey {
-  if (isConnected(c)) return 'connected'
   if (isConnecting(c)) return 'connecting'
+  if (isConnected(c)) return 'disable'
+  if (hasCredential(c)) return 'enable'
   return 'connect'
 }
 
@@ -882,21 +922,16 @@ function cardActionLabel(c: ConnectorView): string {
   switch (cardActionKey(c)) {
     case 'connecting':
       return connectingLabel(c)
-    case 'connected':
-      return t('settings.connectors.statusConnected')
+    case 'disable':
+      return t('settings.connectors.disable')
+    case 'enable':
+      return t('settings.connectors.enable')
     default:
       return t('settings.connectors.connect')
   }
 }
 
-function cardActionClass(c: ConnectorView): string {
-  const key = cardActionKey(c)
-  if (key === 'connected') {
-    return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647] cursor-default'
-  }
-  if (key === 'connect') {
-    return 'border-border bg-card text-foreground hover:bg-hover cursor-pointer'
-  }
+function cardActionClass(_c: ConnectorView): string {
   return 'border-border bg-card text-foreground hover:bg-hover cursor-pointer'
 }
 
@@ -908,26 +943,24 @@ function onCardAction(c: ConnectorView) {
     case 'connecting':
       cancelConnect(c)
       break
-    default:
+    case 'disable':
+      void disconnectConnector(c)
+      break
+    case 'enable':
+      void enableConnectorById(c.connectorId)
       break
   }
 }
 
-/** 详情里的唯一主操作：未连接「连接」、进行中「连接中…」、已连接「断开连接」。 */
+/** 详情里的主操作：未授权时「连接」；启用 / 禁用只在卡片 hover，解绑在详情。 */
 function primaryActionLabel(c: ConnectorView): string {
   if (isConnecting(c)) return connectingLabel(c)
-  return isConnected(c)
-    ? t('settings.connectors.disconnect')
-    : t('settings.connectors.connect')
+  return t('settings.connectors.connect')
 }
 
 function onPrimaryAction(c: ConnectorView) {
   if (isConnecting(c)) {
     cancelConnect(c)
-    return
-  }
-  if (isConnected(c)) {
-    void disconnectConnector(c)
     return
   }
   void connectConnector(c)
@@ -1041,23 +1074,35 @@ function closeAuthModal() {
               <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">{{ c.description }}</p>
             </div>
           </div>
-          <button
-            type="button"
-            class="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition disabled:opacity-70"
-            :class="[
-              cardActionClass(c),
-              cardActionKey(c) === 'connect' ? 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100' : ''
-            ]"
-            :disabled="cardActionKey(c) === 'connected'"
-            @click.stop="onCardAction(c)"
-          >
-            <LoaderCircle
-              v-if="cardActionKey(c) === 'connecting'"
-              class="h-3 w-3 animate-spin"
-              aria-hidden="true"
-            />
-            {{ cardActionLabel(c) }}
-          </button>
+          <div class="relative grid shrink-0">
+            <span
+              v-if="isConnected(c) || hasCredential(c)"
+              class="pointer-events-none col-start-1 row-start-1 inline-flex h-7 items-center justify-center rounded-lg border px-3 text-[11.5px] font-semibold transition-opacity group-hover:opacity-0"
+              :class="isConnected(c)
+                ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
+                : 'border-[#FEDF89] bg-[#FFFAEB] text-[#B54708]'"
+            >
+              {{ isConnected(c) ? t('settings.connectors.statusConnected') : t('settings.connectors.statusDisabled') }}
+            </span>
+            <button
+              type="button"
+              class="col-start-1 row-start-1 inline-flex h-7 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition disabled:opacity-70"
+              :class="[
+                cardActionClass(c),
+                cardActionKey(c) === 'connecting'
+                  ? ''
+                  : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100'
+              ]"
+              @click.stop="onCardAction(c)"
+            >
+              <LoaderCircle
+                v-if="cardActionKey(c) === 'connecting'"
+                class="h-3 w-3 animate-spin"
+                aria-hidden="true"
+              />
+              {{ cardActionLabel(c) }}
+            </button>
+          </div>
         </div>
 
         <div v-if="!isMarketOnly(c)" class="mt-4 flex flex-wrap items-center gap-2">
@@ -1065,7 +1110,7 @@ function closeAuthModal() {
             {{ connectorTypeLabel(c) }}
           </span>
         </div>
-        <p v-if="isCli(c)" class="mt-2 text-[11px]" :class="cliStatusClass(c)">
+        <p v-if="showCliStatus(c)" class="mt-2 text-[11px]" :class="cliStatusClass(c)">
           {{ cliStatusText(c) }}
         </p>
       </div>
@@ -1183,7 +1228,11 @@ function closeAuthModal() {
           </div>
 
           <template v-if="isCli(detailConnector)">
-            <p class="mt-3 text-[12px]" :class="cliStatusClass(detailConnector)">
+            <p
+              v-if="showCliStatus(detailConnector)"
+              class="mt-3 text-[12px]"
+              :class="cliStatusClass(detailConnector)"
+            >
               {{ cliStatusText(detailConnector) }}
             </p>
             <div
@@ -1210,6 +1259,7 @@ function closeAuthModal() {
 
           <div class="mt-5 flex flex-wrap items-center gap-2">
             <button
+              v-if="!hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"
               type="button"
               class="inline-flex h-9 items-center gap-1.5 rounded-lg border px-3.5 text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-50"
               :class="isConnected(detailConnector)
@@ -1224,6 +1274,15 @@ function closeAuthModal() {
                 aria-hidden="true"
               />
               {{ primaryActionLabel(detailConnector) }}
+            </button>
+            <button
+              v-if="hasCredential(detailConnector)"
+              type="button"
+              class="inline-flex h-9 items-center rounded-lg border border-danger/30 px-3.5 text-[13px] font-medium text-danger transition-colors hover:bg-danger/10 cursor-pointer disabled:opacity-50"
+              :disabled="!!busy[detailConnector.connectorId]"
+              @click="unbindConnectorById(detailConnector)"
+            >
+              {{ t('settings.connectors.unbind') }}
             </button>
           </div>
         </div>

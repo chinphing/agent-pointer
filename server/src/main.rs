@@ -1066,6 +1066,10 @@ async fn run() -> anyhow::Result<()> {
             post(disable_connector),
         )
         .route(
+            "/api/connectors/:connector_id/unbind",
+            post(unbind_connector),
+        )
+        .route(
             "/api/connectors/:connector_id/authorize",
             post(authorize_connector),
         )
@@ -1846,6 +1850,25 @@ async fn connector_set_enabled_handler(
     })
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("connector task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
+/// 解绑连接器：撤销远端授权、清除本地凭据并禁用。
+async fn unbind_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let cid = connector_id.clone();
+    let view = spawn_blocking_web(&state, move || -> anyhow::Result<_> {
+        core.connector_unbind(&uid, &cid)?;
+        core.connector_view(&uid, &cid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("connector unbind task failed: {e}")))?
     .map_err(ApiError::from)?;
     Ok(Json(view))
 }

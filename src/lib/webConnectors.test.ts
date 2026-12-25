@@ -6,6 +6,7 @@ import {
   rescanConnectors,
   enableConnector,
   disableConnector,
+  unbindConnector,
   authorizeConnector,
   connectorCliStatus,
   connectorCliInstall,
@@ -76,6 +77,11 @@ describe('web connector API', () => {
     await disableConnector('getnote')
     call = lastCall()
     expect(call.url.pathname).toBe('/api/connectors/getnote/disable')
+    expect(call.init?.method).toBe('POST')
+
+    await unbindConnector('a/b')
+    call = lastCall()
+    expect(call.url.pathname).toBe('/api/connectors/a%2Fb/unbind')
     expect(call.init?.method).toBe('POST')
   })
 

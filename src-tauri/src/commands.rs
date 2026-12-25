@@ -2557,6 +2557,24 @@ pub async fn disable_connector(
     set_connector_enabled(state, connector_id, false).await
 }
 
+/// 解绑连接器：撤销远端授权、清除本地凭据并禁用。
+#[tauri::command]
+pub async fn unbind_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        core.connector_unbind(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))?;
+        core.connector_view(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("连接器解绑任务失败: {e}"))?
+}
+
 async fn set_connector_enabled(
     state: State<'_, Arc<AppState>>,
     connector_id: String,

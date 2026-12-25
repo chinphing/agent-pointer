@@ -480,6 +480,11 @@ export async function disableConnector(connectorId: string): Promise<ConnectorVi
   return await invoke<ConnectorView>('disable_connector', { connectorId })
 }
 
+/** 解绑连接器：撤销远端授权并清除本地凭据。 */
+export async function unbindConnector(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('unbind_connector', { connectorId })
+}
+
 export async function authorizeConnector(connectorId: string): Promise<ConnectorAuthorizeStart> {
   return await invoke<ConnectorAuthorizeStart>('authorize_connector', { connectorId })
 }

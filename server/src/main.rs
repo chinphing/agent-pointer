@@ -1042,6 +1042,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/plugins/external-probe", get(probe_external_plugins))
         .route("/api/plugins/import-external", post(import_external_plugin))
         .route("/api/connectors", get(list_connectors))
+        .route("/api/connectors/:connector_id", get(get_connector))
         .route("/api/connectors/rescan", post(rescan_connectors))
         .route("/api/connectors/market", get(list_connector_market))
         .route(
@@ -1702,6 +1703,23 @@ async fn list_connectors(
         .map_err(|e| ApiError(anyhow::anyhow!("connectors task failed: {e}")))?
         .map_err(ApiError::from)?;
     Ok(Json(views))
+}
+
+/// 连接器：单个连接器详情（`GET /api/connectors/:connector_id`）。
+///
+/// 列表只返回元数据；技能名与工具名在打开详情时按需读取。
+async fn get_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let view = spawn_blocking_web(&state, move || core.connector_view(&uid, &connector_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connector detail task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(view))
 }
 
 /// 连接器：重新扫描包目录，返回扫描到的连接器数量（`POST /api/connectors/rescan`）。

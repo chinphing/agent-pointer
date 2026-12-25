@@ -2516,6 +2516,20 @@ pub async fn list_connectors(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// 连接器：单个连接器详情（技能名 / 工具名按需读取）。
+#[tauri::command]
+pub async fn get_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_view(&uid, &connector_id))
+        .await
+        .map_err(|e| format!("连接器详情任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// 连接器：重新扫描包目录，发现运行期间新导入的连接器包，返回扫描到的数量。
 #[tauri::command]
 pub async fn rescan_connectors(state: State<'_, Arc<AppState>>) -> Result<usize, String> {

@@ -920,6 +920,21 @@ pub fn load_token(
     let Some(value) = store.load(connector_id)? else {
         return Ok(None);
     };
+    parse_token_value(value)
+}
+
+/// 从凭据快照读取连接器 OAuth token（列表批量构建用，不重复读凭据文件）。
+pub fn load_token_from_snapshot(
+    snapshot: &crate::connectors::credentials::ConnectorCredentialsSnapshot,
+    connector_id: &str,
+) -> Result<Option<OAuthToken>> {
+    let Some(value) = snapshot.load(connector_id)? else {
+        return Ok(None);
+    };
+    parse_token_value(value)
+}
+
+fn parse_token_value(value: serde_json::Value) -> Result<Option<OAuthToken>> {
     let token: OAuthToken =
         serde_json::from_value(value).context("解析已存 OAuth token 失败")?;
     Ok(Some(token))

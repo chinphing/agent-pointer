@@ -1996,16 +1996,20 @@ impl AppState {
         &self,
         session_user_id: &str,
     ) -> anyhow::Result<Vec<crate::connectors::registry::ConnectorView>> {
-        if let Err(err) = self.ensure_connector_sessions_synced(session_user_id) {
-            log::warn!("connectors: ensure sync for view failed user={session_user_id}: {err:#}");
-        }
         let env = self.connector_user_env(session_user_id)?;
         let store = self.connector_state_store(session_user_id)?;
         let states = store.load();
-        let creds = self.connector_creds_store(session_user_id)?;
+        let creds = self.connector_creds_store(session_user_id)?.snapshot();
         let mut out = Vec::new();
         for pkg in self.connectors.list_for(env.as_ref()) {
-            out.push(self.connector_view_from(session_user_id, env.as_ref(), &pkg, &states, &creds));
+            out.push(self.connector_view_from(
+                session_user_id,
+                env.as_ref(),
+                &pkg,
+                &states,
+                &creds,
+                false,
+            ));
         }
         Ok(out)
     }
@@ -2023,8 +2027,15 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
         let store = self.connector_state_store(session_user_id)?;
         let states = store.load();
-        let creds = self.connector_creds_store(session_user_id)?;
-        Ok(self.connector_view_from(session_user_id, env.as_ref(), &pkg, &states, &creds))
+        let creds = self.connector_creds_store(session_user_id)?.snapshot();
+        Ok(self.connector_view_from(
+            session_user_id,
+            env.as_ref(),
+            &pkg,
+            &states,
+            &creds,
+            true,
+        ))
     }
 
     fn connector_view_from(
@@ -2033,7 +2044,8 @@ impl AppState {
         env: &dyn crate::env::Environment,
         pkg: &crate::connectors::manifest::ConnectorPackage,
         states: &crate::connectors::registry::ConnectorStatesFile,
-        creds: &crate::connectors::credentials::ConnectorCredentialsStore,
+        creds: &crate::connectors::credentials::ConnectorCredentialsSnapshot,
+        with_details: bool,
     ) -> crate::connectors::registry::ConnectorView {
         let active = states
             .states
@@ -2045,10 +2057,6 @@ impl AppState {
             crate::connectors::ConnectorKind::McpServerSide => "server-side",
             _ => "cli",
         };
-        let has_token = crate::connectors::oauth::load_token(creds, &pkg.id)
-            .ok()
-            .flatten()
-            .is_some();
         // server-side 连接器只在存在 HTTP MCP 端点时走 OAuth 授权（端点可能 401 发现，
         // 如 qcc-company / fbs-connector）；没有 HTTP 端点的保持 `enabled`。
         let has_http_mcp = pkg.mcp_servers().into_iter().any(|(_, s)| {
@@ -2067,6 +2075,12 @@ impl AppState {
             && (pkg.kind == crate::connectors::ConnectorKind::McpOAuth
                 || (pkg.kind == crate::connectors::ConnectorKind::McpServerSide
                     && has_http_mcp));
+        // 只有需要 OAuth 的连接器才读 token；其余连接器不碰凭据快照。
+        let has_token = needs_oauth
+            && crate::connectors::oauth::load_token_from_snapshot(creds, &pkg.id)
+                .ok()
+                .flatten()
+                .is_some();
         // OAuth 已拿到 token 即视为 authorized，不因尚未启用而被 `disabled` 覆盖
         // （前端据此区分「未连接」与「已授权但未启用」）。
         let status = if needs_oauth && has_token {
@@ -2086,7 +2100,8 @@ impl AppState {
             auth_mode: auth_mode.to_string(),
             enabled: active,
             status: status.to_string(),
-            skills: {
+            // 列表只返回元数据；技能 / 工具名只在详情里按需读取。
+            skills: if with_details {
                 let override_io = self
                     .connectors
                     .packages_dir()
@@ -2094,10 +2109,15 @@ impl AppState {
                 let pkg_io: &dyn crate::env::Environment =
                     override_io.as_deref().unwrap_or(env);
                 crate::connectors::registry::connector_skill_ids(pkg_io, pkg)
+            } else {
+                Vec::new()
             },
-            tools: self
-                .tools
-                .connector_tool_names_for_connector(session_user_id, &pkg.id),
+            tools: if with_details {
+                self.tools
+                    .connector_tool_names_for_connector(session_user_id, &pkg.id)
+            } else {
+                Vec::new()
+            },
             avatar: crate::connectors::registry::connector_avatar_path(&pkg.dir)
                 .map(|p| p.to_string_lossy().into_owned()),
         }
@@ -7452,7 +7472,9 @@ mod connector_tests {
         assert!(!views[0].enabled);
         assert_eq!(views[0].status, "disabled");
         assert_eq!(views[0].auth_mode, "oauth");
-        assert_eq!(views[0].skills, vec!["demo-skill".to_string()]);
+        assert!(views[0].skills.is_empty(), "列表只返回元数据，不带技能名");
+        let detail = state.connector_view(uid, "demo-oauth").unwrap();
+        assert_eq!(detail.skills, vec!["demo-skill".to_string()]);
 
         state
             .connector_set_enabled(uid, "demo-oauth", true)
@@ -8300,8 +8322,10 @@ mod connector_tests {
         assert_eq!(admin.kind, "mcp-stdio-cli");
         assert_eq!(admin.auth_mode, "cli");
         assert_eq!(admin.status, "disabled");
-        assert_eq!(admin.skills, vec!["pointer-admin".to_string()]);
+        assert!(admin.skills.is_empty(), "列表只返回元数据，不带技能名");
         assert!(admin.tools.is_empty());
+        let admin_detail = state.connector_view(LOCAL_USER_ID, "pointer-admin").unwrap();
+        assert_eq!(admin_detail.skills, vec!["pointer-admin".to_string()]);
 
         // 启用：技能加载；CLI 未登录 → 不装配 MCP 工具。
         state

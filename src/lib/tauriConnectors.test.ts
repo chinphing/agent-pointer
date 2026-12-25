@@ -27,6 +27,7 @@ import {
   enableConnector,
   importConnectorLocal,
   installConnectorFromMarket,
+  getConnector,
   listConnectorMarket,
   listConnectors,
   refreshOrgCatalog,
@@ -43,6 +44,11 @@ describe('tauri connector commands', () => {
     hoisted.invoke.mockResolvedValue([])
     await expect(listConnectors()).resolves.toEqual([])
     expect(hoisted.invoke).toHaveBeenCalledWith('list_connectors')
+  })
+
+  it('getConnector invokes get_connector with connectorId', async () => {
+    await getConnector('getnote')
+    expect(hoisted.invoke).toHaveBeenCalledWith('get_connector', { connectorId: 'getnote' })
   })
 
   it('rescanConnectors invokes rescan_connectors and returns the scanned count', async () => {

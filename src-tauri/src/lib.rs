@@ -612,6 +612,7 @@ pub fn run() {
             commands::reload_mcp_servers,
             commands::restart_mcp_server,
             commands::list_connectors,
+            commands::get_connector,
             commands::rescan_connectors,
             commands::enable_connector,
             commands::disable_connector,

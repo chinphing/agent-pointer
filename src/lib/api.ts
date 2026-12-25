@@ -337,6 +337,8 @@ export interface RuntimeApi {
   reloadMcpServers(): Promise<import('../types/mcp').GlobalMcpView>
   restartMcpServer(): Promise<import('../types/mcp').GlobalMcpView>
   listConnectors(): Promise<import('../types/connector').ConnectorView[]>
+  /** 单个连接器详情（技能名 / 工具名按需读取）。 */
+  getConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
   /** 重新扫描连接器包目录，返回扫描到的数量。 */
   rescanConnectors(): Promise<number>
   enableConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
@@ -521,6 +523,7 @@ export const saveMcpServers = api.saveMcpServers
 export const reloadMcpServers = api.reloadMcpServers
 export const restartMcpServer = api.restartMcpServer
 export const listConnectors = api.listConnectors
+export const getConnector = api.getConnector
 export const rescanConnectors = api.rescanConnectors
 export const enableConnector = api.enableConnector
 export const disableConnector = api.disableConnector

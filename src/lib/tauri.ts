@@ -462,6 +462,11 @@ export async function listConnectors(): Promise<ConnectorView[]> {
   return await invoke<ConnectorView[]>('list_connectors')
 }
 
+/** 单个连接器详情：列表只返回元数据，技能名 / 工具名打开详情时按需读取。 */
+export async function getConnector(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('get_connector', { connectorId })
+}
+
 /** 重新扫描连接器包目录：运行中新导入的包重扫后才会出现在列表里。返回扫描到的数量。 */
 export async function rescanConnectors(): Promise<number> {
   return await invoke<number>('rescan_connectors')

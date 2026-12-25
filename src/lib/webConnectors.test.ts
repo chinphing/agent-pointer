@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   listConnectors,
+  getConnector,
   rescanConnectors,
   enableConnector,
   disableConnector,
@@ -45,6 +46,13 @@ describe('web connector API', () => {
     await listConnectors()
     const { url, init } = lastCall()
     expect(url.pathname).toBe('/api/connectors')
+    expect((init?.method ?? 'GET').toUpperCase()).toBe('GET')
+  })
+
+  it('loads a connector detail from GET /api/connectors/:id', async () => {
+    await getConnector('a/b')
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/connectors/a%2Fb')
     expect((init?.method ?? 'GET').toUpperCase()).toBe('GET')
   })
 

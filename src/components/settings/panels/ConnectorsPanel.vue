@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { LoaderCircle, Plus, X } from 'lucide-vue-next'
 import PanelHeader from '../PanelHeader.vue'
@@ -11,6 +11,7 @@ import { isTauriRuntime } from '../../../lib/runtime'
 import { connectorAvatarSrc } from '../../../lib/summonAvatars'
 import {
   listConnectors,
+  getConnector,
   rescanConnectors,
   enableConnector,
   disableConnector,
@@ -39,6 +40,8 @@ const POLL_INTERVAL_MS = 2000
 const OAUTH_WAIT_MS = 180_000
 /** CLI 安装 / 登录后台任务的轮询上限（与后端 300s 超时对齐）。 */
 const CLI_WAIT_MS = 300_000
+/** 连接器列表首屏 / 每次增量渲染数量。 */
+const PAGE_SIZE = 20
 
 const connectors = ref<ConnectorView[]>([])
 const loading = ref(false)
@@ -46,8 +49,14 @@ const message = ref('')
 const error = ref('')
 const q = ref('')
 const statusFilter = ref<'all' | 'connected' | 'disconnected'>('all')
+/** 当前已渲染的连接器数量（首屏 20，滚动到底或点「加载更多」每次 +20）。 */
+const visibleCount = ref(PAGE_SIZE)
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let loadMoreObserver: IntersectionObserver | null = null
 /** 详情弹窗中的连接器 id。 */
 const detailId = ref('')
+/** 详情接口返回的技能名 / 工具名（列表只带元数据，打开详情时按需加载）。 */
+const detailView = ref<ConnectorView | null>(null)
 /** CLI 设备码授权弹窗中的连接器 id。 */
 const authModalId = ref('')
 
@@ -110,6 +119,8 @@ function schedule(key: string, gen: number, fn: () => void | Promise<void>) {
 
 onUnmounted(() => {
   cancelAllPolls()
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
 })
 
 const KIND_LABEL = computed<Record<string, string>>(() => ({
@@ -204,27 +215,49 @@ async function reloadConnectors() {
   }
 }
 
-/** 只刷新本地连接器：重扫包目录 + 拉取本地列表。 */
-async function refreshLocal() {
+/** 只为已启用的 CLI 连接器拉取状态：未启用的一定是「未连接」，详情/点击连接时再按需查询。 */
+function fetchEnabledCliStatuses(list: ConnectorView[], options: { onlyMissing?: boolean } = {}) {
+  for (const c of list) {
+    if (!isCli(c) || !c.enabled) continue
+    if (options.onlyMissing && cliStatuses[c.connectorId]) continue
+    void fetchCliStatus(c.connectorId, true)
+  }
+}
+
+/** 只刷新本地连接器；默认先重扫包目录，再拉取列表。 */
+async function refreshLocal(options: { rescanFirst?: boolean } = {}) {
+  const { rescanFirst = true } = options
   loading.value = true
   error.value = ''
   try {
-    try {
-      // 先重扫包目录：运行期间新导入的连接器包需要重扫后才会进入缓存。
-      await rescanConnectors()
-    } catch (e) {
-      // 重扫失败不阻断列表刷新，仍尝试拉取当前缓存列表并保留错误提示。
-      error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
+    if (rescanFirst) {
+      try {
+        // 先重扫包目录：运行期间新导入的连接器包需要重扫后才会进入缓存。
+        await rescanConnectors()
+      } catch (e) {
+        // 重扫失败不阻断列表刷新，仍尝试拉取当前缓存列表并保留错误提示。
+        error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
+      }
     }
     connectors.value = await listConnectors()
-    for (const c of connectors.value) {
-      if (isCli(c)) void fetchCliStatus(c.connectorId, true)
-    }
+    fetchEnabledCliStatuses(connectors.value)
   } catch (e) {
     connectors.value = []
     error.value = t('settings.connectors.loadFailed', { error: errText(e) })
   } finally {
     loading.value = false
+  }
+}
+
+/** 首屏先用缓存列表；包目录重扫放到后台，避免打开设置页时被全量扫描阻塞。 */
+async function rescanLocalInBackground() {
+  try {
+    const count = await rescanConnectors()
+    if (count === connectors.value.length) return
+    await reloadConnectors()
+    fetchEnabledCliStatuses(connectors.value, { onlyMissing: true })
+  } catch (e) {
+    error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
   }
 }
 
@@ -241,9 +274,12 @@ async function loadMarketCatalog() {
   }
 }
 
-/** 打开连接器设置页时并行拉取本地连接器与市场目录。 */
+/** 打开连接器设置页时并行拉取本地连接器与市场目录；重扫包目录在首屏之后后台执行。 */
 async function refresh() {
-  await Promise.all([refreshLocal(), loadMarketCatalog()])
+  const local = refreshLocal({ rescanFirst: false })
+  const market = loadMarketCatalog()
+  void local.then(() => rescanLocalInBackground())
+  await Promise.all([local, market])
 }
 
 onMounted(() => {
@@ -775,9 +811,45 @@ const filteredConnectors = computed(() => {
   })
 })
 
-const detailConnector = computed(
-  () => allConnectors.value.find(c => c.connectorId === detailId.value) ?? null
-)
+/** 实际渲染的卡片：首屏 20 个，避免一次挂载几百张卡片。 */
+const displayedConnectors = computed(() => filteredConnectors.value.slice(0, visibleCount.value))
+const hasMoreConnectors = computed(() => visibleCount.value < filteredConnectors.value.length)
+
+function loadMoreConnectors() {
+  if (!hasMoreConnectors.value) return
+  visibleCount.value += PAGE_SIZE
+}
+
+// 搜索或切换分类后回到首屏 20 个。
+watch([q, statusFilter], () => {
+  visibleCount.value = PAGE_SIZE
+})
+
+function observeLoadMoreSentinel(el: HTMLElement | null) {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+  if (!el || typeof IntersectionObserver === 'undefined') return
+  loadMoreObserver = new IntersectionObserver(
+    entries => {
+      if (entries.some(e => e.isIntersecting)) loadMoreConnectors()
+    },
+    { rootMargin: '200px' }
+  )
+  loadMoreObserver.observe(el)
+}
+
+watch(loadMoreSentinel, observeLoadMoreSentinel)
+
+const detailConnector = computed(() => {
+  const base = allConnectors.value.find(c => c.connectorId === detailId.value) ?? null
+  if (!base) return null
+  if (isMarketOnly(base)) return base
+  const loaded = detailView.value
+  if (loaded && loaded.connectorId === base.connectorId) {
+    return { ...base, skills: loaded.skills, tools: loaded.tools }
+  }
+  return base
+})
 
 const authConnector = computed(
   () => connectors.value.find(c => c.connectorId === authModalId.value) ?? null
@@ -823,7 +895,7 @@ function cardActionClass(c: ConnectorView): string {
     return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647] cursor-default'
   }
   if (key === 'connect') {
-    return 'border-transparent bg-[#1677FF] text-white hover:opacity-90 cursor-pointer'
+    return 'border-border bg-card text-foreground hover:bg-hover cursor-pointer'
   }
   return 'border-border bg-card text-foreground hover:bg-hover cursor-pointer'
 }
@@ -863,12 +935,25 @@ function onPrimaryAction(c: ConnectorView) {
 
 function openDetail(c: ConnectorView) {
   detailId.value = c.connectorId
+  detailView.value = null
+  // 列表只返回元数据；详情里的技能名 / 工具名按需读取。
+  if (!isMarketOnly(c)) {
+    const id = c.connectorId
+    void getConnector(id)
+      .then(full => {
+        if (detailId.value === id) detailView.value = full
+      })
+      .catch(() => {
+        /* 详情加载失败时仍展示列表元数据，不阻断弹窗 */
+      })
+  }
   // CLI 连接器进入详情时静默刷新一次状态，避免展示过期状态。
   if (isCli(c)) void fetchCliStatus(c.connectorId, true)
 }
 
 function closeDetail() {
   detailId.value = ''
+  detailView.value = null
 }
 
 function closeAuthModal() {
@@ -932,7 +1017,7 @@ function closeAuthModal() {
 
     <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
       <div
-        v-for="c in filteredConnectors"
+        v-for="c in displayedConnectors"
         :key="c.connectorId"
         :data-connector-card="c.connectorId"
         role="button"
@@ -979,9 +1064,6 @@ function closeAuthModal() {
           <span class="inline-flex h-5 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]">
             {{ connectorTypeLabel(c) }}
           </span>
-          <span v-if="c.skills.length || c.tools.length" class="text-[11.5px] text-muted">
-            {{ t('settings.connectors.capabilities', { skills: c.skills.length, tools: c.tools.length }) }}
-          </span>
         </div>
         <p v-if="isCli(c)" class="mt-2 text-[11px]" :class="cliStatusClass(c)">
           {{ cliStatusText(c) }}
@@ -1000,6 +1082,20 @@ function closeAuthModal() {
         </span>
         <span class="text-[14px] font-semibold text-foreground">{{ t('settings.connectors.addCustomConnector') }}</span>
         <span class="text-[12px] text-muted">{{ t('settings.connectors.addCustomConnectorHint') }}</span>
+      </button>
+    </div>
+
+    <div
+      v-if="hasMoreConnectors"
+      ref="loadMoreSentinel"
+      class="flex justify-center"
+    >
+      <button
+        type="button"
+        class="rounded-xl border border-border bg-card px-4 py-2 text-[12px] text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
+        @click="loadMoreConnectors"
+      >
+        {{ t('shell.loadMore') }}
       </button>
     </div>
 

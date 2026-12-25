@@ -19,6 +19,7 @@ describe('ConnectorsPanel wiring', () => {
   it('covers list, enable/disable, OAuth authorize and CLI actions', () => {
     for (const fn of [
       'listConnectors',
+      'getConnector',
       'enableConnector',
       'disableConnector',
       'authorizeConnector',
@@ -123,7 +124,7 @@ describe('ConnectorsPanel wiring', () => {
 
   it('rescans connector packages before refreshing the local list', () => {
     expect(panel).toContain('rescanConnectors')
-    const start = panel.indexOf('async function refreshLocal()')
+    const start = panel.indexOf('async function refreshLocal(')
     expect(start).toBeGreaterThanOrEqual(0)
     const body = panel.slice(start, panel.indexOf('async function loadMarketCatalog', start))
     const rescanIdx = body.indexOf('await rescanConnectors()')
@@ -137,10 +138,24 @@ describe('ConnectorsPanel wiring', () => {
     const start = panel.indexOf('async function refresh()')
     expect(start).toBeGreaterThanOrEqual(0)
     const body = panel.slice(start, panel.indexOf('onMounted', start))
-    expect(body).toContain('Promise.all([refreshLocal(), loadMarketCatalog()])')
+    expect(body).toContain('refreshLocal({ rescanFirst: false })')
+    expect(body).toContain('loadMarketCatalog()')
+    expect(body).toContain('Promise.all([local, market])')
+    // 重扫包目录不阻塞首屏，列表加载完成后再后台执行。
+    expect(body).toContain('rescanLocalInBackground()')
 
     const mount = panel.slice(panel.indexOf('onMounted('), panel.indexOf('function applyCliStatus'))
     expect(mount).toContain('void refresh()')
+  })
+
+  it('only fetches CLI status for enabled connectors on initial load', () => {
+    const start = panel.indexOf('function fetchEnabledCliStatuses')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function refreshLocal', start))
+    expect(body).toContain('if (!isCli(c) || !c.enabled) continue')
+    expect(body).toContain('fetchCliStatus(c.connectorId, true)')
+    // 未启用的 CLI 连接器在打开详情或点击连接时按需查询，不在首屏批量起进程。
+    expect(panel).toContain("if (isCli(c)) void fetchCliStatus(c.connectorId, true)")
   })
 
   it('removes the header refresh button', () => {
@@ -150,6 +165,17 @@ describe('ConnectorsPanel wiring', () => {
     const header = panel.slice(headerStart, panel.indexOf('</PanelHeader>', headerStart))
     expect(header).not.toContain('@click="refresh"')
     expect(header).toContain('@click="openCustomModal"')
+  })
+
+  it('renders connector cards in pages of 20 and loads more on scroll or click', () => {
+    expect(panel).toContain('const PAGE_SIZE = 20')
+    expect(panel).toContain('v-for="c in displayedConnectors"')
+    expect(panel).toContain('filteredConnectors.value.slice(0, visibleCount.value)')
+    expect(panel).toContain('visibleCount.value += PAGE_SIZE')
+    expect(panel).toContain('watch([q, statusFilter]')
+    expect(panel).toContain('ref="loadMoreSentinel"')
+    expect(panel).toContain('@click="loadMoreConnectors"')
+    expect(panel).toContain('t(\'shell.loadMore\')')
   })
 
   it('merges not-yet-installed market connectors into the main list', () => {
@@ -403,6 +429,14 @@ describe('ConnectorsPanel wiring', () => {
     expect(start).toBeGreaterThanOrEqual(0)
     const body = panel.slice(start, panel.indexOf('function closeDetail', start))
     expect(body).toContain('if (isCli(c)) void fetchCliStatus(c.connectorId, true)')
+  })
+
+  it('loads connector skills and tools on demand when opening detail', () => {
+    const start = panel.indexOf('function openDetail')
+    const body = panel.slice(start, panel.indexOf('function closeDetail', start))
+    expect(body).toContain('void getConnector(id)')
+    expect(panel).toContain('const detailView = ref<ConnectorView | null>(null)')
+    expect(panel).toContain('skills: loaded.skills, tools: loaded.tools')
   })
 
   it('renders connector avatars in list, detail and auth modal through connectorAvatarSrc', () => {

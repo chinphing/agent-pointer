@@ -254,6 +254,10 @@ describe('SkillsPanel 来源页签计数', () => {
     expect(tabCount(host, '用户')).toBe('0')
     expect(tabCount(host, '系统')).toBe('0')
     expect(tabCount(host, '外部')).toBe('0')
+    // 企业页签 = 已安装 1 + 可启用 2；分区标题标明「可启用」并单独给出已启用数。
+    expect(host.textContent ?? '').toContain('企业提供 · 可启用')
+    expect(host.textContent ?? '').toContain('已启用 1')
+    expect(host.textContent ?? '').toContain('出现在下方列表')
   })
 
   it('企业可启用技能卡片不显示安装包体积', async () => {
@@ -265,8 +269,9 @@ describe('SkillsPanel 来源页签计数', () => {
     const desc = [...host.querySelectorAll('p')].find(p =>
       (p.textContent ?? '').includes('alpha 描述')
     )
-    const card = desc?.closest('.rounded-2xl')
+    const card = desc?.closest('[data-available-skill-card]')
     expect(card).toBeTruthy()
+    expect(card!.className).toContain('rounded-xl')
     expect(card!.textContent ?? '').not.toMatch(/\d+(\.\d+)?\s*(KB|MB)/)
   })
 })

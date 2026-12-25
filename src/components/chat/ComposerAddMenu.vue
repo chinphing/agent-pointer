@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Cable, Check, ChevronRight, Paperclip, Search, Sparkles, UserRound, Zap } from 'lucide-vue-next'
+import { Cable, Check, ChevronRight, Loader2, Paperclip, Search, Sparkles, UserRound, Zap } from 'lucide-vue-next'
 import PanelGlyph from '../settings/PanelGlyph.vue'
 import {
   SUMMON_PAGE_SIZE,
@@ -340,6 +340,7 @@ function isSelected(entry: SummonEntry): boolean {
 }
 
 function selectEntry(entry: SummonEntry) {
+  if (entry.pending) return
   if (entry.kind === 'expert') emit('selectExpert', entry.id)
   else emit('selectSkill', entry.id)
 }
@@ -491,7 +492,11 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             :key="`recent-${entry.kind}-${entry.id}`"
             type="button"
             class="composer-dropdown-item gap-2 px-2 py-1.5 text-[13px]"
-            :class="isSelected(entry) ? 'composer-dropdown-item-active' : ''"
+            :class="[
+              isSelected(entry) ? 'composer-dropdown-item-active' : '',
+              entry.pending ? 'cursor-wait opacity-60' : ''
+            ]"
+            :disabled="entry.pending"
             :role="entry.kind === 'expert' ? 'menuitemradio' : 'menuitemcheckbox'"
             :aria-checked="isSelected(entry)"
             :title="entry.description || entry.name"
@@ -521,6 +526,13 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
               {{ skillAvatarInitial(entry.name) }}
             </span>
             <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
+            <span
+              v-if="entry.pending"
+              class="flex shrink-0 items-center gap-1 whitespace-nowrap text-[10.5px] text-muted"
+            >
+              <Loader2 class="h-3 w-3 animate-spin" aria-hidden="true" />
+              {{ t('chat.addMenuDownloading') }}
+            </span>
             <span class="shrink-0 whitespace-nowrap text-[10.5px] text-muted">
               {{ kindLabel(entry) }} · {{ lastUsedLabel(entry) }}
             </span>
@@ -682,7 +694,11 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           :key="`${entry.kind}-${entry.id}`"
           type="button"
           class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
-          :class="isSelected(entry) ? 'composer-dropdown-item-active' : ''"
+          :class="[
+            isSelected(entry) ? 'composer-dropdown-item-active' : '',
+            entry.pending ? 'cursor-wait opacity-60' : ''
+          ]"
+          :disabled="entry.pending"
           :role="entry.kind === 'expert' ? 'menuitemradio' : 'menuitemcheckbox'"
           :aria-checked="isSelected(entry)"
           :title="entry.description || entry.name"
@@ -712,6 +728,13 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             {{ skillAvatarInitial(entry.name) }}
           </span>
           <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
+          <span
+            v-if="entry.pending"
+            class="flex shrink-0 items-center gap-1 whitespace-nowrap text-[10.5px] text-muted"
+          >
+            <Loader2 class="h-3 w-3 animate-spin" aria-hidden="true" />
+            {{ t('chat.addMenuDownloading') }}
+          </span>
           <Check v-if="isSelected(entry)" class="h-3.5 w-3.5 shrink-0 text-muted" />
         </button>
 

@@ -237,6 +237,19 @@ describe('composer add menu', () => {
     expect(menu).not.toContain('h-7 w-7')
   })
 
+  it('lists uninstalled platform skills and experts in the add menu and enables them on click', () => {
+    expect(composer).toContain('summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)')
+    expect(composer).toContain('summonExpertsFromOrgPlugins(orgExpertPlugins.value')
+    expect(composer).toContain('listOrgPlugins()')
+    expect(composer).toContain('enableAvailableAndWait(selectedWorkerId.value')
+    expect(composer).toContain('installOrgPlugin(org.slug)')
+    expect(composer).toContain('orgPluginAvatarPath(item.slug)')
+    expect(menu).not.toContain("t('chat.addMenuNotEnabled')")
+    expect(menu).not.toContain('entry.needsEnable')
+    expect(menu).toContain("t('chat.addMenuDownloading')")
+    expect(menu).toContain(':disabled="entry.pending"')
+  })
+
   it('preheats the expert catalog once login is ready and dedupes concurrent loads', () => {
     // 预热：登录态就绪即开始加载专家目录，首次打开加号菜单即可显示专家最近记录
     expect(composer).toContain('watch(\n  needsPlatformLogin,')

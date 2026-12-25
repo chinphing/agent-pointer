@@ -134,13 +134,16 @@ function skillEnabled(skillId: string): boolean {
   return skills.enabledIdsForAgent(currentAgentId.value).includes(skillId)
 }
 
+/** 本地已安装的企业技能数（下方列表）；企业页签总数 = 已安装 + 可启用。 */
+const installedOrgCount = computed(
+  () => visibleSkills.value.filter(s => skillSource(s).kind === 'org').length
+)
+
 /** 企业「可启用」（目录里还没下载）的技能只在「全部 / 企业」页签下渲染，计数与渲染保持一致。 */
 function sourceCount(id: string): number {
   const availableCount = skills.available.length
   if (id === 'all') return visibleSkills.value.length + availableCount
-  if (id === 'org') {
-    return visibleSkills.value.filter(s => skillSource(s).kind === 'org').length + availableCount
-  }
+  if (id === 'org') return installedOrgCount.value + availableCount
   return visibleSkills.value.filter(s => skillSource(s).kind === id).length
 }
 
@@ -316,10 +319,16 @@ async function onImportFile(event: Event) {
     <!-- 企业目录里还没下载的技能：下载即启用（已下载的在下方列表里）。 -->
     <div v-if="filteredAvailable.length" class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <h3 class="text-[13px] font-medium text-muted">{{ t('skills.availableTitle') }}</h3>
           <span class="rounded-md bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent tabular-nums">
             {{ filteredAvailable.length }}
+          </span>
+          <span
+            v-if="installedOrgCount"
+            class="text-[11px] text-muted tabular-nums"
+          >
+            {{ t('skills.availableInstalled', { count: installedOrgCount }) }}
           </span>
         </div>
         <p class="text-[12px] text-muted">{{ t('skills.availableHint') }}</p>
@@ -328,16 +337,20 @@ async function onImportFile(event: Event) {
         <div
           v-for="item in filteredAvailable"
           :key="item.id"
-          class="flex items-start justify-between gap-3 rounded-2xl border border-border bg-card p-4"
+          :data-available-skill-card="item.id"
+          class="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:bg-hover/40"
         >
-          <div class="flex min-w-0 items-start gap-3">
-            <PanelGlyph :name="item.name" :seed="item.id" size="md" :src="orgSkillAvatarSrc(item)" />
-            <div class="min-w-0">
-              <p class="truncate text-[15px] font-semibold text-foreground">{{ item.name }}</p>
-              <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">
-                {{ item.description || item.slug }}
-              </p>
-            </div>
+          <PanelGlyph :name="item.name" :seed="item.id" size="sm" :src="orgSkillAvatarSrc(item)" />
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="item.name">
+              {{ item.name }}
+            </p>
+            <p
+              class="mt-0.5 truncate text-[11.5px] leading-4 text-muted"
+              :title="item.description || item.slug"
+            >
+              {{ item.description || item.slug }}
+            </p>
           </div>
           <button
             type="button"

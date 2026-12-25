@@ -9,8 +9,8 @@
  * - Usage timestamps live in localStorage (per kind + id).
  */
 
-import type { SessionSummons, SkillDef } from '../types/chat'
-import type { PluginTag, PluginView } from '../types/plugin'
+import type { AvailableOrgSkill, SessionSummons, SkillDef } from '../types/chat'
+import type { OrgPluginView, PluginTag, PluginView } from '../types/plugin'
 
 export type SummonItemKind = 'skill' | 'expert'
 
@@ -27,6 +27,12 @@ export interface SummonItem {
   quickPrompts?: readonly PluginTag[]
   /** 专家召唤时默认填入输入框的示例。 */
   defaultInitPrompt?: PluginTag | null
+  /** 平台目录里尚未启用的条目：选中后需要先启用/下载。 */
+  needsEnable?: boolean
+  /** 正在启用/下载（菜单里显示 loading 并禁止重复点击）。 */
+  pending?: boolean
+  /** 平台专家（未安装插件）的 slug，用于安装后回查。 */
+  orgSlug?: string
 }
 
 export interface SummonEntry extends SummonItem {
@@ -210,9 +216,12 @@ export function nextSummonVisibleCount(
   return safe + Math.max(1, Math.floor(pageSize))
 }
 
-export function summonSkillsFromCatalog(skills: readonly SkillDef[]): SummonItem[] {
+export function summonSkillsFromCatalog(
+  skills: readonly SkillDef[],
+  available: readonly AvailableOrgSkill[] = []
+): SummonItem[] {
   // 专家自带技能随专家召唤加载，不并入常规技能目录。
-  return skills
+  const local = skills
     .filter(skill => !skill.pluginId)
     .map(skill => ({
       id: skill.id,
@@ -220,6 +229,37 @@ export function summonSkillsFromCatalog(skills: readonly SkillDef[]): SummonItem
       description: skill.description,
       tags: skill.tags
     }))
+  const seen = new Set(local.map(item => item.id))
+  // 平台目录里还没下载的技能也直接进加号菜单；选中时再触发启用/下载。
+  const remote = available
+    .filter(item => !seen.has(item.id))
+    .map(item => ({
+      id: item.id,
+      name: item.name || item.id,
+      description: item.description,
+      needsEnable: true
+    }))
+  return [...local, ...remote]
+}
+
+/** 平台目录里还没安装的企业专家插件：选中时先安装，再召唤。 */
+export function summonExpertsFromOrgPlugins(
+  plugins: readonly OrgPluginView[],
+  pendingSlugs: ReadonlySet<string> = new Set()
+): SummonItem[] {
+  return plugins
+    .filter(plugin => !plugin.installed)
+    .map(plugin => {
+      const id = (plugin.pluginId ?? '').trim() || plugin.slug
+      return {
+        id,
+        name: plugin.name || plugin.slug,
+        description: plugin.description ?? '',
+        needsEnable: true,
+        pending: pendingSlugs.has(plugin.slug),
+        orgSlug: plugin.slug
+      }
+    })
 }
 
 /** Expert plugins appear even when not globally enabled (`isEnabled` ignored). */

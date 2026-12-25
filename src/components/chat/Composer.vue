@@ -14,7 +14,7 @@ import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
 import { hasAnyProviderKey } from '../../lib/providerKeys'
 import { useAgentsCatalog } from '../../composables/useAgentUi'
 import type { AgentDef, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
-import type { PluginView } from '../../types/plugin'
+import type { OrgPluginView, PluginView } from '../../types/plugin'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
 import {
   authorizeConnector,
@@ -30,6 +30,9 @@ import {
   listConnectors,
   installConnectorFromMarket,
   listPlugins,
+  listOrgPlugins,
+  installOrgPlugin,
+  orgPluginAvatarPath,
   saveChatAttachment,
   setComputerConversationMonitor,
   setConversationSummons,
@@ -127,6 +130,7 @@ import {
   normalizeSummonSelection,
   readSummonUsage,
   recordSummonUsage,
+  summonExpertsFromOrgPlugins,
   summonExpertsFromPlugins,
   summonSkillsFromCatalog,
   toSessionSummons,
@@ -471,6 +475,13 @@ const showAddMenu = ref(false)
 const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
 const addMenuUsage = ref<SummonUsage>(readSummonUsage())
 const expertPlugins = ref<PluginView[]>([])
+/** 平台目录里还没安装的企业专家插件。 */
+const orgExpertPlugins = ref<OrgPluginView[]>([])
+/** 企业专家插件头像本地缓存（slug → 本地路径）。 */
+const orgExpertAvatars = ref<Record<string, string>>({})
+const orgExpertAvatarPending = new Set<string>()
+/** 正在安装的企业专家 slug（加号菜单显示 loading）。 */
+const orgExpertInstallingSlug = ref<string | null>(null)
 const expertsLoaded = ref(false)
 const connectors = ref<ConnectorView[]>([])
 /** 本地已安装连接器（合并市场目录前的原始列表）。 */
@@ -556,12 +567,30 @@ onUnmounted(() => {
   slashThemeObserver = null
 })
 
-const summonSkillCatalog = computed(() => summonSkillsFromCatalog(skillsStore.skills))
-const summonExpertCatalog = computed(() => summonExpertsFromPlugins(expertPlugins.value))
+const summonSkillCatalog = computed(() => {
+  const items = summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)
+  return items.map(item =>
+    item.needsEnable ? { ...item, pending: skillsStore.isDownloading(item.id) } : item
+  )
+})
+const summonExpertCatalog = computed(() => {
+  const local = summonExpertsFromPlugins(expertPlugins.value)
+  const pending = new Set<string>()
+  if (orgExpertInstallingSlug.value) pending.add(orgExpertInstallingSlug.value)
+  const remote = summonExpertsFromOrgPlugins(orgExpertPlugins.value, pending).map(item => ({
+    ...item,
+    avatar: item.orgSlug ? orgExpertAvatars.value[item.orgSlug] : item.avatar
+  }))
+  const seen = new Set(local.map(item => item.id))
+  return [...local, ...remote.filter(item => !seen.has(item.id))]
+})
 const summonChipSkills = computed(() =>
   summonSkillIds.value.map(id => ({
     id,
-    name: skillsStore.skills.find(s => s.id === id)?.name || id
+    name:
+      skillsStore.skills.find(s => s.id === id)?.name ||
+      skillsStore.available.find(item => item.id === id)?.name ||
+      id
   }))
 )
 const summonExpertChip = computed(() => {
@@ -576,13 +605,41 @@ const hasSummonChips = computed(
 
 let expertsLoadPromise: Promise<void> | null = null
 
+async function resolveOrgExpertAvatar(item: OrgPluginView) {
+  if (!isTauriRuntime() || !(item.avatarUrl ?? '').trim()) return
+  if (orgExpertAvatars.value[item.slug] || orgExpertAvatarPending.has(item.slug)) return
+  orgExpertAvatarPending.add(item.slug)
+  try {
+    const path = await orgPluginAvatarPath(item.slug)
+    if (path) orgExpertAvatars.value = { ...orgExpertAvatars.value, [item.slug]: path }
+  } catch {
+    // 失败回退 Sparkles，下次打开面板再试。
+  } finally {
+    orgExpertAvatarPending.delete(item.slug)
+  }
+}
+
+watch(
+  orgExpertPlugins,
+  items => {
+    orgExpertAvatars.value = {}
+    for (const item of items) void resolveOrgExpertAvatar(item)
+  },
+  { immediate: true }
+)
+
 function ensureExpertsLoaded(): Promise<void> {
   if (expertsLoaded.value) return Promise.resolve()
   // 预热与打开菜单可能同时触发：复用在途请求，避免重复打 /api/plugins。
   if (expertsLoadPromise) return expertsLoadPromise
   expertsLoadPromise = (async () => {
     try {
-      expertPlugins.value = await listPlugins()
+      const [local, org] = await Promise.all([
+        listPlugins(),
+        listOrgPlugins().catch(() => [] as OrgPluginView[])
+      ])
+      expertPlugins.value = local
+      orgExpertPlugins.value = org.filter(p => !p.installed)
       // 只在成功时置位：失败（如登录前的 401）后下次仍可重试。
       expertsLoaded.value = true
     } catch (e) {
@@ -766,16 +823,34 @@ function addSummonSkill(id: string) {
   void persistSummons()
 }
 
-function selectSummonSkill(id: string) {
-  const next = summonSkillIds.value.includes(id)
-    ? summonSkillIds.value.filter(x => x !== id)
-    : [...summonSkillIds.value, id]
-  summonSkillIds.value = normalizeSummonSelection({
-    expertId: summonExpertId.value,
-    skillIds: next
-  }).skillIds
-  addMenuUsage.value = recordSummonUsage('skill', id)
-  void persistSummons()
+async function selectSummonSkill(id: string) {
+  if (summonSkillIds.value.includes(id)) {
+    summonSkillIds.value = normalizeSummonSelection({
+      expertId: summonExpertId.value,
+      skillIds: summonSkillIds.value.filter(x => x !== id)
+    }).skillIds
+    addMenuUsage.value = recordSummonUsage('skill', id)
+    void persistSummons()
+    showAddMenu.value = false
+    return
+  }
+  const available = skillsStore.available.find(item => item.id === id)
+  if (available) {
+    try {
+      const resolved = await skillsStore.enableAvailableAndWait(selectedWorkerId.value, available)
+      if (!resolved) {
+        console.error('[composer] platform skill download timed out', id)
+        return
+      }
+      addSummonSkill(resolved)
+    } catch (e) {
+      console.error('[composer] enable platform skill failed', id, e)
+      return
+    }
+    showAddMenu.value = false
+    return
+  }
+  addSummonSkill(id)
   showAddMenu.value = false
 }
 
@@ -784,13 +859,13 @@ function removeSummonSkill(id: string) {
   void persistSummons()
 }
 
-function selectSummonExpert(id: string) {
-  const next = summonExpertId.value === id ? null : id
-  summonExpertId.value = next
+function applySummonExpert(id: string) {
+  summonExpertId.value = id
   addMenuUsage.value = recordSummonUsage('expert', id)
   void persistSummons()
   showAddMenu.value = false
   // 只在输入框为空时预填专家提示词，避免覆盖正在写的草稿。
+  const next = id
   if (next && !composerText.value.trim()) {
     const expert = summonExpertCatalog.value.find(e => e.id === next)
     const prompt =
@@ -798,6 +873,48 @@ function selectSummonExpert(id: string) {
       localizedPrompt(expert?.quickPrompts?.[0], locale.value)
     if (prompt) chat.composerPrefill = prompt
   }
+}
+
+async function selectSummonExpert(id: string) {
+  if (summonExpertId.value === id) {
+    summonExpertId.value = null
+    addMenuUsage.value = recordSummonUsage('expert', id)
+    void persistSummons()
+    showAddMenu.value = false
+    return
+  }
+  const org = orgExpertPlugins.value.find(
+    plugin => ((plugin.pluginId ?? '').trim() || plugin.slug) === id
+  )
+  if (org) {
+    if (orgExpertInstallingSlug.value) return
+    orgExpertInstallingSlug.value = org.slug
+    try {
+      const before = new Set(expertPlugins.value.map(plugin => plugin.pluginId))
+      await installOrgPlugin(org.slug)
+      const [local, orgList] = await Promise.all([
+        listPlugins(),
+        listOrgPlugins().catch(() => [] as OrgPluginView[])
+      ])
+      expertPlugins.value = local
+      orgExpertPlugins.value = orgList.filter(plugin => !plugin.installed)
+      const installed =
+        local.find(plugin => plugin.pluginId === id) ||
+        local.find(plugin => plugin.isExpert && !before.has(plugin.pluginId)) ||
+        local.find(plugin => plugin.name === org.name)
+      if (!installed) {
+        console.error('[composer] installed org expert not found', org.slug)
+        return
+      }
+      applySummonExpert(installed.pluginId)
+    } catch (e) {
+      console.error('[composer] install org expert failed', org.slug, e)
+    } finally {
+      orgExpertInstallingSlug.value = null
+    }
+    return
+  }
+  applySummonExpert(id)
 }
 
 function removeSummonExpert() {

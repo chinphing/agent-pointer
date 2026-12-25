@@ -184,13 +184,18 @@ export const useSkillsStore = defineStore('skills', () => {
     return item.enabled || enabledIdsForAgent(agentId).includes(item.id)
   }
 
-  async function waitForDownload(key: string) {
+  async function waitForDownload(key: string): Promise<boolean> {
+    if (!available.value.some(item => item.id === key)) {
+      markDownloading(key, false)
+      return true
+    }
     for (let attempt = 0; attempt < DOWNLOAD_POLL_ATTEMPTS; attempt += 1) {
       await new Promise(resolve => setTimeout(resolve, DOWNLOAD_POLL_MS))
       await load()
       if (!available.value.some(item => item.id === key)) break
     }
     markDownloading(key, false)
+    return !available.value.some(item => item.id === key)
   }
 
   /**
@@ -234,6 +239,38 @@ export const useSkillsStore = defineStore('skills', () => {
       setLocalAvailableEnabled(item.id, true)
       throw e
     }
+  }
+
+  /**
+   * 启用并等待下载落盘，供输入框加号菜单「选中未启用平台技能」使用。
+   * 返回本地 SkillDef.id；超时未落盘返回 null。
+   */
+  async function enableAvailableAndWait(
+    agentId: string,
+    item: AvailableOrgSkill
+  ): Promise<string | null> {
+    const existing = skills.value.find(skill => skill.id === item.id)
+    if (existing) return existing.id
+    if (!available.value.some(entry => entry.id === item.id)) {
+      await load()
+      const loaded = skills.value.find(skill => skill.id === item.id)
+      if (loaded) return loaded.id
+    }
+    const ids = enabledIdsForAgent(agentId)
+    markDownloading(item.id, true)
+    setLocalAvailableEnabled(item.id, true)
+    if (!ids.includes(item.id)) {
+      try {
+        await setAgentEnabledIds(agentId, [...ids, item.id])
+      } catch (e) {
+        setLocalAvailableEnabled(item.id, false)
+        markDownloading(item.id, false)
+        throw e
+      }
+    }
+    const done = await waitForDownload(item.id)
+    if (!done) return null
+    return skills.value.find(skill => skill.id === item.id)?.id ?? null
   }
 
   /**
@@ -300,6 +337,7 @@ export const useSkillsStore = defineStore('skills', () => {
     resetAgentOverride,
     availableEnabled,
     isDownloading,
-    setAvailableEnabled
+    setAvailableEnabled,
+    enableAvailableAndWait
   }
 })

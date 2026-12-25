@@ -906,6 +906,9 @@ pub struct OrgPluginView {
     pub name: String,
     #[serde(rename = "pluginId")]
     pub plugin_id: Option<String>,
+    /// 简介（控制面目录可能不下发，缺省空串）。
+    #[serde(default)]
+    pub description: String,
     pub version: String,
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
@@ -934,6 +937,7 @@ pub fn list_org_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<OrgPlugin
             slug: item.slug,
             name: item.name,
             plugin_id: item.plugin_id,
+            description: item.description.trim().to_string(),
             version: item.version,
             size_bytes: item.size_bytes,
             activation: item.activation,

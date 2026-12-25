@@ -123,6 +123,34 @@ describe('skills store 可启用清单', () => {
     expect(store.isDownloading('travel')).toBe(false)
   })
 
+  it('enableAvailableAndWait 启用并等到下载完成后返回本地技能 id', async () => {
+    vi.useFakeTimers()
+    const store = useSkillsStore()
+    await store.load()
+    const item = store.available[0]
+    listAvailableOrgSkills.mockResolvedValue([])
+    listSkills.mockResolvedValue([
+      {
+        id: 'travel',
+        name: 'travel',
+        description: '差旅费报销',
+        tags: [],
+        toolNames: [],
+        scenario: '',
+        builtin: false,
+        provenance: 'org',
+        mutable: false
+      }
+    ])
+
+    const pending = store.enableAvailableAndWait('general', item)
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(1500)
+
+    await expect(pending).resolves.toBe('travel')
+    expect(store.isDownloading('travel')).toBe(false)
+  })
+
   it('取消勾选会把它从启用列表里关掉', async () => {
     const store = useSkillsStore()
     const settings = useSettingsStore()

@@ -92,6 +92,7 @@ export interface OrgPluginView {
   slug: string
   name: string
   pluginId?: string
+  description?: string
   version: string
   sizeBytes: number
   /** `optional` = 需按需安装；`default_on` = 已自动下发 */

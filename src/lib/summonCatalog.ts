@@ -233,9 +233,14 @@ export function summonSkillsFromCatalog(
       ...(skill.avatar ? { avatar: skill.avatar } : {})
     }))
   const seen = new Set(local.map(item => item.id))
+  const localSlugs = new Set(
+    skills
+      .map(skill => (skill.source ?? '').replace(/\\/g, '/').split('/').filter(Boolean).pop())
+      .filter((slug): slug is string => !!slug)
+  )
   // 平台目录里还没下载的技能也直接进加号菜单；选中时再触发启用/下载。
   const remote = available
-    .filter(item => !seen.has(item.id))
+    .filter(item => !seen.has(item.id) && !localSlugs.has(item.slug))
     .map(item => ({
       id: item.id,
       name: item.name || item.id,

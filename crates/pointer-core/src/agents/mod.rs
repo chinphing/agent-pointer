@@ -812,6 +812,7 @@ impl AgentOrchestrator {
             agent_skill_state,
             &default_enabled_ids,
         );
+        let session_skill_ids = skills.canonicalize_ids(session_skill_ids);
         let (skill_prompts, session_tools, _missing_skills) =
             skills.progressive_context(env, &session_skill_ids);
         let allowed_tool_names = resolve_tools(&agent.access_policy, &session_tools, tools);

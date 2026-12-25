@@ -1047,8 +1047,9 @@ export interface SkillDef {
 /**
  * 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
  *
- * `id` 与 `SkillDef.id` 同口径：勾选后写进 `agentSkillState`，后端保存设置时
- * 触发按需下载。
+ * `id` 用目录稳定 slug（缺 slug 才退回显示名）：勾选后写进 `agentSkillState`，
+ * 后端保存设置时触发按需下载。包内 `SkillDef.id` 取 `SKILL.md` 的 name，可能
+ * 与 slug 不同，注册表会按 slug / 显示名 / 包内 name 别名归一。
  */
 export interface AvailableOrgSkill {
   id: string

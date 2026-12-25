@@ -1216,6 +1216,7 @@ impl AppState {
             &settings.agent_skill_state,
             &default_enabled,
         );
+        let ids = skills.canonicalize_ids(ids);
         let missing = ids
             .iter()
             .filter(|id| skills.get(id).is_none())
@@ -3237,7 +3238,20 @@ impl AppState {
         let present: std::collections::HashSet<String> = self
             .scan_skills_for_ui(env.as_ref(), &uid)?
             .into_iter()
-            .map(|skill| skill.id)
+            .flat_map(|skill| {
+                let mut ids = vec![skill.id];
+                // 平台目录按 slug 对齐；包内 name 与目录 slug 不同时，靠目录名
+                // 也能认出「已经下载过」，避免一直留在可启用清单里。
+                if let Some(slug) = skill
+                    .source
+                    .as_deref()
+                    .and_then(|source| Path::new(source).file_name())
+                    .and_then(|name| name.to_str())
+                {
+                    ids.push(slug.to_string());
+                }
+                ids
+            })
             .collect();
         let enabled = crate::skills::org_sync::enabled_skill_ids_for_user(&uid);
         Ok(crate::skills::org_sync::available_org_skills(

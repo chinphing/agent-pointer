@@ -21,6 +21,28 @@ export const useSkillsStore = defineStore('skills', () => {
   const skills = ref<SkillDef[]>([])
   /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
   const available = ref<AvailableOrgSkill[]>([])
+  /** 平台技能在设置/注册表里可能用到的键：稳定 slug、显示名、包内 name。 */
+  function availableAliases(item: AvailableOrgSkill): string[] {
+    const out = new Set<string>()
+    for (const value of [item.id, item.slug, item.name]) {
+      const key = (value ?? '').trim()
+      if (key) out.add(key)
+    }
+    return [...out]
+  }
+
+  function findLocalSkillFor(item: AvailableOrgSkill): SkillDef | undefined {
+    const aliases = new Set(availableAliases(item))
+    return skills.value.find(skill => {
+      if (aliases.has(skill.id)) return true
+      const dir = (skill.source ?? '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter(Boolean)
+        .pop()
+      return !!dir && aliases.has(dir)
+    })
+  }
   /** 正在等待后端下载完成的技能键（id → true），UI 用它显示 loading。 */
   const downloading = ref<Record<string, boolean>>({})
   const loaded = ref(false)
@@ -181,7 +203,9 @@ export const useSkillsStore = defineStore('skills', () => {
 
   /** 该用户当前是否已启用（本地勾选状态 + 后端标记）。 */
   function availableEnabled(agentId: string, item: AvailableOrgSkill): boolean {
-    return item.enabled || enabledIdsForAgent(agentId).includes(item.id)
+    if (item.enabled) return true
+    const aliases = availableAliases(item)
+    return enabledIdsForAgent(agentId).some(id => aliases.includes(id))
   }
 
   async function waitForDownload(key: string): Promise<boolean> {
@@ -214,7 +238,8 @@ export const useSkillsStore = defineStore('skills', () => {
   ) {
     if (on) {
       const ids = enabledIdsForAgent(agentId)
-      if (ids.includes(item.id)) {
+      const aliases = availableAliases(item)
+      if (aliases.some(id => ids.includes(id))) {
         setLocalAvailableEnabled(item.id, true)
         return
       }
@@ -234,7 +259,7 @@ export const useSkillsStore = defineStore('skills', () => {
     setLocalAvailableEnabled(item.id, false)
     markDownloading(item.id, false)
     try {
-      await disableAvailableForAllAgents(item.id)
+      await disableAvailableForAllAgents(item)
     } catch (e) {
       setLocalAvailableEnabled(item.id, true)
       throw e
@@ -249,17 +274,18 @@ export const useSkillsStore = defineStore('skills', () => {
     agentId: string,
     item: AvailableOrgSkill
   ): Promise<string | null> {
-    const existing = skills.value.find(skill => skill.id === item.id)
+    const existing = findLocalSkillFor(item)
     if (existing) return existing.id
     if (!available.value.some(entry => entry.id === item.id)) {
       await load()
-      const loaded = skills.value.find(skill => skill.id === item.id)
+      const loaded = findLocalSkillFor(item)
       if (loaded) return loaded.id
     }
     const ids = enabledIdsForAgent(agentId)
+    const aliases = availableAliases(item)
     markDownloading(item.id, true)
     setLocalAvailableEnabled(item.id, true)
-    if (!ids.includes(item.id)) {
+    if (!aliases.some(id => ids.includes(id))) {
       try {
         await setAgentEnabledIds(agentId, [...ids, item.id])
       } catch (e) {
@@ -270,7 +296,7 @@ export const useSkillsStore = defineStore('skills', () => {
     }
     const done = await waitForDownload(item.id)
     if (!done) return null
-    return skills.value.find(skill => skill.id === item.id)?.id ?? null
+    return findLocalSkillFor(item)?.id ?? null
   }
 
   /**
@@ -279,17 +305,25 @@ export const useSkillsStore = defineStore('skills', () => {
    * 后端 `enabled` 是各 agent 并集，只关当前 agent 删不掉包；所以对每个「当前启用
    * 了它」的 agent 写 `off`（企业 `default_on` 的也一并写，否则解析又给开回来）。
    */
-  async function disableAvailableForAllAgents(skillId: string) {
+  async function disableAvailableForAllAgents(item: AvailableOrgSkill) {
     const settings = useSettingsStore()
     const state = { ...(settings.userSettings.agentSkillState ?? {}) }
+    const aliases = new Set(availableAliases(item))
     const agentIds = new Set<string>([
       ...Object.keys(state),
       ...agentsCache.value.map(agent => agent.id)
     ])
     let changed = false
     for (const agentId of agentIds) {
-      if (!enabledIdsForAgent(agentId).includes(skillId)) continue
-      state[agentId] = { ...(state[agentId] ?? {}), [skillId]: 'off' }
+      const candidates = new Set<string>([
+        ...enabledIdsForAgent(agentId),
+        ...Object.keys(agentToggles(agentId) ?? {})
+      ])
+      const hits = [...candidates].filter(id => aliases.has(id))
+      if (hits.length === 0) continue
+      const toggles = { ...(state[agentId] ?? {}) }
+      for (const id of hits) toggles[id] = 'off'
+      state[agentId] = toggles
       changed = true
     }
     if (changed) {

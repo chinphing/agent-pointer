@@ -1131,8 +1131,10 @@ pub fn platform_skill_ids() -> HashSet<String> {
 
 /// 设置页「可启用」区的一条平台技能：目录缓存里有、本地还没下载。
 ///
-/// `id` 与 [`crate::models::SkillDef::id`] 同口径（技能 `name`，缺失时退回 slug）：
-/// 员工勾选后写进 `agentSkillState`，由设置保存路径触发按需下载。
+/// `id` 用目录里的稳定 slug（缺 slug 才退回显示名）：员工勾选后写进
+/// `agentSkillState`，由设置保存路径触发按需下载。技能包内 `SkillDef.id`
+/// 取 `SKILL.md` 的 `name`，可能和 slug 不同；注册表与可启用清单会同时认
+/// slug / 显示名 / 包内 name 这几个别名。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct AvailableOrgSkill {
     pub id: String,
@@ -1155,15 +1157,14 @@ pub struct AvailableOrgSkill {
     pub avatar_url: String,
 }
 
-/// 目录条目在 UI 侧的启用键：技能用 `name`（注册表 `SkillDef.id` 口径），缺失时退回 slug。
-///
-/// 目录里两者都被 [`platform_skill_ids`] 认，写进设置后下载侧也能匹配。
+/// 目录条目在 UI 侧的稳定键：优先用 slug（目录名、下载 URL、本地包目录都
+/// 按它对齐），没有 slug 才退回显示名。显示名会随语言/运营改，不能当启用键。
 fn available_key(item: &RemoteSkill) -> String {
-    let name = item.name.trim();
-    if !name.is_empty() {
-        return name.to_string();
+    let slug = item.slug.trim();
+    if !slug.is_empty() {
+        return slug.to_string();
     }
-    item.slug.trim().to_string()
+    item.name.trim().to_string()
 }
 
 /// 目录缓存 → 「可启用」列表：去掉已经落到本机（`present`）的，其余带上启用标记。
@@ -1183,8 +1184,12 @@ pub fn available_from_catalog(
             let slug = item.slug.trim().to_string();
             let name = item.name.trim();
             let default_enabled = item.is_default_on();
+            // 旧版本把显示名写进过 `agentSkillState`，启用态同时认 slug 与显示名。
+            let enabled = enabled.contains(&id)
+                || enabled.contains(slug.as_str())
+                || (!name.is_empty() && enabled.contains(name));
             AvailableOrgSkill {
-                enabled: enabled.contains(&id) || enabled.contains(slug.as_str()),
+                enabled,
                 id,
                 slug,
                 name: if name.is_empty() {
@@ -2287,11 +2292,12 @@ mod tests {
         let enabled: HashSet<String> = ["Travel Reimburse".to_string()].into_iter().collect();
         let list = available_from_catalog(read_catalog_cache_at(&root), &HashSet::new(), &enabled);
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "Travel Reimburse");
+        assert_eq!(list[0].id, "travel", "启用键用稳定 slug，不用显示名");
+        assert_eq!(list[0].name, "Travel Reimburse");
         assert_eq!(list[0].slug, "travel");
         assert_eq!(list[0].description, "差旅费报销");
         assert_eq!(list[0].size_bytes, 2048);
-        assert!(list[0].enabled, "按 name 命中的启用项也要认");
+        assert!(list[0].enabled, "旧设置里按显示名写过的启用项也要认");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2678,6 +2684,64 @@ mod tests {
                 .any(|block| block.contains("<name>travel</name>")),
             "没进启用列表就不该注入 <available_skills>"
         );
+    }
+
+    /// 目录显示名（中文）与包内 `SKILL.md` 的 name（slug）不一致时：
+    /// - 旧设置里写过的显示名仍能把技能放进注册表；
+    /// - 运行时注入能按显示名找到 canonical slug，不再报 missing。
+    #[test]
+    fn reload_meta_resolves_catalog_display_name_alias() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let uid = "u-org-alias";
+        let session = crate::env::SessionEnv::open_local(uid, "org-alias").expect("session");
+        let env = session.environment();
+        let org_dir = env.home_root().join(".pointer").join("skills").join("org");
+        let pkg = org_dir.join("beike-assistant");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: beike-assistant\ndescription: 贝壳找房智能助手\n---\nbody\n",
+        )
+        .unwrap();
+        let cache = external::org_skills_cache_dir().unwrap();
+        let mut item = remote("beike-assistant", "h1");
+        item.name = "贝壳找房".to_string();
+        write_catalog_cache(&cache, &catalog_with(vec![item])).unwrap();
+
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "贝壳找房".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        let registry = crate::skills::SkillRegistry::new();
+        let _bound = crate::env::EnvironmentGuard::enter(session);
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+
+        assert!(
+            registry.get("beike-assistant").is_some(),
+            "旧设置存显示名时，下载好的包也要进注册表"
+        );
+        assert!(
+            registry.get("贝壳找房").is_some(),
+            "按显示名查询应解析到 canonical slug"
+        );
+        let ids = registry.canonicalize_ids(vec!["贝壳找房".to_string()]);
+        assert_eq!(ids, vec!["beike-assistant".to_string()]);
+
+        let (prompts, _tools, missing) =
+            registry.progressive_context(env.as_ref(), &["贝壳找房".to_string()]);
+        assert!(missing.is_empty(), "显示名应能解析，不再报 missing");
+        assert!(prompts
+            .iter()
+            .any(|block| block.contains("<name>beike-assistant</name>")));
     }
 
     /// 目录 / 包下载走的是自带 HTTP 客户端的路径：401 必须与

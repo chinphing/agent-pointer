@@ -8,10 +8,13 @@ import PanelSearch from '../settings/PanelSearch.vue'
 import PanelTabs from '../settings/PanelTabs.vue'
 import { useSkillsStore } from '../../stores/skills'
 import { iconForAgentAvatar } from '../../lib/agentIcons'
-import { refreshOrgCatalog } from '../../lib/api'
+import { refreshOrgCatalog, skillOrgAvatarPath } from '../../lib/api'
+import { isTauriRuntime } from '../../lib/runtime'
+import { skillAvatarSrc, skillOrgAvatarSrc } from '../../lib/summonAvatars'
 import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
 
 const { t } = useI18n()
+const isDesktop = isTauriRuntime()
 
 const AGENT_TAB_IDS = ['general', 'coder', 'computer'] as const
 
@@ -160,6 +163,57 @@ const filteredAvailable = computed(() => {
   })
 })
 
+/** 企业技能头像本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
+const orgAvatars = ref<Record<string, string>>({})
+/** 正在解析头像的 slug（避免重复请求）。 */
+const orgAvatarPending = new Set<string>()
+/** 目录里带 avatarUrl 的「可启用」技能：没有头像的条目不发起头像请求，直接回退首字占位。 */
+const orgAvatarSlugs = computed<Set<string>>(() => {
+  const out = new Set<string>()
+  for (const item of skills.available) {
+    if ((item.avatarUrl ?? '').trim()) out.add(item.slug)
+  }
+  return out
+})
+
+/** 桌面端解析企业技能头像：核心层带 Bearer 拉取并缓存，返回本地路径；失败 / 404 不记负缓存。 */
+async function resolveOrgAvatar(slug: string) {
+  if (!isDesktop || !orgAvatarSlugs.value.has(slug) || orgAvatars.value[slug]) return
+  if (orgAvatarPending.has(slug)) return
+  orgAvatarPending.add(slug)
+  try {
+    const path = await skillOrgAvatarPath(slug)
+    if (path) orgAvatars.value = { ...orgAvatars.value, [slug]: path }
+  } catch {
+    // 失败回退首字占位；下次打开面板再试。
+  } finally {
+    orgAvatarPending.delete(slug)
+  }
+}
+
+/** 「可启用」技能头像地址：目录没头像 → null；桌面端用已解析的本地缓存路径，Web 走本地路由。 */
+function orgSkillAvatarSrc(item: AvailableOrgSkill): string | null {
+  if (!(item.avatarUrl ?? '').trim()) return null
+  return skillOrgAvatarSrc(item.slug, orgAvatars.value[item.slug])
+}
+
+// 目录刷新后版本可能变化：清掉旧的本地头像映射，按新 avatarUrl 重新解析（核心层有磁盘缓存）。
+watch(
+  () => skills.available.map(item => `${item.slug}@${item.version}@${item.avatarUrl ?? ''}`).join('|'),
+  () => {
+    orgAvatars.value = {}
+  }
+)
+
+// 只为当前可见的「可启用」卡片解析头像。
+watch(
+  filteredAvailable,
+  items => {
+    for (const item of items) void resolveOrgAvatar(item.slug)
+  },
+  { immediate: true }
+)
+
 function availableEnabled(item: AvailableOrgSkill): boolean {
   return skills.availableEnabled(currentAgentId.value, item)
 }
@@ -279,7 +333,7 @@ async function onImportFile(event: Event) {
           class="flex items-start justify-between gap-3 rounded-2xl border border-border bg-card p-4"
         >
           <div class="flex min-w-0 items-start gap-3">
-            <PanelGlyph :name="item.name" :seed="item.id" size="md" />
+            <PanelGlyph :name="item.name" :seed="item.id" size="md" :src="orgSkillAvatarSrc(item)" />
             <div class="min-w-0">
               <p class="truncate text-[15px] font-semibold text-foreground">{{ item.name }}</p>
               <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">
@@ -325,7 +379,7 @@ async function onImportFile(event: Event) {
         @click="toggleSkill(skill)"
         @keydown.enter.prevent="toggleSkill(skill)"
       >
-        <PanelGlyph :name="skill.name" :seed="skill.id" size="sm" />
+        <PanelGlyph :name="skill.name" :seed="skill.id" size="sm" :src="skillAvatarSrc(skill.id, skill.avatar)" />
         <div class="min-w-0 flex-1">
           <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="skill.name">{{ skill.name }}</p>
           <p class="mt-0.5 truncate text-[11.5px] leading-4 text-muted" :title="`${skillSource(skill).label} · ${skill.description}`">

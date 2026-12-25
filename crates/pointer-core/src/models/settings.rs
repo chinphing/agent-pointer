@@ -4802,6 +4802,10 @@ pub struct SkillDef {
         skip_serializing_if = "Option::is_none"
     )]
     pub primary_env: Option<String>,
+    /// 技能包内头像的本地绝对路径（`avatars/*` 图片或 `assets/avatar.png`）。
+    /// 没有头像文件时缺省；UI 在桌面端直接转 asset URL，Web 走 `/api/skills/:id/avatar`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 fn default_skill_user_invocable() -> bool {
@@ -4829,6 +4833,7 @@ impl Default for SkillDef {
             user_invocable: true,
             requires_env: Vec::new(),
             primary_env: None,
+            avatar: None,
         }
     }
 }

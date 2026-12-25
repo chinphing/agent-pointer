@@ -1108,6 +1108,37 @@ pub fn load_skill_from_dir(env: &dyn crate::env::Environment, dir: &Path) -> Res
     manifest_to_skill(env, manifest, dir)
 }
 
+/// 技能包内头像文件：`avatars/` 下按文件名排序的第一张图片；没有则回退
+/// `assets/avatar.png`（与插件包 `plugin_avatar_path` 同规则，走 Environment 以适配沙箱）。
+pub fn skill_avatar_path(env: &dyn crate::env::Environment, dir: &Path) -> Option<PathBuf> {
+    let is_image = |name: &str| {
+        Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "svg"
+                )
+            })
+            .unwrap_or(false)
+    };
+    let avatars = dir.join("avatars");
+    if let Ok(entries) = env.list_dir(&avatars) {
+        let mut files: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && is_image(&e.name))
+            .map(|e| e.name)
+            .collect();
+        files.sort();
+        if let Some(name) = files.into_iter().next() {
+            return Some(avatars.join(name));
+        }
+    }
+    let fallback = dir.join("assets").join("avatar.png");
+    env.exists(&fallback).then_some(fallback)
+}
+
 fn manifest_to_skill(
     env: &dyn crate::env::Environment,
     manifest: SkillManifest,
@@ -1150,6 +1181,7 @@ fn manifest_to_skill(
         user_invocable,
         requires_env,
         primary_env,
+        avatar: skill_avatar_path(env, dir).map(|p| p.to_string_lossy().into_owned()),
     })
 }
 

@@ -8,7 +8,7 @@ import PanelSearch from '../PanelSearch.vue'
 import PanelTabs from '../PanelTabs.vue'
 import { openExternalUrl } from '../../../lib/openExternalUrl'
 import { isTauriRuntime } from '../../../lib/runtime'
-import { connectorAvatarSrc } from '../../../lib/summonAvatars'
+import { connectorAvatarSrc, connectorMarketAvatarSrc } from '../../../lib/summonAvatars'
 import {
   listConnectors,
   getConnector,
@@ -24,6 +24,7 @@ import {
   connectorCliInstallCancel,
   listConnectorMarket,
   installConnectorFromMarket,
+  connectorMarketAvatarPath,
   importConnectorLocal
 } from '../../../lib/api'
 import type {
@@ -70,6 +71,18 @@ const localError = ref('')
 const marketLoading = ref(false)
 const marketError = ref('')
 const marketCatalog = ref<ConnectorMarketCatalog | null>(null)
+/** 市场未安装连接器的头像本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
+const marketAvatars = ref<Record<string, string>>({})
+/** 正在解析头像的 slug（避免重复请求）。 */
+const marketAvatarPending = new Set<string>()
+/** 目录里带 avatarUrl 的市场条目：没有头像的条目不发起头像请求，直接回退首字占位。 */
+const marketAvatarSlugs = computed<Set<string>>(() => {
+  const out = new Set<string>()
+  for (const item of marketCatalog.value?.connectors ?? []) {
+    if ((item.avatarUrl ?? '').trim()) out.add(item.slug)
+  }
+  return out
+})
 
 /** 当前连接器正在进行的同步动作（防重复点击）。 */
 const busy = reactive<Record<string, string>>({})
@@ -269,12 +282,38 @@ async function rescanLocalInBackground() {
   }
 }
 
+/** 桌面端解析市场头像：核心层带 Bearer 拉取并缓存，返回本地路径；失败 / 404 不记负缓存。 */
+async function resolveMarketAvatar(slug: string) {
+  if (!isDesktop || !marketAvatarSlugs.value.has(slug) || marketAvatars.value[slug]) return
+  if (marketAvatarPending.has(slug)) return
+  marketAvatarPending.add(slug)
+  try {
+    const path = await connectorMarketAvatarPath(slug)
+    if (path) marketAvatars.value = { ...marketAvatars.value, [slug]: path }
+  } catch {
+    // 失败回退首字占位；下次刷新目录再试。
+  } finally {
+    marketAvatarPending.delete(slug)
+  }
+}
+
+/** 卡片 / 详情 / 授权弹窗的头像地址：市场未安装项用市场头像，本地项沿用 connectorAvatarSrc。 */
+function connectorAvatarFor(c: ConnectorView): string | null {
+  if (isMarketOnly(c)) {
+    if (!marketAvatarSlugs.value.has(c.connectorId)) return null
+    return connectorMarketAvatarSrc(c.connectorId, c.avatar)
+  }
+  return connectorAvatarSrc(c.connectorId, c.avatar)
+}
+
 /** 拉取连接器市场目录；失败只记录市场错误，不影响本地列表。 */
 async function loadMarketCatalog() {
   marketLoading.value = true
   marketError.value = ''
   try {
     marketCatalog.value = await listConnectorMarket()
+    // 目录可能换了版本；清掉旧的本地头像映射，按新 avatarUrl 重新解析（核心层有磁盘缓存）。
+    marketAvatars.value = {}
   } catch (e) {
     marketError.value = t('settings.connectors.marketLoadFailed', { error: errText(e) })
   } finally {
@@ -828,7 +867,10 @@ const allConnectors = computed<ConnectorView[]>(() => {
       status: 'disabled',
       skills: [],
       tools: [],
-      avatar: null
+      // 市场头像：桌面端用已解析的本地缓存路径；Web 端由 connectorMarketAvatarSrc 走本地路由。
+      avatar: marketAvatarSlugs.value.has(item.slug)
+        ? marketAvatars.value[item.slug] ?? null
+        : null
     }))
   return [...connectors.value, ...marketOnly]
 })
@@ -852,6 +894,17 @@ const filteredConnectors = computed(() => {
 /** 实际渲染的卡片：首屏 20 个，避免一次挂载几百张卡片。 */
 const displayedConnectors = computed(() => filteredConnectors.value.slice(0, visibleCount.value))
 const hasMoreConnectors = computed(() => visibleCount.value < filteredConnectors.value.length)
+
+// 只为当前已渲染的市场卡片解析头像（首屏 20 个；滚动加载更多时再按需拉取）。
+watch(
+  displayedConnectors,
+  items => {
+    for (const c of items) {
+      if (isMarketOnly(c)) void resolveMarketAvatar(c.connectorId)
+    }
+  },
+  { immediate: true }
+)
 
 function loadMoreConnectors() {
   if (!hasMoreConnectors.value) return
@@ -1064,7 +1117,7 @@ function closeAuthModal() {
             <PanelGlyph
               :name="c.name"
               :seed="c.connectorId"
-              :src="connectorAvatarSrc(c.connectorId, c.avatar)"
+              :src="connectorAvatarFor(c)"
             />
             <div class="min-w-0">
               <div class="flex min-w-0 items-center gap-1.5">
@@ -1170,7 +1223,7 @@ function closeAuthModal() {
               <PanelGlyph
                 :name="detailConnector.name"
                 :seed="detailConnector.connectorId"
-                :src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"
+                :src="connectorAvatarFor(detailConnector)"
               />
               <div class="min-w-0">
                 <h3 class="truncate text-[16px] font-semibold text-foreground">{{ detailConnector.name }}</h3>
@@ -1309,7 +1362,7 @@ function closeAuthModal() {
                 :name="authConnector.name"
                 :seed="authConnector.connectorId"
                 size="sm"
-                :src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"
+                :src="connectorAvatarFor(authConnector)"
               />
               <h3 class="truncate text-[14px] font-semibold text-foreground">
                 {{ t('settings.connectors.authTitle', { name: authConnector.name }) }}

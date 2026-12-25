@@ -811,6 +811,18 @@ export async function installConnectorFromMarket(slug: string): Promise<Connecto
   )
 }
 
+export async function connectorMarketAvatarPath(slug: string): Promise<string | null> {
+  return `/api/connectors/market/${encodeURIComponent(slug)}/avatar`
+}
+
+export async function skillOrgAvatarPath(slug: string): Promise<string | null> {
+  return `/api/skills/available/${encodeURIComponent(slug)}/avatar`
+}
+
+export async function orgPluginAvatarPath(slug: string): Promise<string | null> {
+  return `/api/plugins/org/${encodeURIComponent(slug)}/avatar`
+}
+
 export async function importConnectorLocal(path: string): Promise<ConnectorView> {
   return await request<ConnectorView>('/api/connectors/import-local', {
     method: 'POST',

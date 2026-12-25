@@ -1,7 +1,7 @@
 //! 面向 server / 客户端的 partner 接口（Bearer access token）。
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -479,7 +479,7 @@ async fn list_packages(
                 (!from_column.is_empty()).then(|| from_column.to_string())
             })
             .unwrap_or_default();
-        items.push(json!({
+        let mut item = json!({
             "slug": resource.slug,
             "name": resource.name,
             "description": description,
@@ -504,7 +504,17 @@ async fn list_packages(
                 "/auth/partner/{}/{}/{}/download",
                 segment, resource.slug, version.version
             ),
-        }));
+        });
+        // 资源头像（技能 / 插件 / 连接器同一套）：只有独立头像文件已落盘时才下发
+        // （客户端拿到才发头像请求）。与 description 同理，不进 catalogHash，
+        // 避免补头像导致客户端误判目录变化。
+        if versions::has_avatar(&state.config.data_dir, &resource.id, &version.version) {
+            item["avatarUrl"] = json!(format!(
+                "/auth/partner/{}/{}/{}/avatar",
+                segment, resource.slug, version.version
+            ));
+        }
+        items.push(item);
     }
     items.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
 
@@ -619,6 +629,90 @@ pub async fn download_connector(
 ) -> ApiResult<Response> {
     let user = bearer_user(&state, &headers).await?;
     download_package(&state, &user, KIND_CONNECTOR, &slug, &version).await
+}
+
+/// 技能 / 插件 / 连接器共用的头像读取实现。
+///
+/// 只读独立头像文件（绝不解压 zip）；鉴权与可见性复用下载接口的口径，
+/// 任何一步不满足都返回 404，不暴露资源是否存在。
+async fn package_avatar(
+    state: &Shared,
+    headers: &HeaderMap,
+    kind: &str,
+    slug: &str,
+    version: &str,
+) -> ApiResult<Response> {
+    let user = bearer_user(state, headers).await?;
+    let resource = resources::find_by_slug(&state.store, &state.config.tenant_id, kind, slug)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("资源不存在：{slug}")))?;
+    if !resource.enabled || !grants::can_see(&state.store, &resource.id, &user.id).await? {
+        return Err(ApiError::NotFound(format!("资源不存在：{slug}")));
+    }
+    let version = versions::find_version(&state.store, &resource.id, version)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("版本不存在".to_string()))?;
+    let Some((bytes, mime)) =
+        versions::read_avatar(&state.config.data_dir, &resource.id, &version.version)
+            .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::NotFound("头像不存在".to_string()));
+    };
+
+    let etag = format!("\"{}\"", sha256_hex(&bytes));
+    // 头像接口走用户 Bearer 鉴权且按 grants 可见性控制，不能被共享缓存当成 public。
+    let cache_control = "private, max-age=31536000, immutable";
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == etag || v.trim() == "*")
+        .unwrap_or(false);
+    if not_modified {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+            (header::ETAG, etag),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `GET /auth/partner/skills/:slug/:version/avatar`
+pub async fn skill_avatar(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((slug, version)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    package_avatar(&state, &headers, KIND_SKILL, &slug, &version).await
+}
+
+/// `GET /auth/partner/plugins/:slug/:version/avatar`
+pub async fn plugin_avatar(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((slug, version)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    package_avatar(&state, &headers, KIND_PLUGIN, &slug, &version).await
+}
+
+/// `GET /auth/partner/connectors/:slug/:version/avatar`
+pub async fn connector_avatar(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((slug, version)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    package_avatar(&state, &headers, KIND_CONNECTOR, &slug, &version).await
 }
 
 #[cfg(test)]
@@ -1716,5 +1810,556 @@ mod tests {
         .expect("list");
         let total: i64 = rows.iter().map(|r| r.total()).sum();
         assert_eq!(total, 15, "用量照记，重发不能翻倍");
+    }
+
+    #[tokio::test]
+    async fn connector_listing_ships_avatar_url_only_when_avatar_file_exists() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-avatar-url");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let connector = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_CONNECTOR,
+            "feishu",
+            "飞书",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector");
+        let png = versions::test_png(b"feishu");
+        let zip = versions::build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("avatars/feishu.png", &png),
+        ]);
+        let version = versions::add_version(&state.store, &data_dir, &connector.id, "1.0.0", &zip, Some(&uid))
+            .await
+            .expect("version");
+        grants::replace_grants(&state.store, &connector.id, &[Principal::All])
+            .await
+            .expect("grant");
+        versions::publish(&state.store, &connector.id, &version.id)
+            .await
+            .expect("publish");
+
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        let list = connectors(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        let arr = list.0["connectors"].as_array().expect("arr");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0]["avatarUrl"],
+            "/auth/partner/connectors/feishu/1.0.0/avatar"
+        );
+        let hash_with_avatar = list.0["catalogHash"].as_str().expect("hash").to_string();
+
+        // 头像文件不在（例如老数据尚未回填）：不下发 avatarUrl，catalogHash 不变。
+        let avatar_file = versions::avatar_path(&data_dir, &connector.id, "1.0.0");
+        std::fs::remove_file(&avatar_file).expect("remove avatar");
+        let list = connectors(State(state.clone()), headers.clone())
+            .await
+            .expect("list without avatar");
+        let arr = list.0["connectors"].as_array().expect("arr");
+        assert!(
+            arr[0].get("avatarUrl").is_none(),
+            "没有头像文件时不应下发 avatarUrl：{}",
+            arr[0]
+        );
+        assert_eq!(
+            list.0["catalogHash"].as_str().expect("hash"),
+            hash_with_avatar,
+            "avatarUrl 不得进入 catalogHash"
+        );
+
+        // 技能与插件同样按各自 URL 段下发 avatarUrl。
+        let skill = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_SKILL,
+            "travel",
+            "差旅",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("skill");
+        let skill_zip = versions::build_zip_with_raw_entries(&[
+            ("SKILL.md", b"# travel"),
+            ("avatars/travel.png", &png),
+        ]);
+        let skill_version =
+            versions::add_version(&state.store, &data_dir, &skill.id, "1.0.0", &skill_zip, Some(&uid))
+                .await
+                .expect("skill version");
+        grants::replace_grants(&state.store, &skill.id, &[Principal::All])
+            .await
+            .expect("grant skill");
+        versions::publish(&state.store, &skill.id, &skill_version.id)
+            .await
+            .expect("publish skill");
+
+        let plugin = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_PLUGIN,
+            "expert",
+            "专家",
+            "",
+            None,
+            r#"{"pluginId":"expert"}"#,
+            None,
+        )
+        .await
+        .expect("plugin");
+        let plugin_zip = versions::build_zip_with_raw_entries(&[
+            ("pointer-plugin.toml", "id = \"expert\"\nname = \"expert\"\n".as_bytes()),
+            ("avatars/expert.png", &png),
+        ]);
+        let plugin_version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &plugin.id,
+            "1.0.0",
+            &plugin_zip,
+            Some(&uid),
+        )
+        .await
+        .expect("plugin version");
+        grants::replace_grants(&state.store, &plugin.id, &[Principal::All])
+            .await
+            .expect("grant plugin");
+        versions::publish(&state.store, &plugin.id, &plugin_version.id)
+            .await
+            .expect("publish plugin");
+
+        let skills_list = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("skills");
+        let skill_arr = skills_list.0["skills"].as_array().expect("skills arr");
+        assert_eq!(skill_arr.len(), 1);
+        assert_eq!(
+            skill_arr[0]["avatarUrl"],
+            "/auth/partner/skills/travel/1.0.0/avatar"
+        );
+        let skill_hash = skills_list.0["catalogHash"]
+            .as_str()
+            .expect("skill hash")
+            .to_string();
+        let plugins_list = plugins(State(state.clone()), headers.clone())
+            .await
+            .expect("plugins");
+        let plugin_arr = plugins_list.0["plugins"].as_array().expect("plugins arr");
+        assert_eq!(plugin_arr.len(), 1);
+        assert_eq!(
+            plugin_arr[0]["avatarUrl"],
+            "/auth/partner/plugins/expert/1.0.0/avatar"
+        );
+
+        // 技能头像文件不在时不下发 avatarUrl，且 catalogHash 不变。
+        std::fs::remove_file(versions::avatar_path(&data_dir, &skill.id, "1.0.0"))
+            .expect("remove skill avatar");
+        let skills_list = skills(State(state.clone()), headers)
+            .await
+            .expect("skills without avatar");
+        let skill_arr = skills_list.0["skills"].as_array().expect("skills arr");
+        assert!(
+            skill_arr[0].get("avatarUrl").is_none(),
+            "技能没有头像文件时不应下发 avatarUrl：{}",
+            skill_arr[0]
+        );
+        assert_eq!(
+            skills_list.0["catalogHash"].as_str().expect("skill hash"),
+            skill_hash,
+            "avatarUrl 不得进入 catalogHash"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn skill_and_plugin_avatar_read_standalone_file_and_check_visibility() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-avatar-kinds");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let png = versions::test_png(b"skill-plugin-avatar");
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        let skill = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_SKILL,
+            "travel",
+            "差旅",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("skill");
+        let skill_zip = versions::build_zip_with_raw_entries(&[
+            ("SKILL.md", b"# travel"),
+            ("avatars/travel.png", &png),
+        ]);
+        let skill_version =
+            versions::add_version(&state.store, &data_dir, &skill.id, "1.0.0", &skill_zip, Some(&uid))
+                .await
+                .expect("skill version");
+        versions::publish(&state.store, &skill.id, &skill_version.id)
+            .await
+            .expect("publish skill");
+
+        let plugin = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_PLUGIN,
+            "expert",
+            "专家",
+            "",
+            None,
+            r#"{"pluginId":"expert"}"#,
+            None,
+        )
+        .await
+        .expect("plugin");
+        let plugin_zip = versions::build_zip_with_raw_entries(&[
+            ("pointer-plugin.toml", "id = \"expert\"\nname = \"expert\"\n".as_bytes()),
+            ("assets/avatar.png", &png),
+        ]);
+        let plugin_version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &plugin.id,
+            "1.0.0",
+            &plugin_zip,
+            Some(&uid),
+        )
+        .await
+        .expect("plugin version");
+        versions::publish(&state.store, &plugin.id, &plugin_version.id)
+            .await
+            .expect("publish plugin");
+
+        // 未授权：与下载同口径 404；没带 token：401。
+        assert!(matches!(
+            skill_avatar(
+                State(state.clone()),
+                headers.clone(),
+                Path(("travel".to_string(), "1.0.0".to_string()))
+            )
+            .await
+            .expect_err("no skill grant"),
+            ApiError::NotFound(_)
+        ));
+        assert!(matches!(
+            plugin_avatar(
+                State(state.clone()),
+                HeaderMap::new(),
+                Path(("expert".to_string(), "1.0.0".to_string()))
+            )
+            .await
+            .expect_err("no auth"),
+            ApiError::Unauthorized
+        ));
+
+        grants::replace_grants(&state.store, &skill.id, &[Principal::All])
+            .await
+            .expect("grant skill");
+        grants::replace_grants(&state.store, &plugin.id, &[Principal::All])
+            .await
+            .expect("grant plugin");
+
+        // 删掉 zip 后仍能取到头像：证明只读独立头像文件、不解压 zip。
+        // （blob 一律存在 `skills/<resource_id>/<version>.zip`，与资源类型无关。）
+        std::fs::remove_file(data_dir.join(format!("skills/{}/1.0.0.zip", skill.id)))
+            .expect("remove skill zip");
+        std::fs::remove_file(data_dir.join(format!("skills/{}/1.0.0.zip", plugin.id)))
+            .expect("remove plugin zip");
+
+        for (response, label) in [
+            (
+                skill_avatar(
+                    State(state.clone()),
+                    headers.clone(),
+                    Path(("travel".to_string(), "1.0.0".to_string())),
+                )
+                .await
+                .expect("skill avatar"),
+                "skill",
+            ),
+            (
+                plugin_avatar(
+                    State(state.clone()),
+                    headers.clone(),
+                    Path(("expert".to_string(), "1.0.0".to_string())),
+                )
+                .await
+                .expect("plugin avatar"),
+                "plugin",
+            ),
+        ] {
+            assert_eq!(response.status(), 200, "{label}");
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/png",
+                "{label}"
+            );
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, max-age=31536000, immutable",
+                "{label}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            assert_eq!(body.as_ref(), png.as_slice(), "{label}");
+        }
+
+        // If-None-Match 命中返回 304。
+        let first = skill_avatar(
+            State(state.clone()),
+            headers.clone(),
+            Path(("travel".to_string(), "1.0.0".to_string())),
+        )
+        .await
+        .expect("skill avatar etag");
+        let etag = first
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut conditional = headers;
+        conditional.insert(
+            header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(&etag).unwrap(),
+        );
+        let cached = skill_avatar(
+            State(state.clone()),
+            conditional,
+            Path(("travel".to_string(), "1.0.0".to_string())),
+        )
+        .await
+        .expect("304");
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+
+        // 版本没有头像文件：404（不回退去解压 zip）。
+        let plain = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_PLUGIN,
+            "plain",
+            "plain",
+            "",
+            None,
+            r#"{"pluginId":"plain"}"#,
+            None,
+        )
+        .await
+        .expect("plain plugin");
+        let plain_zip = versions::build_zip_with_entries(&[(
+            "pointer-plugin.toml",
+            "id = \"plain\"\nname = \"plain\"\n",
+        )]);
+        let plain_version =
+            versions::add_version(&state.store, &data_dir, &plain.id, "1.0.0", &plain_zip, Some(&uid))
+                .await
+                .expect("plain version");
+        grants::replace_grants(&state.store, &plain.id, &[Principal::All])
+            .await
+            .expect("grant plain");
+        versions::publish(&state.store, &plain.id, &plain_version.id)
+            .await
+            .expect("publish plain");
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        assert!(matches!(
+            plugin_avatar(
+                State(state.clone()),
+                bearer(&access),
+                Path(("plain".to_string(), "1.0.0".to_string()))
+            )
+            .await
+            .expect_err("no avatar"),
+            ApiError::NotFound(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn connector_avatar_reads_standalone_file_without_zip_and_checks_visibility() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-avatar-get");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let connector = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_CONNECTOR,
+            "feishu",
+            "飞书",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector");
+        let png = versions::test_png(b"avatar-bytes");
+        let zip = versions::build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("avatars/feishu.png", &png),
+        ]);
+        let version = versions::add_version(&state.store, &data_dir, &connector.id, "1.0.0", &zip, Some(&uid))
+            .await
+            .expect("version");
+        versions::publish(&state.store, &connector.id, &version.id)
+            .await
+            .expect("publish");
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        // 未授权：与下载同口径返回 404。
+        assert!(matches!(
+            connector_avatar(
+                State(state.clone()),
+                headers.clone(),
+                Path(("feishu".to_string(), "1.0.0".to_string()))
+            )
+            .await
+            .expect_err("no grant"),
+            ApiError::NotFound(_)
+        ));
+        // 没带 token：401。
+        assert!(matches!(
+            connector_avatar(
+                State(state.clone()),
+                HeaderMap::new(),
+                Path(("feishu".to_string(), "1.0.0".to_string()))
+            )
+            .await
+            .expect_err("no auth"),
+            ApiError::Unauthorized
+        ));
+
+        grants::replace_grants(&state.store, &connector.id, &[Principal::All])
+            .await
+            .expect("grant");
+
+        // 删掉 zip，头像接口仍应成功：证明它只读独立头像文件、不解压 zip。
+        let zip_path = data_dir.join(format!("skills/{}/1.0.0.zip", connector.id));
+        assert!(zip_path.is_file());
+        std::fs::remove_file(&zip_path).expect("remove zip");
+
+        let response = connector_avatar(
+            State(state.clone()),
+            headers.clone(),
+            Path(("feishu".to_string(), "1.0.0".to_string())),
+        )
+        .await
+        .expect("avatar");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=31536000, immutable"
+        );
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert_eq!(body.as_ref(), png.as_slice());
+
+        // If-None-Match 命中返回 304。
+        let mut conditional = headers.clone();
+        conditional.insert(
+            header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(&etag).unwrap(),
+        );
+        let cached = connector_avatar(
+            State(state.clone()),
+            conditional,
+            Path(("feishu".to_string(), "1.0.0".to_string())),
+        )
+        .await
+        .expect("304");
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert!(axum::body::to_bytes(cached.into_body(), 1024)
+            .await
+            .expect("empty body")
+            .is_empty());
+
+        // 版本没有头像文件：404（不回退去解压 zip）。
+        let other = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_CONNECTOR,
+            "plain",
+            "plain",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector");
+        let plain_zip = versions::build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let plain_version =
+            versions::add_version(&state.store, &data_dir, &other.id, "1.0.0", &plain_zip, Some(&uid))
+                .await
+                .expect("plain version");
+        grants::replace_grants(&state.store, &other.id, &[Principal::All])
+            .await
+            .expect("grant plain");
+        versions::publish(&state.store, &other.id, &plain_version.id)
+            .await
+            .expect("publish plain");
+        assert!(matches!(
+            connector_avatar(
+                State(state.clone()),
+                headers,
+                Path(("plain".to_string(), "1.0.0".to_string()))
+            )
+            .await
+            .expect_err("no avatar"),
+            ApiError::NotFound(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

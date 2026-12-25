@@ -329,6 +329,7 @@ mod tests {
             activation: activation.to_string(),
             url: format!("/auth/partner/connectors/{slug}/1.0.0/download"),
             scope: scope.to_string(),
+            avatar_url: String::new(),
         }
     }
 

@@ -58,6 +58,21 @@ async fn run(config: AdminConfig) -> Result<()> {
         return Ok(());
     }
 
+    // `pointer-admin backfill-avatars` —— 显式回填技能 / 插件 / 连接器版本头像
+    // （幂等，可重复执行）。
+    // 正常启动时 `Boot::serve` 也会在后台自动跑一遍；这个子命令用于运维手动触发。
+    if std::env::args().any(|a| a == "backfill-avatars") {
+        let store = AdminStore::connect(&config.db_url())
+            .await
+            .context("连接控制面数据库失败")?;
+        let report = pointer_admin::versions::backfill_avatars(&store, &config.data_dir).await?;
+        println!(
+            "资源头像：扫描 {} 个版本，写入 {}，跳过 {}，失败 {}",
+            report.scanned, report.written, report.skipped, report.failed
+        );
+        return Ok(());
+    }
+
     let boot = Boot::new(config);
     let store = boot.prepare().await?;
     boot.serve(store).await

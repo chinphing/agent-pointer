@@ -8,7 +8,7 @@ import { createApp, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '../../i18n'
-import type { EffectiveSkillIds, SkillDef } from '../../types/chat'
+import type { AvailableOrgSkill, EffectiveSkillIds, SkillDef } from '../../types/chat'
 
 const apiState = vi.hoisted(() => ({
   skills: [] as SkillDef[],
@@ -24,7 +24,8 @@ const apiState = vi.hoisted(() => ({
   reloadSkillMeta: vi.fn(async () => apiState.skills),
   refreshOrgCatalog: vi.fn(async () => undefined),
   importSkillZip: vi.fn(),
-  listAvailableOrgSkills: vi.fn(async () => []),
+  listAvailableOrgSkills: vi.fn(async (): Promise<AvailableOrgSkill[]> => []),
+  skillOrgAvatarPath: vi.fn(async () => null),
   getEffectiveSkillIds: vi.fn(async (agentId: string) => {
     return (
       apiState.effectiveByAgent[agentId] ?? {
@@ -214,5 +215,65 @@ describe('SkillsPanel 导入入口结构', () => {
 
   it('导入中仍保持禁用状态', () => {
     expect(sfc).toContain(':disabled="importing"')
+  })
+})
+
+describe('SkillsPanel 头像显示', () => {
+  const sfc = readFileSync('src/components/skills/SkillsPanel.vue', 'utf8')
+
+  it('已安装技能卡片把包内头像交给 PanelGlyph', async () => {
+    apiState.skills = [{ ...orgSkill(), avatar: '/tmp/skills/travel/avatars/travel.png' }]
+    const host = mountPanel()
+    await settle()
+
+    const img = skillRow(host)?.querySelector('img')
+    expect(img?.getAttribute('src')).toBe('/api/skills/travel/avatar')
+    expect(sfc).toContain(':src="skillAvatarSrc(skill.id, skill.avatar)"')
+  })
+
+  it('没有头像的技能仍显示首字占位', async () => {
+    const host = mountPanel()
+    await settle()
+    expect(skillRow(host)?.querySelector('img')).toBeNull()
+  })
+
+  it('企业「可启用」技能按 avatarUrl 走市场头像机制，无头像不发请求', async () => {
+    apiState.listAvailableOrgSkills.mockResolvedValue([
+      {
+        id: 'org:travel',
+        slug: 'travel',
+        name: 'travel',
+        description: '差旅报销',
+        library: 'org',
+        version: '1.0.0',
+        sizeBytes: 1024,
+        enabled: false,
+        avatarUrl: '/auth/partner/skills/travel/1.0.0/avatar'
+      },
+      {
+        id: 'org:plain',
+        slug: 'plain',
+        name: 'plain',
+        description: '没有头像',
+        library: 'org',
+        version: '1.0.0',
+        sizeBytes: 1024,
+        enabled: false,
+        avatarUrl: ''
+      }
+    ])
+    const host = mountPanel()
+    await settle()
+
+    // 带 avatarUrl 的条目在 Web 端走本地路由；无头像条目不渲染 img。
+    const imgs = [...host.querySelectorAll('img')].map(img => img.getAttribute('src'))
+    expect(imgs).toContain('/api/skills/available/travel/avatar')
+    expect(host.querySelectorAll('img')).toHaveLength(1)
+    // 结构性断言：只在 avatarUrl 非空时解析 / 渲染。
+    expect(sfc).toContain('const orgAvatarSlugs = computed<Set<string>>')
+    expect(sfc).toContain("if ((item.avatarUrl ?? '').trim()) out.add(item.slug)")
+    expect(sfc).toContain('skillOrgAvatarPath(slug)')
+    expect(sfc).toContain('orgAvatars.value = { ...orgAvatars.value, [slug]: path }')
+    expect(sfc).toContain(':src="orgSkillAvatarSrc(item)"')
   })
 })

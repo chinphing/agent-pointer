@@ -16,6 +16,9 @@ import {
   connectorCliLogout,
   listConnectorMarket,
   installConnectorFromMarket,
+  connectorMarketAvatarPath,
+  skillOrgAvatarPath,
+  orgPluginAvatarPath,
   importConnectorLocal,
   refreshOrgCatalog
 } from './web'
@@ -127,6 +130,20 @@ describe('web connector API', () => {
     const { url, init } = lastCall()
     expect(url.pathname).toBe('/api/connectors/market/a%2Fb/install')
     expect(init?.method).toBe('POST')
+  })
+
+  it('returns the local market avatar route with an encoded slug', async () => {
+    await expect(connectorMarketAvatarPath('a/b')).resolves.toBe(
+      '/api/connectors/market/a%2Fb/avatar'
+    )
+  })
+
+  it('returns the local org-skill avatar route with an encoded slug', async () => {
+    await expect(skillOrgAvatarPath('a/b')).resolves.toBe('/api/skills/available/a%2Fb/avatar')
+  })
+
+  it('returns the local org-plugin avatar route with an encoded slug', async () => {
+    await expect(orgPluginAvatarPath('a/b')).resolves.toBe('/api/plugins/org/a%2Fb/avatar')
   })
 
   it('imports a local connector with a JSON path body', async () => {

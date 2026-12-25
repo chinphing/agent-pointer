@@ -97,4 +97,6 @@ export interface OrgPluginView {
   /** `optional` = 需按需安装；`default_on` = 已自动下发 */
   activation: string
   installed: boolean
+  /** 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。 */
+  avatarUrl?: string
 }

@@ -613,6 +613,10 @@ pub struct RemoteSkill {
     pub library: String,
     /// 相对路径（admin 返回 `/auth/partner/skills/...`），客户端自行拼 base。
     pub url: String,
+    /// 市场头像地址（`/auth/partner/<segment>/<slug>/<version>/avatar`，也可能是绝对 URL）。
+    /// 空串表示没有头像；不进目录哈希，旧缓存缺这个字段也能正常反序列化。
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: String,
 }
 
 fn default_skill_library() -> String {
@@ -1062,6 +1066,52 @@ pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
     }
 }
 
+/// 企业下发包头像缓存根：`{app_data}/org-marketplace/avatars/{skills|plugins}`。
+///
+/// 刻意不放在 `org-skills` / `org-plugins` / `user-skills-dist` 下面——那三个目录
+/// 会被当成本地包目录扫描 / 清理，头像缓存不能混进去。
+fn org_avatar_root(kind: PackageKind) -> Result<PathBuf> {
+    Ok(crate::host::app_data()?
+        .join("org-marketplace")
+        .join("avatars")
+        .join(kind.segment()))
+}
+
+/// 企业下发包（技能 / 插件）头像：读目录缓存 → 取该 slug 的 `avatarUrl` →
+/// 带 Bearer 拉取并缓存到 `{app_data}/org-marketplace/avatars/<kind>/<slug>/<version>`。
+///
+/// 拉取 / 缓存逻辑与连接器市场共用 [`crate::marketplace_avatar::cached_avatar_path`]。
+/// - 目录缓存里没有该 slug，或条目没有 `avatarUrl` → `Ok(None)`（前端回退首字占位）。
+/// - 拉取失败 / 404 → `Ok(None)`，不写负缓存（下次调用会重试）。
+pub async fn org_package_avatar_path(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    slug: &str,
+) -> Result<Option<PathBuf>> {
+    if !crate::marketplace_avatar::is_safe_avatar_slug(slug) {
+        return Ok(None);
+    }
+    let Some(item) = read_catalog_cache(kind)
+        .into_iter()
+        .find(|item| item.slug.trim() == slug.trim())
+    else {
+        return Ok(None);
+    };
+    if item.avatar_url.trim().is_empty() {
+        return Ok(None);
+    }
+    crate::marketplace_avatar::cached_avatar_path(
+        auth,
+        &org_avatar_root(kind)?,
+        crate::marketplace_avatar::RemoteAvatar {
+            slug: &item.slug,
+            version: &item.version,
+            avatar_url: &item.avatar_url,
+        },
+    )
+    .await
+}
+
 /// 目录缓存里的平台技能 id 集合（slug + `name`），用来区分「平台技能」与员工
 /// 自己导入的技能：前者未启用就不进注册表，后者不受影响。
 pub fn platform_skill_ids() -> HashSet<String> {
@@ -1100,6 +1150,9 @@ pub struct AvailableOrgSkill {
     /// 企业策略 `default_on`：没被员工显式关掉时默认启用。
     #[serde(default, rename = "defaultEnabled")]
     pub default_enabled: bool,
+    /// 市场头像地址（目录条目原样透传）；空串表示没有头像。
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: String,
 }
 
 /// 目录条目在 UI 侧的启用键：技能用 `name`（注册表 `SkillDef.id` 口径），缺失时退回 slug。
@@ -1144,6 +1197,7 @@ pub fn available_from_catalog(
                 version: item.version.trim().to_string(),
                 size_bytes: item.size_bytes,
                 default_enabled,
+                avatar_url: item.avatar_url.trim().to_string(),
             }
         })
         .collect()
@@ -1771,6 +1825,7 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
         activation: "optional".to_string(),
         library: "org".to_string(),
         url: format!("/auth/partner/skills/{slug}/1.0.0/download"),
+        avatar_url: String::new(),
     }
 }
 
@@ -2896,5 +2951,165 @@ mod tests {
             );
             assert_eq!(auth.access_token().as_deref(), Some("good-token"));
         }
+    }
+
+    #[test]
+    fn remote_catalog_deserializes_avatar_url_and_passes_it_to_available() {
+        let raw = serde_json::json!({
+            "catalogHash": "c",
+            "skills": [
+                {
+                    "slug": "travel",
+                    "name": "travel",
+                    "version": "1.0.0",
+                    "hash": "h",
+                    "url": "/auth/partner/skills/travel/1.0.0/download",
+                    "avatarUrl": "/auth/partner/skills/travel/1.0.0/avatar"
+                },
+                {
+                    "slug": "plain",
+                    "name": "plain",
+                    "version": "1.0.0",
+                    "hash": "h2",
+                    "url": "/auth/partner/skills/plain/1.0.0/download"
+                }
+            ]
+        });
+        let catalog: Catalog = serde_json::from_value(raw).expect("catalog");
+        assert_eq!(
+            catalog.skills[0].avatar_url,
+            "/auth/partner/skills/travel/1.0.0/avatar"
+        );
+        assert_eq!(catalog.skills[1].avatar_url, "");
+
+        let available = available_from_catalog(catalog.skills, &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            available[0].avatar_url,
+            "/auth/partner/skills/travel/1.0.0/avatar"
+        );
+        assert_eq!(available[1].avatar_url, "");
+        let value = serde_json::to_value(&available[0]).expect("json");
+        assert_eq!(value["avatarUrl"], "/auth/partner/skills/travel/1.0.0/avatar");
+    }
+
+    #[tokio::test]
+    async fn org_package_avatar_path_caches_skill_and_plugin_avatars() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let server = MockServer::start().await;
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/skills/travel/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/plugins/expert/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/skills/gone/1.0.0/avatar"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut travel = remote("travel", "h1");
+        travel.avatar_url = "/auth/partner/skills/travel/1.0.0/avatar".into();
+        let mut gone = remote("gone", "h2");
+        gone.avatar_url = "/auth/partner/skills/gone/1.0.0/avatar".into();
+        let mut expert = remote("expert", "h3");
+        expert.avatar_url = "/auth/partner/plugins/expert/1.0.0/avatar".into();
+
+        // 目录缓存：技能放 org-skills 缓存根，插件放 org-plugins 缓存根。
+        let skill_cache = external::org_skills_cache_dir().expect("skill cache");
+        write_catalog_cache(&skill_cache, &catalog_with(vec![travel, gone, remote("plain", "h4")]))
+            .expect("write skill catalog");
+        let plugin_cache = org_plugins_cache_dir().expect("plugin cache");
+        write_catalog_cache(&plugin_cache, &catalog_with(vec![expert])).expect("write plugin catalog");
+
+        let auth = PlatformAuthManager::new();
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "tester".into(),
+                nickname: Some("tester".into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        auth.set_request_base_for_test(&server.uri());
+
+        let skill_path = org_package_avatar_path(&auth, PackageKind::Skill, "travel")
+            .await
+            .expect("skill avatar")
+            .expect("skill avatar present");
+        assert_eq!(
+            skill_path,
+            temp.path().join("org-marketplace/avatars/skills/travel/1.0.0")
+        );
+        assert_eq!(std::fs::read(&skill_path).expect("read"), png);
+        // 缓存根不能落在会被扫描 / 清理的包目录下面。
+        assert!(!skill_path.starts_with(&skill_cache));
+        assert!(!skill_path.starts_with(user_skills_dist_cache_dir().expect("dist")));
+
+        // 第二次命中本地缓存：mock 的 expect(1) 保证不会再次请求。
+        let again = org_package_avatar_path(&auth, PackageKind::Skill, "travel")
+            .await
+            .expect("again")
+            .expect("present");
+        assert_eq!(again, skill_path);
+
+        let plugin_path = org_package_avatar_path(&auth, PackageKind::Plugin, "expert")
+            .await
+            .expect("plugin avatar")
+            .expect("plugin avatar present");
+        assert_eq!(
+            plugin_path,
+            temp.path().join("org-marketplace/avatars/plugins/expert/1.0.0")
+        );
+        assert!(!plugin_path.starts_with(&plugin_cache));
+        assert_eq!(std::fs::read(&plugin_path).expect("read"), png);
+
+        // 404 / 没 avatarUrl / 目录里没有 / 非法 slug：都返回 None，不写负缓存。
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "gone")
+            .await
+            .expect("gone")
+            .is_none());
+        assert!(!temp
+            .path()
+            .join("org-marketplace/avatars/skills/gone/1.0.0")
+            .exists());
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "plain")
+            .await
+            .expect("plain")
+            .is_none());
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "missing")
+            .await
+            .expect("missing")
+            .is_none());
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "../escape")
+            .await
+            .expect("bad slug")
+            .is_none());
+
+        crate::storage::clear_test_app_data_dir();
+        drop(_guard);
     }
 }

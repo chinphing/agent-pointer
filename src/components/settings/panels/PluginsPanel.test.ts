@@ -60,6 +60,25 @@ describe('PluginsPanel 专家详情技能展示', () => {
   })
 })
 
+describe('PluginsPanel 头像显示', () => {
+  it('企业未安装插件按 avatarUrl 走市场头像机制，无头像不发请求', () => {
+    expect(sfc).toContain("import { expertAvatarSrc, orgPluginAvatarSrc } from '../../../lib/summonAvatars'")
+    expect(sfc).toContain('const orgAvatarSlugs = computed<Set<string>>')
+    expect(sfc).toContain("if ((item.avatarUrl ?? '').trim()) out.add(item.slug)")
+    expect(sfc).toContain('orgPluginAvatarPath(slug)')
+    expect(sfc).toContain('orgAvatars.value = { ...orgAvatars.value, [slug]: path }')
+    expect(sfc).toContain('void resolveOrgAvatar(item.slug)')
+    expect(sfc).toContain(':src="orgAvatarFor(p)"')
+    // 企业「可启用」区不再固定首字占位。
+    expect(sfc).not.toContain('<PanelGlyph :name="p.name" :seed="p.slug" size="md" />')
+  })
+
+  it('已安装插件继续用 expertAvatarSrc 读本地包内头像', () => {
+    expect(sfc).toContain('expertAvatarSrc(p.pluginId, p.avatar)')
+    expect(sfc).toContain('expertAvatarSrc(detailPlugin.pluginId, detailPlugin.avatar)')
+  })
+})
+
 describe('PluginsPanel 导入菜单稳定性', () => {
   it('触发按钮阻止冒泡，点击不会被全局 click 监听立即关掉', () => {
     expect(sfc).toContain('@click.stop="toggleImportMenu"')

@@ -44,6 +44,32 @@ pub struct ZipSummary {
     pub dir_hash: String,
     pub size_bytes: i64,
     pub entries: usize,
+    /// 包内头像原始字节（规则同客户端 `plugin_avatar_path`：
+    /// `avatars/` 下按文件名排序第一张 png/jpg/jpeg/webp/svg，回退 `assets/avatar.png`）。
+    pub avatar: Option<Vec<u8>>,
+}
+
+const AVATAR_DIR: &str = "avatars/";
+const AVATAR_FALLBACK: &str = "assets/avatar.png";
+const AVATAR_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg"];
+
+/// 头像候选：返回 `(优先级, 排序键)`。`avatars/` 下的直接图片优先于 `assets/avatar.png`。
+fn avatar_candidate_rank(normalized: &str) -> Option<(u8, String)> {
+    if let Some(rest) = normalized.strip_prefix(AVATAR_DIR) {
+        if !rest.is_empty() && !rest.contains('/') {
+            let is_image = rest
+                .rsplit_once('.')
+                .map(|(_, ext)| AVATAR_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                .unwrap_or(false);
+            if is_image {
+                return Some((0, normalized.to_string()));
+            }
+        }
+    }
+    if normalized == AVATAR_FALLBACK {
+        return Some((1, normalized.to_string()));
+    }
+    None
 }
 
 fn normalize_entry(name: &str) -> String {
@@ -95,6 +121,8 @@ pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
 
     let mut entries = 0usize;
     let mut has_manifest = false;
+    // 头像：`avatars/` 下按文件名排序第一张图片，回退 `assets/avatar.png`。
+    let mut avatar: Option<(u8, String, Vec<u8>)> = None;
 
     for index in 0..archive.len() {
         let mut entry = archive
@@ -136,6 +164,19 @@ pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
             return Err(anyhow!("条目 {entry_name} 解压后超限"));
         }
 
+        // 复用这一遍读取顺手抽出头像：只保留最终选中的那一份字节。
+        if let Some((rank, key)) = avatar_candidate_rank(&normalized) {
+            let replace = match &avatar {
+                None => true,
+                Some((best_rank, best_key, _)) => {
+                    (rank, key.as_str()) < (*best_rank, best_key.as_str())
+                }
+            };
+            if replace {
+                avatar = Some((rank, key, std::mem::take(&mut sink)));
+            }
+        }
+
         if is_connector {
             // 连接器清单必须直接位于 zip 根目录（`sub/mcp.json` 不算）。
             if CONNECTOR_MANIFEST_NAMES.contains(&normalized.as_str()) {
@@ -168,6 +209,7 @@ pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
         dir_hash: sha256_hex(bytes),
         size_bytes: bytes.len() as i64,
         entries,
+        avatar: avatar.map(|(_, _, bytes)| bytes),
     })
 }
 
@@ -238,6 +280,99 @@ fn blob_rel_path(resource_id: &str, version: &str) -> String {
     format!("skills/{resource_id}/{version}.zip")
 }
 
+/// 头像独立文件相对路径：`avatars/<resource_id>/<version>.avatar`。
+///
+/// 版本号只禁止 `/ \ ? #` 与空白，可能是 `..`；加 `.avatar` 后缀后
+/// `..` 会变成 `...avatar` 这样的普通文件名，不会变成上级目录。
+fn avatar_rel_path(resource_id: &str, version: &str) -> String {
+    format!("avatars/{resource_id}/{version}.avatar")
+}
+
+/// 头像独立文件路径。
+pub fn avatar_path(data_dir: &Path, resource_id: &str, version: &str) -> PathBuf {
+    data_dir.join(avatar_rel_path(resource_id, version))
+}
+
+/// 头像文件是否已落盘。
+pub fn has_avatar(data_dir: &Path, resource_id: &str, version: &str) -> bool {
+    avatar_path(data_dir, resource_id, version).is_file()
+}
+
+/// 按文件头识别头像 MIME（独立头像文件没有扩展名可依赖）。
+pub fn avatar_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if looks_like_svg(bytes) {
+        return "image/svg+xml";
+    }
+    "application/octet-stream"
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with("<svg")
+        || (text.starts_with("<?xml") && text.to_ascii_lowercase().contains("<svg"))
+}
+
+/// 原子写入头像文件：先写同目录 `.part` 再 rename。
+fn write_avatar(data_dir: &Path, resource_id: &str, version: &str, bytes: &[u8]) -> Result<()> {
+    let path = avatar_path(data_dir, resource_id, version);
+    let parent = path.parent().ok_or_else(|| anyhow!("非法的头像存储路径"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!("{version}.avatar.{}.part", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// 读取独立头像文件；不存在返回 `None`。不读 zip。
+pub fn read_avatar(
+    data_dir: &Path,
+    resource_id: &str,
+    version: &str,
+) -> Result<Option<(Vec<u8>, &'static str)>> {
+    let path = avatar_path(data_dir, resource_id, version);
+    // 文件不存在直接返回 None：不要拿未 canonicalize 的路径去和 canonical root 比。
+    if !path.is_file() {
+        return Ok(None);
+    }
+    // 兜底：不允许读到 data_dir 之外。
+    let canonical_root = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+    if !canonical.starts_with(&canonical_root) {
+        return Err(anyhow!("非法的存储路径"));
+    }
+    match std::fs::read(&canonical) {
+        Ok(bytes) => {
+            let mime = avatar_mime(&bytes);
+            Ok(Some((bytes, mime)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// 上传一个版本：先校验，再落盘，最后写库。
 pub async fn add_version(
     store: &AdminStore,
@@ -281,12 +416,24 @@ pub async fn add_version(
     }
     // 先写临时文件再改名：中途失败不会留下半个包。
     let tmp = absolute.with_extension("zip.part");
-    {
+    let write_result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        std::fs::rename(&tmp, &absolute)?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, &absolute)?;
+    // 头像独立落盘（不建表）：与 zip 同版本；失败时回滚已写入的 zip。
+    if let Some(avatar) = summary.avatar.as_deref() {
+        if let Err(err) = write_avatar(data_dir, resource_id, &version, avatar) {
+            let _ = std::fs::remove_file(&absolute);
+            return Err(err);
+        }
+    }
 
     let id = random_id();
     let insert = store.sql(
@@ -294,7 +441,7 @@ pub async fn add_version(
          (id, resource_id, version, dir_hash, blob_path, size_bytes, uploaded_by, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(sqlx::AssertSqlSafe(insert.as_str()))
+    let inserted = sqlx::query::<Any>(sqlx::AssertSqlSafe(insert.as_str()))
         .bind(&id)
         .bind(resource_id)
         .bind(&version)
@@ -304,7 +451,12 @@ pub async fn add_version(
         .bind(uploaded_by)
         .bind(now_ts())
         .execute(store.pool())
-        .await?;
+        .await;
+    if let Err(err) = inserted {
+        let _ = std::fs::remove_file(&absolute);
+        let _ = std::fs::remove_file(avatar_path(data_dir, resource_id, &version));
+        return Err(err.into());
+    }
 
     Ok(SkillVersion {
         id,
@@ -425,6 +577,8 @@ pub async fn delete_version(
             let _ = std::fs::remove_file(data_dir.join(rel));
         }
     }
+    // 头像独立文件随版本一起删除。
+    let _ = std::fs::remove_file(avatar_path(data_dir, &version.resource_id, &version.version));
     let del = store.sql("DELETE FROM resource_versions WHERE id = ?");
     let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(del.as_str()))
         .bind(version_id)
@@ -451,6 +605,77 @@ pub async fn read_blob(data_dir: &Path, version_id: &str, store: &AdminStore) ->
         return Err(anyhow!("非法的存储路径"));
     }
     Ok(std::fs::read(canonical)?)
+}
+
+/// 头像回填统计。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AvatarBackfillReport {
+    pub scanned: usize,
+    pub written: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// 幂等回填技能 / 插件 / 连接器版本头像：扫 `resource_versions`，缺头像文件的
+/// 打开对应 zip 一次并落盘。
+///
+/// 只在启动时跑一次（幂等），**不**放在头像 URL 首次访问里（访问头像绝不能解压 zip）。
+/// 已有头像文件的版本直接跳过；没有头像的包下次启动会再检查一遍。
+pub async fn backfill_avatars(store: &AdminStore, data_dir: &Path) -> Result<AvatarBackfillReport> {
+    let sql = store.sql(
+        "SELECT rv.resource_id, rv.version, rv.blob_path, r.kind
+           FROM resource_versions rv
+           JOIN resources r ON r.id = rv.resource_id
+          WHERE r.kind IN (?, ?, ?)
+          ORDER BY rv.created_at ASC, rv.id ASC",
+    );
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(KIND_SKILL)
+        .bind(KIND_PLUGIN)
+        .bind(KIND_CONNECTOR)
+        .fetch_all(store.pool())
+        .await?;
+    let mut report = AvatarBackfillReport::default();
+    for row in rows {
+        report.scanned += 1;
+        let resource_id: String = row.try_get(0)?;
+        let version: String = row.try_get(1)?;
+        let blob_path: Option<String> = row.try_get(2)?;
+        let kind: String = row.try_get(3)?;
+        if has_avatar(data_dir, &resource_id, &version) {
+            report.skipped += 1;
+            continue;
+        }
+        let Some(blob_path) = blob_path else {
+            report.skipped += 1;
+            continue;
+        };
+        let bytes = match std::fs::read(data_dir.join(&blob_path)) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                log::warn!("头像回填：读取 {resource_id}/{version} 的 zip 失败：{err}");
+                report.failed += 1;
+                continue;
+            }
+        };
+        match inspect_zip(&bytes, &kind) {
+            Ok(summary) => match summary.avatar.as_deref() {
+                Some(avatar) => match write_avatar(data_dir, &resource_id, &version, avatar) {
+                    Ok(()) => report.written += 1,
+                    Err(err) => {
+                        log::warn!("头像回填：写入 {resource_id}/{version} 失败：{err:#}");
+                        report.failed += 1;
+                    }
+                },
+                None => report.skipped += 1,
+            },
+            Err(err) => {
+                log::warn!("头像回填：解析 {resource_id}/{version} 的 zip 失败：{err:#}");
+                report.failed += 1;
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// 找到某技能资源下、指定版本号的版本记录。
@@ -505,6 +730,30 @@ pub fn build_zip_with_entries(entries: &[(&str, &str)]) -> Vec<u8> {
         writer.finish().expect("finish zip");
     }
     buffer
+}
+
+/// 与 `build_zip_with_entries` 相同，但条目内容是原始字节（测试里放 PNG 头像等）。
+pub fn build_zip_with_raw_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    let mut buffer = Vec::new();
+    {
+        let cursor = Cursor::new(&mut buffer);
+        let mut writer = zip::ZipWriter::new(cursor);
+        let options = SimpleFileOptions::default();
+        for (name, body) in entries {
+            writer.start_file(*name, options).expect("start entry");
+            writer.write_all(body).expect("write entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+    buffer
+}
+
+/// 测试用最小 PNG 字节（只要求文件头可被识别）。
+pub fn test_png(tag: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    out.extend_from_slice(tag);
+    out
 }
 
 pub fn temp_data_dir(tag: &str) -> PathBuf {
@@ -799,6 +1048,234 @@ mod tests {
             .await
             .expect_err("not a skill");
         assert!(err.to_string().contains("技能"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    async fn connector(store: &AdminStore, slug: &str) -> String {
+        resources::create(
+            store,
+            DEFAULT_TENANT,
+            KIND_CONNECTOR,
+            slug,
+            slug,
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector")
+        .id
+    }
+
+    #[test]
+    fn connector_zip_extracts_avatar_from_sorted_avatars_dir() {
+        let a = test_png(b"a");
+        let b = test_png(b"b");
+        let fallback = test_png(b"fallback");
+        let zip = build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("avatars/b.png", &b),
+            ("avatars/a.png", &a),
+            ("avatars/notes.txt", b"not an image"),
+            ("assets/avatar.png", &fallback),
+        ]);
+        let summary = inspect_zip(&zip, KIND_CONNECTOR).expect("inspect");
+        assert_eq!(summary.avatar.as_deref(), Some(a.as_slice()));
+    }
+
+    #[test]
+    fn connector_zip_falls_back_to_assets_avatar() {
+        let fallback = test_png(b"fallback");
+        let zip = build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("avatars/readme.txt", b"no image"),
+            ("assets/avatar.png", &fallback),
+        ]);
+        let summary = inspect_zip(&zip, KIND_CONNECTOR).expect("inspect");
+        assert_eq!(summary.avatar.as_deref(), Some(fallback.as_slice()));
+
+        let no_avatar = build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let summary = inspect_zip(&no_avatar, KIND_CONNECTOR).expect("inspect");
+        assert!(summary.avatar.is_none());
+    }
+
+    #[test]
+    fn avatar_mime_sniffs_magic_bytes() {
+        assert_eq!(avatar_mime(&test_png(b"x")), "image/png");
+        assert_eq!(avatar_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+        assert_eq!(
+            avatar_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+            "image/webp"
+        );
+        assert_eq!(
+            avatar_mime(b"<?xml version=\"1.0\"?><svg xmlns=\"x\"></svg>"),
+            "image/svg+xml"
+        );
+        assert_eq!(avatar_mime(b"<svg></svg>"), "image/svg+xml");
+        assert_eq!(avatar_mime(b"plain"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn add_version_persists_avatar_and_delete_removes_it() {
+        let store = store().await;
+        let data_dir = temp_data_dir("avatar");
+        let rid = connector(&store, "feishu").await;
+        let png = test_png(b"feishu");
+        let zip = build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("avatars/feishu.png", &png),
+        ]);
+        let v1 = add_version(&store, &data_dir, &rid, "1.0.0", &zip, None)
+            .await
+            .expect("add");
+        assert!(has_avatar(&data_dir, &rid, "1.0.0"));
+        assert!(!data_dir.join(blob_rel_path(&rid, "1.0.0")).with_extension("zip.part").exists());
+
+        let (bytes, mime) = read_avatar(&data_dir, &rid, "1.0.0")
+            .expect("read")
+            .expect("present");
+        assert_eq!(bytes, png);
+        assert_eq!(mime, "image/png");
+
+        // 删除版本后头像文件一并删除，read_avatar 返回 None。
+        publish(&store, &rid, &v1.id).await.expect("publish");
+        let v2_zip = build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let v2 = add_version(&store, &data_dir, &rid, "1.1.0", &v2_zip, None)
+            .await
+            .expect("v2");
+        publish(&store, &rid, &v2.id).await.expect("publish v2");
+        assert!(delete_version(&store, &data_dir, &v1.id).await.expect("del"));
+        assert!(!has_avatar(&data_dir, &rid, "1.0.0"));
+        assert!(read_avatar(&data_dir, &rid, "1.0.0").expect("read").is_none());
+        // 无头像的版本不会生成空头像文件。
+        assert!(!has_avatar(&data_dir, &rid, "1.1.0"));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn dotdot_version_avatar_stays_inside_avatar_dir() {
+        let store = store().await;
+        let data_dir = temp_data_dir("avatar-dotdot");
+        let rid = connector(&store, "dotdot").await;
+        let png = test_png(b"dotdot");
+        let zip = build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("avatars/dotdot.png", &png),
+        ]);
+        add_version(&store, &data_dir, &rid, "..", &zip, None)
+            .await
+            .expect("add ..");
+        let path = avatar_path(&data_dir, &rid, "..");
+        assert!(path.is_file(), "头像应落在 avatars/<rid>/...avatar: {}", path.display());
+        assert_eq!(
+            path.parent(),
+            Some(data_dir.join("avatars").join(&rid).as_path())
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn backfill_avatars_writes_missing_and_is_idempotent() {
+        let store = store().await;
+        let data_dir = temp_data_dir("avatar-backfill");
+        let rid = connector(&store, "feishu").await;
+        let png = test_png(b"backfill");
+        let zip = build_zip_with_raw_entries(&[
+            ("cli.json", br#"{"init":[]}"#),
+            ("assets/avatar.png", &png),
+        ]);
+        add_version(&store, &data_dir, &rid, "1.0.0", &zip, None)
+            .await
+            .expect("add");
+
+        // 模拟历史版本：头像文件不存在（旧数据只有 zip）。
+        std::fs::remove_file(avatar_path(&data_dir, &rid, "1.0.0")).expect("remove avatar");
+        assert!(!has_avatar(&data_dir, &rid, "1.0.0"));
+
+        let report = backfill_avatars(&store, &data_dir).await.expect("backfill");
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.written, 1);
+        assert_eq!(report.failed, 0);
+        let (bytes, mime) = read_avatar(&data_dir, &rid, "1.0.0").expect("read").expect("present");
+        assert_eq!(bytes, png);
+        assert_eq!(mime, "image/png");
+
+        // 再跑一次：已存在则跳过，不重写。
+        let again = backfill_avatars(&store, &data_dir).await.expect("backfill again");
+        assert_eq!(again.scanned, 1);
+        assert_eq!(again.written, 0);
+        assert_eq!(again.skipped, 1);
+
+        // 技能与插件也参与回填（同一套头像抽取规则）：带 avatars/ 的写头像，
+        // 没头像的只计 skipped。
+        let sid = skill(&store, "travel").await;
+        let skill_zip = build_zip_with_raw_entries(&[
+            ("SKILL.md", b"# travel"),
+            ("avatars/travel.png", &png),
+        ]);
+        add_version(&store, &data_dir, &sid, "1.0.0", &skill_zip, None)
+            .await
+            .expect("skill");
+        let pid = resources::create(
+            &store,
+            DEFAULT_TENANT,
+            KIND_PLUGIN,
+            "expert",
+            "专家",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("plugin")
+        .id;
+        let plugin_zip = build_zip_with_raw_entries(&[
+            ("pointer-plugin.toml", "id = \"expert\"\nname = \"expert\"\n".as_bytes()),
+            ("assets/avatar.png", &png),
+        ]);
+        add_version(&store, &data_dir, &pid, "1.0.0", &plugin_zip, None)
+            .await
+            .expect("plugin version");
+        let sid_plain = skill(&store, "plain").await;
+        add_version(
+            &store,
+            &data_dir,
+            &sid_plain,
+            "1.0.0",
+            &build_test_zip("# p", &[]),
+            None,
+        )
+        .await
+        .expect("plain skill");
+        // 模拟历史版本：add_version 已经落过头像，回填前先删掉。
+        std::fs::remove_file(avatar_path(&data_dir, &sid, "1.0.0")).expect("remove skill avatar");
+        std::fs::remove_file(avatar_path(&data_dir, &pid, "1.0.0")).expect("remove plugin avatar");
+        assert!(!has_avatar(&data_dir, &sid, "1.0.0"));
+        assert!(!has_avatar(&data_dir, &pid, "1.0.0"));
+
+        let third = backfill_avatars(&store, &data_dir).await.expect("backfill third");
+        assert_eq!(third.scanned, 4);
+        assert_eq!(third.written, 2);
+        assert_eq!(third.skipped, 2);
+        assert_eq!(third.failed, 0);
+        assert!(has_avatar(&data_dir, &sid, "1.0.0"));
+        assert!(has_avatar(&data_dir, &pid, "1.0.0"));
+        assert!(!has_avatar(&data_dir, &sid_plain, "1.0.0"));
+        let (skill_bytes, skill_mime) = read_avatar(&data_dir, &sid, "1.0.0")
+            .expect("read skill avatar")
+            .expect("skill avatar present");
+        assert_eq!(skill_bytes, png);
+        assert_eq!(skill_mime, "image/png");
+
+        // 全部已有头像（或确实没有头像）：再跑不重写。
+        let fourth = backfill_avatars(&store, &data_dir).await.expect("backfill fourth");
+        assert_eq!(fourth.scanned, 4);
+        assert_eq!(fourth.written, 0);
+        assert_eq!(fourth.skipped, 4);
+
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

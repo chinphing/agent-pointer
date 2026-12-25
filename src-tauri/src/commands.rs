@@ -912,6 +912,9 @@ pub struct OrgPluginView {
     /// `optional` / `default_on`
     pub activation: String,
     pub installed: bool,
+    /// 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。
+    #[serde(rename = "avatarUrl")]
+    pub avatar_url: String,
 }
 
 /// 列出企业提供的插件（读上次同步下来的目录缓存，不联网）。
@@ -934,8 +937,39 @@ pub fn list_org_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<OrgPlugin
             version: item.version,
             size_bytes: item.size_bytes,
             activation: item.activation,
+            avatar_url: item.avatar_url.trim().to_string(),
         })
         .collect())
+}
+
+/// 企业技能（未安装的「可启用」项）头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径。
+#[tauri::command]
+pub async fn skill_org_avatar(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Option<String>, String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let path = state
+        .inner()
+        .skill_org_avatar_path(&slug)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// 企业插件（未安装项）头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径。
+#[tauri::command]
+pub async fn org_plugin_avatar(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Option<String>, String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let path = state
+        .inner()
+        .org_plugin_avatar_path(&slug)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
 }
 
 /// 按需安装一个企业插件（`optional` 的走这里；`default_on` 后台已自动下过）。
@@ -2710,6 +2744,21 @@ pub async fn connector_market_install(
         .connector_market_install(&uid, &slug)
         .await
         .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器市场头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径；无头像 / 失败返回 null。
+#[tauri::command]
+pub async fn connector_market_avatar(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Option<String>, String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let path = state
+        .inner()
+        .connector_market_avatar_path(&slug)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
 }
 
 /// 连接器：导入本地目录包（目录名作 id），进阻塞池。

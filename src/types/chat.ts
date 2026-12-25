@@ -1040,6 +1040,8 @@ export interface SkillDef {
   userInvocable?: boolean
   /** `disable-model-invocation`：为 true 时不进模型可见技能列表。 */
   disableModelInvocation?: boolean
+  /** 技能包内头像文件路径（`avatars/*` / `assets/avatar.png`）；没有头像时缺省。 */
+  avatar?: string | null
 }
 
 /**
@@ -1058,6 +1060,8 @@ export interface AvailableOrgSkill {
   sizeBytes: number
   /** 该用户当前是否已启用：`true` 但不在技能列表里 = 正在下载。 */
   enabled: boolean
+  /** 控制面头像地址（`/auth/partner/skills/<slug>/<version>/avatar`）；没有头像时为空串。 */
+  avatarUrl?: string
 }
 
 export interface ExternalSkillSource {

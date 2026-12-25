@@ -525,6 +525,18 @@ export async function installConnectorFromMarket(slug: string): Promise<Connecto
   return await invoke<ConnectorView>('connector_market_install', { slug })
 }
 
+export async function connectorMarketAvatarPath(slug: string): Promise<string | null> {
+  return await invoke<string | null>('connector_market_avatar', { slug })
+}
+
+export async function skillOrgAvatarPath(slug: string): Promise<string | null> {
+  return await invoke<string | null>('skill_org_avatar', { slug })
+}
+
+export async function orgPluginAvatarPath(slug: string): Promise<string | null> {
+  return await invoke<string | null>('org_plugin_avatar', { slug })
+}
+
 export async function importConnectorLocal(path: string): Promise<ConnectorView> {
   return await invoke<ConnectorView>('connector_import_local', { path })
 }

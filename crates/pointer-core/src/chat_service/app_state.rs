@@ -1982,6 +1982,45 @@ impl AppState {
         ))
     }
 
+    /// 连接器市场头像：按 slug 取目录里的 `avatarUrl`，带 Bearer 拉取并缓存到本地，
+    /// 返回本地缓存路径；没有头像或拉取失败返回 `None`（前端回退首字占位）。
+    pub async fn connector_market_avatar_path(
+        &self,
+        slug: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        let auth = self.active_platform_auth();
+        crate::connectors::market::connector_market_avatar_path(&auth, slug).await
+    }
+
+    /// 企业下发包（技能 / 插件）头像：读目录缓存里的 `avatarUrl`，带 Bearer 拉取并缓存，
+    /// 返回本地缓存路径；没有头像或拉取失败返回 `None`（前端回退首字占位）。
+    pub async fn org_package_avatar_path(
+        &self,
+        kind: crate::skills::org_sync::PackageKind,
+        slug: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        let auth = self.active_platform_auth();
+        crate::skills::org_sync::org_package_avatar_path(&auth, kind, slug).await
+    }
+
+    /// 企业技能（未安装的「可启用」项）头像。
+    pub async fn skill_org_avatar_path(
+        &self,
+        slug: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        self.org_package_avatar_path(crate::skills::org_sync::PackageKind::Skill, slug)
+            .await
+    }
+
+    /// 企业插件（未安装项）头像。
+    pub async fn org_plugin_avatar_path(
+        &self,
+        slug: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        self.org_package_avatar_path(crate::skills::org_sync::PackageKind::Plugin, slug)
+            .await
+    }
+
     /// 连接器：后台同步一次（拉目录写缓存 → 按 scope 下载 → default_on 自动启用）。
     ///
     /// 只在确实安装/升级了已启用连接器或新启用了 `default_on` 时，才重写合并
@@ -2216,6 +2255,23 @@ impl AppState {
             .connectors
             .get_for(env.as_ref(), connector_id)
             .and_then(|pkg| crate::connectors::registry::connector_avatar_path(&pkg.dir)))
+    }
+
+    /// 已安装技能的头像文件路径（包内 `avatars/*` 图片，回退 `assets/avatar.png`）。
+    ///
+    /// 从注册表取（持有宿主路径），不读 `skills_for_ui` 的沙箱改写副本。
+    pub fn skill_avatar_path(
+        &self,
+        session_user_id: &str,
+        skill_id: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        Ok(self
+            .skills_for(session_user_id)
+            .list()
+            .into_iter()
+            .find(|skill| skill.id == skill_id)
+            .and_then(|skill| skill.avatar)
+            .map(std::path::PathBuf::from))
     }
 
     /// 连接器 OAuth：取 HTTP MCP 端点 URL 与已解析请求头（占位符缺失时 fail closed）。
@@ -5923,6 +5979,7 @@ mod active_main_task_board_tests {
                 activation: "optional".into(),
                 library: "org".into(),
                 url: "/auth/partner/skills/travel/1.0.0/download".into(),
+                avatar_url: String::new(),
             }],
             catalog_hash: "c1".into(),
         };

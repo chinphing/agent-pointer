@@ -1024,6 +1024,11 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
         .route("/api/skills/available", get(list_available_skills))
+        .route(
+            "/api/skills/available/:slug/avatar",
+            get(skill_org_avatar),
+        )
+        .route("/api/skills/:skill_id/avatar", get(skill_avatar))
         .route("/api/org/refresh", post(refresh_org_catalog))
         .route("/api/skills/effective", get(get_effective_skill_ids))
         .route("/api/skills/external-probe", get(probe_external_skills))
@@ -1036,6 +1041,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/plugins/import-zip", post(import_plugin_zip))
         .route("/api/plugins/discover", post(discover_plugins))
         .route("/api/plugins/:plugin_id/avatar", get(plugin_avatar))
+        .route("/api/plugins/org/:slug/avatar", get(org_plugin_avatar))
         .route("/api/plugins/:plugin_id/enable", post(enable_plugin))
         .route("/api/plugins/:plugin_id/disable", post(disable_plugin))
         .route("/api/plugins/:plugin_id/uninstall", post(uninstall_plugin))
@@ -1048,6 +1054,10 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/api/connectors/market/:slug/install",
             post(install_connector_market),
+        )
+        .route(
+            "/api/connectors/market/:slug/avatar",
+            get(connector_market_avatar),
         )
         .route(
             "/api/connectors/import-local",
@@ -1752,6 +1762,134 @@ async fn list_connector_market(
     Ok(Json(catalog))
 }
 
+/// 连接器市场头像：懒加载回源（控制面带 Bearer 拉取并缓存到本地）后返回图片字节。
+///
+/// `<img>` 不能带 Bearer，所以 Web 端由本地 server 代取；没有头像 / 拉取失败统一 404，
+/// 让前端回退首字占位（不做负缓存）。
+async fn connector_market_avatar(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let path = state
+        .core
+        .connector_market_avatar_path(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("connector market avatar not found")));
+    };
+    cached_avatar_response(path, "connector market").await
+}
+
+/// 读市场头像缓存文件（无扩展名，按文件头判 MIME）并返回图片响应。
+async fn cached_avatar_response(
+    path: std::path::PathBuf,
+    label: &str,
+) -> Result<Response, ApiError> {
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("read {label} avatar failed: {e}")))?;
+    let mime = avatar_mime_from_bytes(&bytes);
+    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+}
+
+/// 读本地包内头像文件（按扩展名判 MIME）并返回图片响应。
+async fn local_avatar_response(
+    path: std::path::PathBuf,
+    label: &str,
+) -> Result<Response, ApiError> {
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("read {label} avatar failed: {e}")))?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "image/png",
+    };
+    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+}
+
+/// 企业技能（未安装的「可启用」项）头像：懒加载回源（控制面带 Bearer 拉取并缓存）。
+async fn skill_org_avatar(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let path = state
+        .core
+        .skill_org_avatar_path(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("skill market avatar not found")));
+    };
+    cached_avatar_response(path, "skill market").await
+}
+
+/// 企业插件（未安装项）头像：懒加载回源（控制面带 Bearer 拉取并缓存）。
+async fn org_plugin_avatar(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let path = state
+        .core
+        .org_plugin_avatar_path(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("plugin market avatar not found")));
+    };
+    cached_avatar_response(path, "plugin market").await
+}
+
+/// 已安装技能头像（包内 `avatars/*` 图片 / `assets/avatar.png`）。
+async fn skill_avatar(
+    State(state): State<ServerState>,
+    Path(skill_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let path = spawn_blocking_web(&state, move || core.skill_avatar_path(&uid, &skill_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skill avatar task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("skill avatar not found")));
+    };
+    local_avatar_response(path, "skill").await
+}
+
+/// 按文件头识别头像 MIME（市场头像缓存文件没有扩展名）。
+fn avatar_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if text.starts_with("<svg")
+        || (text.starts_with("<?xml") && text.to_ascii_lowercase().contains("<svg"))
+    {
+        return "image/svg+xml";
+    }
+    "application/octet-stream"
+}
+
 /// 连接器市场：按 slug 下载并安装远端包。
 async fn install_connector_market(
     State(state): State<ServerState>,
@@ -1804,21 +1942,7 @@ async fn connector_avatar(
     let Some(path) = path else {
         return Err(ApiError(anyhow::anyhow!("connector avatar not found")));
     };
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ApiError(anyhow::anyhow!("read connector avatar failed: {e}")))?;
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        _ => "image/png",
-    };
-    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+    local_avatar_response(path, "connector").await
 }
 
 async fn enable_connector(
@@ -2067,21 +2191,7 @@ async fn plugin_avatar(
     let Some(path) = path else {
         return Err(ApiError(anyhow::anyhow!("plugin avatar not found")));
     };
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ApiError(anyhow::anyhow!("read plugin avatar failed: {e}")))?;
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        _ => "image/png",
-    };
-    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+    local_avatar_response(path, "plugin").await
 }
 
 async fn enable_plugin(

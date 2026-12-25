@@ -5,14 +5,14 @@ const { t, locale } = useI18n()
 
 const emit = defineEmits<{ (e: 'summoned'): void }>()
 
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal } from 'lucide-vue-next'
 import PanelHeader from '../PanelHeader.vue'
 import PanelGlyph from '../PanelGlyph.vue'
 import PanelSearch from '../PanelSearch.vue'
 import PanelTabs from '../PanelTabs.vue'
 import { isTauriRuntime } from '../../../lib/runtime'
-import { expertAvatarSrc } from '../../../lib/summonAvatars'
+import { expertAvatarSrc, orgPluginAvatarSrc } from '../../../lib/summonAvatars'
 import { localizedPrompt } from '../../../lib/summonCatalog'
 import { showScrollbarWhileScrolling } from '../../../lib/autoHideScrollbar'
 import { useSkillsStore } from '../../../stores/skills'
@@ -20,6 +20,7 @@ import { useChatStore } from '../../../stores/chat'
 import {
   listPlugins,
   listOrgPlugins,
+  orgPluginAvatarPath,
   refreshOrgCatalog,
   installOrgPlugin,
   enablePlugin,
@@ -266,6 +267,49 @@ async function refresh() {
 
 const orgPlugins = ref<OrgPluginView[]>([])
 const orgInstalling = ref('')
+/** 企业未安装插件头像的本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
+const orgAvatars = ref<Record<string, string>>({})
+/** 正在解析头像的 slug（避免重复请求）。 */
+const orgAvatarPending = new Set<string>()
+/** 目录里带 avatarUrl 的企业插件：没有头像的条目不发起头像请求，直接回退首字占位。 */
+const orgAvatarSlugs = computed<Set<string>>(() => {
+  const out = new Set<string>()
+  for (const item of orgPlugins.value) {
+    if ((item.avatarUrl ?? '').trim()) out.add(item.slug)
+  }
+  return out
+})
+
+/** 桌面端解析企业插件头像：核心层带 Bearer 拉取并缓存，返回本地路径；失败 / 404 不记负缓存。 */
+async function resolveOrgAvatar(slug: string) {
+  if (isTauriRuntime() === false || !orgAvatarSlugs.value.has(slug) || orgAvatars.value[slug]) return
+  if (orgAvatarPending.has(slug)) return
+  orgAvatarPending.add(slug)
+  try {
+    const path = await orgPluginAvatarPath(slug)
+    if (path) orgAvatars.value = { ...orgAvatars.value, [slug]: path }
+  } catch {
+    // 失败回退首字占位；下次打开面板再试。
+  } finally {
+    orgAvatarPending.delete(slug)
+  }
+}
+
+/** 企业未安装插件头像地址：目录没头像 → null；桌面端用已解析的本地缓存路径，Web 走本地路由。 */
+function orgAvatarFor(p: OrgPluginView): string | null {
+  if (!(p.avatarUrl ?? '').trim()) return null
+  return orgPluginAvatarSrc(p.slug, orgAvatars.value[p.slug])
+}
+
+// 企业插件列表刷新后，为带 avatarUrl 的条目按需解析头像。
+watch(
+  orgPlugins,
+  items => {
+    orgAvatars.value = {}
+    for (const item of items) void resolveOrgAvatar(item.slug)
+  },
+  { immediate: true }
+)
 
 async function installOrgPluginFromCatalog(slug: string) {
   orgInstalling.value = slug
@@ -621,7 +665,7 @@ async function dismissExternal() {
           class="flex items-center justify-between gap-3 rounded-[14px] border border-border bg-card p-4"
         >
           <div class="flex min-w-0 items-center gap-3">
-            <PanelGlyph :name="p.name" :seed="p.slug" size="md" />
+            <PanelGlyph :name="p.name" :seed="p.slug" size="md" :src="orgAvatarFor(p)" />
             <div class="min-w-0">
               <div class="truncate text-[15px] font-semibold text-foreground">{{ p.name }}</div>
               <div class="mt-0.5 text-[11.5px] text-muted">

@@ -70,6 +70,9 @@ pub struct RemoteConnector {
     /// `org` / `user`；缺失按 `org`（兼容旧目录）。
     #[serde(default)]
     pub scope: String,
+    /// 市场头像地址（相对控制面，或绝对 URL）；空串表示该连接器没有头像。
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 /// 市场目录视图（`GET /api/connectors/market`）。
@@ -95,6 +98,9 @@ pub struct ConnectorMarketItem {
     pub installed_version: Option<String>,
     pub installed_hash: Option<String>,
     pub enabled: bool,
+    /// 市场头像地址（透传目录里的 `avatarUrl`）；空串表示没有头像。
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 /// 把远端目录与本地注册表/用户状态合并成前端可展示的目录。
@@ -136,6 +142,7 @@ pub fn build_catalog(
                 installed_version,
                 installed_hash,
                 enabled,
+                avatar_url: item.avatar_url.clone(),
             }
         })
         .collect();
@@ -214,6 +221,54 @@ pub(crate) async fn download_bytes(
         return Err(anyhow!("下载连接器包失败：HTTP {}", resp.status()));
     }
     Ok(resp.bytes().await?.to_vec())
+}
+
+/// 市场头像缓存根：`{app_data}/connectors-marketplace/avatars`。
+fn market_avatar_root() -> Result<PathBuf> {
+    Ok(crate::storage::app_data_dir()?
+        .join(super::sync::MARKETPLACE_DIR)
+        .join("avatars"))
+}
+
+/// 市场连接器头像：读目录缓存（缺失时拉一次远端目录）→ 取该 slug 的 `avatarUrl` →
+/// 带 Bearer 拉取并缓存到 `{app_data}/connectors-marketplace/avatars/<slug>/<version>`。
+///
+/// 拉取 / 缓存逻辑与技能、插件共用 [`crate::marketplace_avatar::cached_avatar_path`]。
+/// - 目录里没有该 slug，或条目没有 `avatarUrl` → `Ok(None)`（前端回退首字占位）。
+/// - 拉取失败 / 404 → `Ok(None)`，不写负缓存（下次调用会重试）。
+pub async fn connector_market_avatar_path(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    slug: &str,
+) -> Result<Option<PathBuf>> {
+    if validate_id(slug).is_err() {
+        return Ok(None);
+    }
+    let catalog = match super::sync::read_catalog_cache() {
+        Some(catalog) => catalog,
+        None => {
+            let catalog = fetch_catalog(auth).await?;
+            if let Err(err) = super::sync::write_catalog_cache(&catalog) {
+                log::warn!("写入连接器市场目录缓存失败: {err:#}");
+            }
+            catalog
+        }
+    };
+    let Some(item) = catalog.connectors.iter().find(|c| c.slug == slug) else {
+        return Ok(None);
+    };
+    if item.avatar_url.trim().is_empty() {
+        return Ok(None);
+    }
+    crate::marketplace_avatar::cached_avatar_path(
+        auth,
+        &market_avatar_root()?,
+        crate::marketplace_avatar::RemoteAvatar {
+            slug: &item.slug,
+            version: &item.version,
+            avatar_url: &item.avatar_url,
+        },
+    )
+    .await
 }
 
 /// 从市场安装一个连接器：拉目录 → 找到 slug → 下载 zip → 落盘 + 写元数据 + 重扫。
@@ -649,6 +704,7 @@ fn copy_dir_recursive(
 mod tests {
     use super::*;
     use crate::connectors::registry::ConnectorRegistry;
+    use crate::marketplace_avatar::{avatar_cache_key, resolve_avatar_url};
     use std::io::Write as _;
 
     fn build_zip(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -683,6 +739,7 @@ mod tests {
             activation: activation.to_string(),
             url: format!("/auth/partner/connectors/{slug}/{version}/download"),
             scope: String::new(),
+            avatar_url: String::new(),
         }
     }
 
@@ -1020,5 +1077,153 @@ mod tests {
         let pkg = registry.get_for(env.as_ref(), "local-demo").expect("导入后应出现在当前用户");
         assert!(pkg.dir.starts_with(&user_bucket));
         assert_eq!(installed_meta(env.as_ref(), &registry, "local-demo").unwrap().source, LOCAL_SOURCE);
+    }
+
+    #[test]
+    fn catalog_passes_through_avatar_url() {
+        let (_temp, env, registry) = registry_with_temp();
+        let mut item = remote("demo", "1.0.0", "h", "optional");
+        item.avatar_url = "/auth/partner/connectors/demo/1.0.0/avatar".into();
+        let remote_catalog = RemoteCatalog {
+            connectors: vec![item, remote("no-avatar", "1.0.0", "h2", "optional")],
+            catalog_hash: "cat-avatar".into(),
+        };
+        let catalog = build_catalog(
+            env.as_ref(),
+            &remote_catalog,
+            &registry,
+            &ConnectorStatesFile::default(),
+        );
+        assert_eq!(
+            catalog.connectors[0].avatar_url,
+            "/auth/partner/connectors/demo/1.0.0/avatar"
+        );
+        assert_eq!(catalog.connectors[1].avatar_url, "");
+        // 序列化后字段名是 camelCase 的 avatarUrl。
+        let value = serde_json::to_value(&catalog.connectors[0]).unwrap();
+        assert_eq!(value["avatarUrl"], "/auth/partner/connectors/demo/1.0.0/avatar");
+    }
+
+    #[test]
+    fn avatar_url_and_cache_key_helpers() {
+        assert_eq!(
+            resolve_avatar_url("https://api.test/", "/auth/partner/connectors/a/1/avatar"),
+            "https://api.test/auth/partner/connectors/a/1/avatar"
+        );
+        assert_eq!(
+            resolve_avatar_url("https://api.test", "auth/x.png"),
+            "https://api.test/auth/x.png"
+        );
+        assert_eq!(
+            resolve_avatar_url("https://api.test", "https://cdn.test/a.png"),
+            "https://cdn.test/a.png"
+        );
+        assert_eq!(avatar_cache_key("1.0.0").as_deref(), Some("1.0.0"));
+        assert!(avatar_cache_key("..").is_none());
+        assert!(avatar_cache_key("").is_none());
+        assert!(avatar_cache_key("a/b").is_none());
+    }
+
+    fn test_auth(server_uri: &str) -> crate::platform_auth::PlatformAuthManager {
+        let auth = crate::platform_auth::PlatformAuthManager::new();
+        auth.set_session(crate::platform_auth::PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: crate::platform_auth::PlatformUserSummary {
+                id: "tester".into(),
+                nickname: Some("tester".into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        auth.set_request_base_for_test(server_uri);
+        auth
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 用例全程持有 app data 覆盖锁（进程全局），否则并行测试会改写同一目录。
+    async fn market_avatar_downloads_with_bearer_caches_and_skips_missing() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let app_data = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app_data.path().to_path_buf());
+
+        let server = MockServer::start().await;
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/connectors/demo/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/connectors/gone/1.0.0/avatar"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut demo = remote("demo", "1.0.0", "h", "optional");
+        demo.avatar_url = "/auth/partner/connectors/demo/1.0.0/avatar".into();
+        let mut gone = remote("gone", "1.0.0", "h2", "optional");
+        gone.avatar_url = "/auth/partner/connectors/gone/1.0.0/avatar".into();
+        let catalog = RemoteCatalog {
+            connectors: vec![demo, gone, remote("plain", "1.0.0", "h3", "optional")],
+            catalog_hash: "cat".into(),
+        };
+        crate::connectors::sync::write_catalog_cache(&catalog).expect("cache");
+
+        let auth = test_auth(&server.uri());
+        let path = connector_market_avatar_path(&auth, "demo")
+            .await
+            .expect("avatar")
+            .expect("present");
+        assert_eq!(
+            path,
+            app_data
+                .path()
+                .join("connectors-marketplace/avatars/demo/1.0.0")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+
+        // 第二次命中本地缓存：mock 的 expect(1) 保证不会再次请求。
+        let again = connector_market_avatar_path(&auth, "demo")
+            .await
+            .expect("again")
+            .expect("present");
+        assert_eq!(again, path);
+
+        // 404：返回 None，且不写负缓存（不留文件）。
+        assert!(connector_market_avatar_path(&auth, "gone")
+            .await
+            .expect("gone")
+            .is_none());
+        assert!(!app_data
+            .path()
+            .join("connectors-marketplace/avatars/gone/1.0.0")
+            .exists());
+        // 没有 avatarUrl 的条目 / 目录里没有的 slug：直接 None，不发请求。
+        assert!(connector_market_avatar_path(&auth, "plain")
+            .await
+            .expect("plain")
+            .is_none());
+        assert!(connector_market_avatar_path(&auth, "missing")
+            .await
+            .expect("missing")
+            .is_none());
+        assert!(connector_market_avatar_path(&auth, "../escape")
+            .await
+            .expect("bad slug")
+            .is_none());
+
+        crate::storage::clear_test_app_data_dir();
+        drop(_guard);
     }
 }

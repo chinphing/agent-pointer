@@ -30,6 +30,9 @@ import {
   installConnectorFromMarket,
   getConnector,
   listConnectorMarket,
+  connectorMarketAvatarPath,
+  skillOrgAvatarPath,
+  orgPluginAvatarPath,
   listConnectors,
   refreshOrgCatalog,
   rescanConnectors
@@ -121,6 +124,36 @@ describe('tauri connector commands', () => {
     hoisted.invoke.mockResolvedValue(catalog)
     await expect(listConnectorMarket()).resolves.toEqual(catalog)
     expect(hoisted.invoke).toHaveBeenCalledWith('connector_market_catalog')
+  })
+
+  it('connectorMarketAvatarPath invokes connector_market_avatar with slug', async () => {
+    hoisted.invoke.mockResolvedValue('/app/connectors-marketplace/avatars/feishu/1.0.0')
+    await expect(connectorMarketAvatarPath('feishu')).resolves.toBe(
+      '/app/connectors-marketplace/avatars/feishu/1.0.0'
+    )
+    expect(hoisted.invoke).toHaveBeenCalledWith('connector_market_avatar', { slug: 'feishu' })
+    hoisted.invoke.mockResolvedValue(null)
+    await expect(connectorMarketAvatarPath('no-avatar')).resolves.toBeNull()
+  })
+
+  it('skillOrgAvatarPath invokes skill_org_avatar with slug', async () => {
+    hoisted.invoke.mockResolvedValue('/app/org-marketplace/avatars/skills/travel/1.0.0')
+    await expect(skillOrgAvatarPath('travel')).resolves.toBe(
+      '/app/org-marketplace/avatars/skills/travel/1.0.0'
+    )
+    expect(hoisted.invoke).toHaveBeenCalledWith('skill_org_avatar', { slug: 'travel' })
+    hoisted.invoke.mockResolvedValue(null)
+    await expect(skillOrgAvatarPath('no-avatar')).resolves.toBeNull()
+  })
+
+  it('orgPluginAvatarPath invokes org_plugin_avatar with slug', async () => {
+    hoisted.invoke.mockResolvedValue('/app/org-marketplace/avatars/plugins/expert/1.0.0')
+    await expect(orgPluginAvatarPath('expert')).resolves.toBe(
+      '/app/org-marketplace/avatars/plugins/expert/1.0.0'
+    )
+    expect(hoisted.invoke).toHaveBeenCalledWith('org_plugin_avatar', { slug: 'expert' })
+    hoisted.invoke.mockResolvedValue(null)
+    await expect(orgPluginAvatarPath('no-avatar')).resolves.toBeNull()
   })
 
   it('refreshOrgCatalog invokes refresh_org_catalog', async () => {

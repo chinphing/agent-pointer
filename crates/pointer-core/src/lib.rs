@@ -36,6 +36,7 @@ pub mod im_ask_user;
 pub mod license;
 pub mod local_auth;
 pub mod login_hooks;
+pub mod marketplace_avatar;
 pub mod memory;
 pub mod message_context;
 pub mod platform;

@@ -353,6 +353,12 @@ export interface RuntimeApi {
   connectorCliLogout(connectorId: string): Promise<import('../types/connector').ConnectorCliCommandResult>
   listConnectorMarket(): Promise<import('../types/connector').ConnectorMarketCatalog>
   installConnectorFromMarket(slug: string): Promise<import('../types/connector').ConnectorView>
+  /** 市场头像：桌面端返回本地缓存路径（无头像返回 null）；Web 端返回本地头像路由。 */
+  connectorMarketAvatarPath(slug: string): Promise<string | null>
+  /** 企业技能（未安装项）头像：口径同 connectorMarketAvatarPath。 */
+  skillOrgAvatarPath(slug: string): Promise<string | null>
+  /** 企业插件（未安装项）头像：口径同 connectorMarketAvatarPath。 */
+  orgPluginAvatarPath(slug: string): Promise<string | null>
   importConnectorLocal(path: string): Promise<import('../types/connector').ConnectorView>
   listTools(): Promise<ToolDef[]>
   listAgents(): Promise<AgentDef[]>
@@ -538,6 +544,9 @@ export const connectorCliInstallCancel = api.connectorCliInstallCancel
 export const connectorCliLogout = api.connectorCliLogout
 export const listConnectorMarket = api.listConnectorMarket
 export const installConnectorFromMarket = api.installConnectorFromMarket
+export const connectorMarketAvatarPath = api.connectorMarketAvatarPath
+export const skillOrgAvatarPath = api.skillOrgAvatarPath
+export const orgPluginAvatarPath = api.orgPluginAvatarPath
 export const importConnectorLocal = api.importConnectorLocal
 export const listTools = api.listTools
 export const listAgents = api.listAgents

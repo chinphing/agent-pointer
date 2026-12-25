@@ -502,15 +502,26 @@ describe('ConnectorsPanel wiring', () => {
     expect(panel).toContain('skills: loaded.skills, tools: loaded.tools')
   })
 
-  it('renders connector avatars in list, detail and auth modal through connectorAvatarSrc', () => {
-    expect(panel).toContain("import { connectorAvatarSrc } from '../../../lib/summonAvatars'")
-    expect(panel).toContain(':src="connectorAvatarSrc(c.connectorId, c.avatar)"')
+  it('renders connector avatars in list, detail and auth modal through connectorAvatarFor', () => {
     expect(panel).toContain(
-      ':src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"'
+      "import { connectorAvatarSrc, connectorMarketAvatarSrc } from '../../../lib/summonAvatars'"
     )
-    expect(panel).toContain(
-      ':src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"'
-    )
+    expect(panel).toContain(':src="connectorAvatarFor(c)"')
+    expect(panel).toContain(':src="connectorAvatarFor(detailConnector)"')
+    expect(panel).toContain(':src="connectorAvatarFor(authConnector)"')
+    expect(panel).toContain('connectorAvatarSrc(c.connectorId, c.avatar)')
+    expect(panel).toContain('connectorMarketAvatarSrc(c.connectorId, c.avatar)')
+  })
+
+  it('uses market avatars for not-yet-installed market connectors', () => {
+    // 市场头像只在目录条目带 avatarUrl 时才请求；没有头像的条目回退首字占位。
+    expect(panel).toContain('const marketAvatarSlugs = computed<Set<string>>')
+    expect(panel).toContain("if ((item.avatarUrl ?? '').trim()) out.add(item.slug)")
+    expect(panel).toContain('connectorMarketAvatarPath(slug)')
+    expect(panel).toContain('marketAvatars.value = { ...marketAvatars.value, [slug]: path }')
+    expect(panel).toContain('void resolveMarketAvatar(c.connectorId)')
+    // 市场未安装项不再固定 avatar: null。
+    expect(panel).not.toContain('avatar: null')
   })
 
   it('reveals the connect button only on card hover / keyboard focus', () => {

@@ -25,7 +25,8 @@ import {
   buildConnectorEntries,
   connectorNeedsAuth,
   connectorToggleAction,
-  isConnectorConnected
+  isConnectorConnected,
+  isMarketOnlyConnector
 } from '../../lib/connectorAddMenu'
 import type { ConnectorView } from '../../types/connector'
 import type { ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
@@ -68,6 +69,7 @@ const emit = defineEmits<{
   selectExpert: [id: string]
   toggleConnector: [id: string]
   authorizeConnector: [id: string]
+  installConnector: [id: string]
   openConnectors: []
   selectAgent: [id: string]
   selectMode: [mode: PerformanceMode]
@@ -352,6 +354,7 @@ function connectorStatusLabel(c: ConnectorView): string {
       ? t('chat.addMenuConnectorInstalling')
       : t('chat.addMenuConnectorAuthorizing')
   }
+  if (isMarketOnlyConnector(c)) return t('chat.addMenuConnectorNotInstalled')
   if (isConnectorConnected(c)) return t('chat.addMenuConnectorConnected')
   if (connectorNeedsAuth(c)) return t('chat.addMenuConnectorNeedsAuth')
   return t('chat.addMenuConnectorDisconnected')
@@ -363,6 +366,10 @@ function isConnectorBusy(c: ConnectorView): boolean {
 
 function onConnectorClick(c: ConnectorView) {
   if (isConnectorBusy(c)) return
+  if (isMarketOnlyConnector(c)) {
+    emit('installConnector', c.connectorId)
+    return
+  }
   if (connectorToggleAction(c) === 'authorize') {
     emit('authorizeConnector', c.connectorId)
     return

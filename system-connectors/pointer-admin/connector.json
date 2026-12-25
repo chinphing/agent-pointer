@@ -1,0 +1,9 @@
+{
+  "id": "pointer-admin",
+  "name": "Pointer 管理端",
+  "description": "使用 Pointer 平台授权管理用户、角色、钱包、资源，并发布技能 / 插件 / 连接器到控制面",
+  "version": "1.0.0",
+  "activation": "optional",
+  "source": "system",
+  "authMode": "cli"
+}

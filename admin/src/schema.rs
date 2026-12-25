@@ -15,7 +15,7 @@ use sqlx::{Any, Row};
 use crate::db::{now_ts, AdminStore, Backend};
 use crate::rbac;
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 pub const DEFAULT_TENANT: &str = "default";
 
 const DDL_V1: &[&str] = &[
@@ -385,6 +385,25 @@ const DDL_V19: &[&str] = &[
     )",
 ];
 
+/// v21：OAuth 设备授权（RFC 8628，给 `pointer-admin-connector` 这类没有浏览器回跳的连接器）。
+///
+/// 库里只存 `sha256(device_code)`；`user_code` 可读（用户在授权页确认）。
+/// 状态机 `pending → approved/denied → consumed`，过期 10 分钟，发码时清理过期记录。
+const DDL_V21: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS oauth_device_codes (
+        device_code_hash VARCHAR(64) PRIMARY KEY,
+        user_code        VARCHAR(32) NOT NULL,
+        client_id        VARCHAR(64) NOT NULL,
+        scope            VARCHAR(255) NOT NULL DEFAULT '',
+        user_id          VARCHAR(64),
+        status           VARCHAR(16) NOT NULL,
+        expires_at       BIGINT NOT NULL,
+        created_at       BIGINT NOT NULL
+    )",
+    "CREATE INDEX idx_oauth_device_user_code ON oauth_device_codes(user_code)",
+    "CREATE INDEX idx_oauth_device_expires ON oauth_device_codes(expires_at)",
+];
+
 const DDL_V16: &[&str] = &[
     "DROP TABLE IF EXISTS conversation_snapshots",
     "CREATE TABLE IF NOT EXISTS conversation_threads (
@@ -710,6 +729,21 @@ pub async fn migrate(store: &AdminStore) -> Result<()> {
                 .context("apply admin schema v20: rename resources.skill_library -> resource_scope")?;
         }
         write_version(store, 20).await?;
+    }
+
+    if read_version(store).await? < 21 {
+        for stmt in DDL_V21 {
+            if is_index_ddl(stmt) {
+                // 索引是纯优化，失败不影响正确性（MySQL 重复建索引会报错）。
+                let _ = store.exec(&adapt(stmt, store.backend)).await;
+                continue;
+            }
+            store
+                .exec(&adapt(stmt, store.backend))
+                .await
+                .with_context(|| format!("apply admin schema v21: {}", first_line(stmt)))?;
+        }
+        write_version(store, 21).await?;
     }
 
     // 私有仓的迁移段：版本号从 9000 起，与开源仓的 1..n 互不干扰。

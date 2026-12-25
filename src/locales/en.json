@@ -231,6 +231,7 @@
     "addMenuConnectorAuthorizing": "Authorizing…",
     "addMenuConnectorInstalling": "Installing…",
     "addMenuConnectorDisconnected": "Not connected",
+    "addMenuConnectorNotInstalled": "Not installed",
     "addMenuNeverUsed": "Unused",
     "addMenuJustNow": "Just now",
     "addMenuMinutesAgo": "{n}m ago",

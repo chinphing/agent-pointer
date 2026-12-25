@@ -252,6 +252,23 @@ describe('composer add menu', () => {
     expect(body.slice(catchAt)).not.toContain('expertsLoaded.value = true')
   })
 
+  it('merges uninstalled market connectors into the menu and installs them on click', () => {
+    expect(composer).toContain('listConnectorMarket')
+    expect(composer).toContain('installConnectorFromMarket')
+    expect(composer).toContain('mergeConnectorsWithMarket')
+    expect(composer).toContain('marketConnectorItems')
+    expect(composer).toContain('onAddMenuInstallConnector')
+    expect(composer).toContain('@install-connector="onAddMenuInstallConnector"')
+    const installIdx = composer.indexOf('async function onAddMenuInstallConnector')
+    const installBody = composer.slice(installIdx, composer.indexOf('onUnmounted(() => {', installIdx))
+    expect(installBody).toContain('installConnectorFromMarket(id)')
+    expect(installBody).toContain('connectorAuthRunner.start(installed)')
+    expect(installBody).toContain("connectorAuthPhase[id] = 'installing'")
+    expect(menu).toContain('isMarketOnlyConnector')
+    expect(menu).toContain("emit('installConnector', c.connectorId)")
+    expect(menu).toContain("t('chat.addMenuConnectorNotInstalled')")
+  })
+
   it('renders connector rows with the shared glyph and connector avatar', () => {
     expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
     expect(menu).toContain('connectorAvatarSrc')

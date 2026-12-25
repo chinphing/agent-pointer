@@ -1,6 +1,14 @@
 # 发布技能 / 插件 / 连接器到官网控制面
 
 把本地技能、插件或连接器打包上传到 Pointer 控制面，一次请求完成：建资源（或复用已有资源）→ 上传版本 → 发布 → 授权。
+
+两条路径，按场景选：
+
+| 场景 | 用什么 | 登录态 |
+|---|---|---|
+| 在 Pointer 对话里发布 | `admin_publish_package` 工具（见 `admin-publish.md`） | 连接器设备授权（无需 API 令牌） |
+| 本机终端 / CI 脚本 | `{baseDir}/scripts/publish_package.py`（本文） | `POINTER_ADMIN_TOKEN` API 令牌 |
+
 脚本只依赖 Python 3 标准库，适合本机或 CI 使用。
 
 ## 1. 生成 API 令牌
@@ -60,7 +68,7 @@ chmod 600 ~/.pointer/.env
 在技能目录下执行（或写绝对路径）：
 
 ```bash
-python3 scripts/publish_package.py \
+python3 {baseDir}/scripts/publish_package.py \
   --kind skill \
   --path /path/to/my-skill \
   --slug my-skill \
@@ -72,7 +80,7 @@ python3 scripts/publish_package.py \
 `--dry-run` 只做本地校验，打印将要上传的字段与包大小，不发请求。确认无误后去掉 `--dry-run`：
 
 ```bash
-python3 scripts/publish_package.py \
+python3 {baseDir}/scripts/publish_package.py \
   --kind skill --path /path/to/my-skill --slug my-skill
 ```
 
@@ -86,8 +94,8 @@ python3 scripts/publish_package.py \
 | `--path` | 是 | 技能 / 插件 / 连接器目录，或已打好的 `.zip` 文件 |
 | `--slug` | 是 | 资源标识；同 slug 再次发布即更新该资源 |
 | `--version` | 否 | 版本号（≤ 32 字符，不含空白与 `/ \ ? #`）；不传则服务端自动取下一个 patch 版本 |
-| `--name` | 否 | 显示名；新建时缺省用 slug，已有资源不传则保留原名 |
-| `--description` | 否 | 描述；已有资源不传则保留原描述 |
+| `--name` | 否 | 显示名；新建时缺省用 slug，已有资源不传则保留原名；连接器不传时从包内 `connector.json` 回填 |
+| `--description` | 否 | 描述；已有资源不传则保留原描述；连接器不传时从包内 `connector.json` 回填 |
 | `--activation` | 否 | `optional`（默认，员工自行启用）或 `default_on` |
 | `--library` | 否 | 仅技能：`user`（员工个人库，默认）或 `org`（企业共享）；插件/连接器不支持 |
 | `--visibility` | 否 | `all`（全员可见）/ `none`（不授权）/ `keep`（保持原授权；新建时等同 all） |
@@ -104,16 +112,25 @@ python3 scripts/publish_package.py \
 
 控制面下发插件目录时用 `payload.pluginId` 定安装目录，缺了会被拒绝下发，所以这一步不能省。`--dry-run` 输出里的 `pluginId` 就是将要写入的值；正式发布的摘要里也会带 `pluginId`。
 
+### 连接器发布与 `connector.json` 自动回填
+
+发布 `--kind connector` 时，如果没显式传 `--name` / `--description`，脚本会从打包后的 zip 根目录读取 `connector.json`（`convert_workbuddy.py --connectors` 生成，含 `name` / `description`）并回填到上传字段：
+
+- 只回填缺省的字段：显式 `--name` / `--description` 优先，不会被覆盖
+- 读取失败、字段缺失、值为空或 `connector.json` 不存在时静默忽略，不影响发布
+- `--dry-run` 输出的 `fields` 就是回填后的结果，可以先确认再正式发布
+- 只对 `connector` 生效，`skill` / `plugin` 行为不变
+
 ### 从 WorkBuddy 专家包转换插件
 
-`scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（含 `.codebuddy-plugin/plugin.json` 的目录）转成 Pointer 原生插件，输出到 `<out>/workbuddy.<slug>/`：
+`{baseDir}/scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（含 `.codebuddy-plugin/plugin.json` 的目录）转成 Pointer 原生插件，输出到 `<out>/workbuddy.<slug>/`：
 
 ```bash
 # 单个专家包
-python3 scripts/convert_workbuddy.py --source /path/to/expert --out /path/to/out
+python3 {baseDir}/scripts/convert_workbuddy.py --source /path/to/expert --out /path/to/out
 
 # 批量：父目录下每个专家包都转，并写 JSON 报告
-python3 scripts/convert_workbuddy.py --all \
+python3 {baseDir}/scripts/convert_workbuddy.py --all \
   --source-root /path/to/experts/plugins \
   --out /path/to/out \
   --report /path/to/report.json
@@ -125,16 +142,16 @@ python3 scripts/convert_workbuddy.py --all \
 
 ### 从 WorkBuddy 连接器市场转换连接器包
 
-`scripts/convert_workbuddy.py --connectors` 把 WorkBuddy 连接器目录（含 `mcp.json` 或 `cli.json`，如 `~/.workbuddy/connectors-marketplace/connectors/<id>/`）转成可发布的 Pointer 连接器包，输出到 `<out>/<id>/`（目录名即连接器 id）：
+`{baseDir}/scripts/convert_workbuddy.py --connectors` 把 WorkBuddy 连接器目录（含 `mcp.json` 或 `cli.json`，如 `~/.workbuddy/connectors-marketplace/connectors/<id>/`）转成可发布的 Pointer 连接器包，输出到 `<out>/<id>/`（目录名即连接器 id）：
 
 ```bash
 # 单个连接器
-python3 scripts/convert_workbuddy.py --connectors \
+python3 {baseDir}/scripts/convert_workbuddy.py --connectors \
   --source ~/.workbuddy/connectors-marketplace/connectors/<id> \
   --out /path/to/out
 
 # 批量：source-root 可以是 connectors-marketplace 根（含 connectors/、icons/）或 connectors 目录
-python3 scripts/convert_workbuddy.py --connectors --all \
+python3 {baseDir}/scripts/convert_workbuddy.py --connectors --all \
   --source-root ~/.workbuddy/connectors-marketplace \
   --out /path/to/out \
   --report /path/to/report.json
@@ -142,7 +159,7 @@ python3 scripts/convert_workbuddy.py --connectors --all \
 
 产物：连接器目录整体原样拷贝（`mcp.json` / `cli.json` / `skills/` 等）；图标从 `icons/<id>.{png,jpg,jpeg,webp,svg}`（`source.parent()/icons` 或再上一级 `icons/`）复制到包内 `avatars/<id>.<ext>`，包内已有头像（`avatars/*` 或 `assets/avatar.png`）则不覆盖，找不到图标也不报错；同级 `.codebuddy-connector/connectors.json` 有该连接器条目时写 `connector.json`（`id` / `name` / `description` / `version` / `authMode`），保留 WorkBuddy 中文名（本地导入、市场元数据缺失时作为展示名回退）。`--slug` 可覆盖输出目录名（即连接器 id）。
 
-转换完按 `publish_package.py --kind connector --path <out>/<id> --slug <id> --name "<中文名>"` 发布；连接器 zip 要求 `mcp.json` / `cli.json` 直接位于根目录（脚本打包时会自动压平单层目录）。
+转换完按 `publish_package.py --kind connector --path <out>/<id> --slug <id>` 发布：包内 `connector.json` 的 `name` / `description` 会自动回填，需要覆盖时再显式传 `--name "<中文名>"` / `--description "..."`。连接器 zip 要求 `mcp.json` / `cli.json` 直接位于根目录（脚本打包时会自动压平单层目录）。
 
 ### 版本与更新
 

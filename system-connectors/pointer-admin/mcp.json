@@ -1,0 +1,21 @@
+{
+  "preAuth": "cli",
+  "mcpServers": {
+    "pointer-admin": {
+      "type": "stdio",
+      "command": "python3",
+      "commandByPlatform": {
+        "darwin": "python3",
+        "linux": "python3",
+        "win32": "py -3"
+      },
+      "args": ["${CONNECTOR_DIR}/server.py", "mcp"],
+      "timeout": 120000,
+      "tools": {
+        "admin_help": { "approvalMode": "auto", "riskLevel": "low" },
+        "admin_api": { "approvalMode": "prompt", "riskLevel": "high" },
+        "admin_publish_package": { "approvalMode": "prompt", "riskLevel": "high" }
+      }
+    }
+  }
+}

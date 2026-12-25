@@ -62,6 +62,7 @@
     ],
     "resources": {
       "../skills/": "skills/",
+      "../system-connectors/": "system-connectors/",
       "../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
       "../NOTICE": "NOTICE",
       "../LICENSE": "LICENSE"

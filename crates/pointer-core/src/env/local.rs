@@ -833,49 +833,71 @@ fn overlay_shared_skill_bucket(
     );
 }
 
-/// Map `{home}/.pointer/connectors/org` onto the shared connector packages tree
-/// (local tier symlink) so the session view reads the org bucket through the env.
+/// Map `{home}/.pointer/connectors/{system,org}` onto the shared connector packages trees
+/// (local tier symlink) so the session view reads the buckets through the env.
 fn overlay_shared_connector_bucket(mounts: &mut Vec<super::Mount>, home: &Path) {
-    let Ok(shared) = crate::connectors::registry::shared_org_packages_dir() else {
-        return;
-    };
-    let shared = existing_canonical(shared);
-    if !shared.is_dir() {
-        return;
-    }
-    let guest = crate::connectors::registry::org_packages_dir_in_home(home);
-    if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+    use crate::connectors::registry;
+    type SharedDirResolver = fn() -> anyhow::Result<PathBuf>;
+    let sources: [(&str, SharedDirResolver); 2] = [
+        (registry::ORG_BUCKET, registry::shared_org_packages_dir),
+        (
+            registry::SYSTEM_BUCKET,
+            registry::shared_system_connectors_dir,
+        ),
+    ];
+    for (bucket, resolve) in sources {
+        let Ok(shared) = resolve() else {
+            continue;
+        };
+        let shared = existing_canonical(shared);
+        if !shared.is_dir() {
+            continue;
+        }
+        let guest = registry::connectors_dir_in_home(home).join(bucket);
+        if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+            mounts.push(super::Mount::new(&shared, &guest, false));
+            log::debug!(
+                "local_env: alias shared connectors/{bucket} {} -> {} (rw, symlink)",
+                shared.display(),
+                guest.display()
+            );
+            continue;
+        }
+        let _ = std::fs::create_dir_all(&guest);
+        let guest = existing_canonical(guest);
+        if guest == shared {
+            continue;
+        }
         mounts.push(super::Mount::new(&shared, &guest, false));
         log::debug!(
-            "local_env: alias shared connectors/org {} -> {} (rw, symlink)",
+            "local_env: overlay shared connectors/{bucket} {} -> {} (rw)",
             shared.display(),
             guest.display()
         );
-        return;
     }
-    let _ = std::fs::create_dir_all(&guest);
-    let guest = existing_canonical(guest);
-    if guest == shared {
-        return;
-    }
-    mounts.push(super::Mount::new(&shared, &guest, false));
-    log::debug!(
-        "local_env: overlay shared connectors/org {} -> {} (rw)",
-        shared.display(),
-        guest.display()
-    );
 }
 
-/// Allow PathMap to follow the `connectors/org` symlink out of the user home.
+/// Allow PathMap to follow the `connectors/{system,org}` symlinks out of the user home.
 fn allow_shared_connector_root(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
-    let Ok(shared) = crate::connectors::registry::shared_org_packages_dir() else {
-        return;
-    };
-    let shared = existing_canonical(shared);
-    if !shared.is_dir() || path_is_under(&shared, home) || path_is_under(&shared, data) {
-        return;
+    use crate::connectors::registry;
+    type SharedDirResolver = fn() -> anyhow::Result<PathBuf>;
+    let sources: [(&str, SharedDirResolver); 2] = [
+        ("org-connectors", registry::shared_org_packages_dir),
+        (
+            "system-connectors",
+            registry::shared_system_connectors_dir,
+        ),
+    ];
+    for (label, resolve) in sources {
+        let Ok(shared) = resolve() else {
+            continue;
+        };
+        let shared = existing_canonical(shared);
+        if !shared.is_dir() || path_is_under(&shared, home) || path_is_under(&shared, data) {
+            continue;
+        }
+        push_shared_skill_root(mounts, &shared, label);
     }
-    push_shared_skill_root(mounts, &shared, "org-connectors");
 }
 
 /// 共享技能根（系统 / 企业）：标签只用于日志。
@@ -1384,6 +1406,44 @@ mod tests {
                 root.display()
             );
         }
+    }
+
+    /// 系统连接器桶：`{home}/.pointer/connectors/system` 软链到 `{app_data}/system-connectors`，
+    /// local 路径表要能透过软链读到包文件（共享根放行）。
+    #[test]
+    fn shared_system_connector_bucket_is_visible_in_the_path_map() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical tmp");
+        let home = root.join("home");
+        let data = root.join("data");
+        let workspace = data.join("workspaces");
+        for dir in [&home, &data, &workspace] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let shared = crate::connectors::registry::shared_system_connectors_dir().unwrap();
+        let pkg = shared.join("pointer-admin");
+        std::fs::create_dir_all(&pkg).expect("pkg dir");
+        std::fs::write(pkg.join("mcp.json"), "{}").expect("mcp.json");
+        crate::connectors::registry::ensure_connector_buckets(&home, false, false)
+            .expect("connector buckets");
+
+        let env = LocalEnv::for_user(&home, &data, &workspace);
+        let guest_file = home
+            .join(".pointer")
+            .join("connectors")
+            .join("system")
+            .join("pointer-admin")
+            .join("mcp.json");
+        let mapped = env
+            .path_map()
+            .to_host(&guest_file)
+            .expect("系统连接器包在路径表内可见");
+        assert!(mapped.ends_with("pointer-admin/mcp.json"), "{}", mapped.display());
+        assert_eq!(
+            env.path_map().to_agent(&mapped).expect("to_agent"),
+            guest_file
+        );
     }
 
     /// 「用户树 + 共享技能树」夹具：`{home}/.pointer/skills/{system,org}` 按

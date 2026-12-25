@@ -26,7 +26,9 @@ import {
   getConversationSummons,
   getMacosComputerPermissions,
   listComputerMonitors,
+  listConnectorMarket,
   listConnectors,
+  installConnectorFromMarket,
   listPlugins,
   saveChatAttachment,
   setComputerConversationMonitor,
@@ -34,7 +36,8 @@ import {
   confirmComputerMonitorPick,
   cancelComputerMonitorPick
 } from '../../lib/api'
-import type { ConnectorView } from '../../types/connector'
+import type { ConnectorMarketItem, ConnectorView } from '../../types/connector'
+import { mergeConnectorsWithMarket } from '../../lib/connectorAddMenu'
 import { createConnectorAuthRunner, type ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
 import { openExternalUrl } from '../../lib/openExternalUrl'
 import { getLocalFileSize } from '../../lib/tauri'
@@ -470,7 +473,10 @@ const addMenuUsage = ref<SummonUsage>(readSummonUsage())
 const expertPlugins = ref<PluginView[]>([])
 const expertsLoaded = ref(false)
 const connectors = ref<ConnectorView[]>([])
-const connectorsLoaded = ref(false)
+/** 本地已安装连接器（合并市场目录前的原始列表）。 */
+const localConnectors = ref<ConnectorView[]>([])
+/** 市场目录里的连接器（未安装项会合并进加号菜单）。 */
+const marketConnectorItems = ref<ConnectorMarketItem[]>([])
 const connectorsLoading = ref(false)
 const connectorBusyId = ref<string | null>(null)
 /** 加号菜单里「需授权」连接器的一键授权进行中状态（按连接器 id 独立，互不阻塞）。 */
@@ -485,12 +491,10 @@ const connectorAuthRunner = createConnectorAuthRunner({
   connectorCliAuth,
   openExternalUrl,
   onConnectors: list => {
-    connectors.value = list
+    setLocalConnectors(list)
   },
   onConnectorUpdated: updated => {
-    connectors.value = connectors.value.map(c =>
-      c.connectorId === updated.connectorId ? updated : c
-    )
+    upsertLocalConnector(updated)
   },
   onPendingChange: (id, pending) => {
     if (pending) connectorAuthPending[id] = true
@@ -590,17 +594,59 @@ function ensureExpertsLoaded(): Promise<void> {
   return expertsLoadPromise
 }
 
-async function ensureConnectorsLoaded() {
-  if (connectorsLoaded.value || connectorsLoading.value) return
-  connectorsLoading.value = true
-  try {
-    connectors.value = await listConnectors()
-    connectorsLoaded.value = true
-  } catch (e) {
-    console.error('[composer] load connectors failed', e)
-  } finally {
-    connectorsLoading.value = false
-  }
+function syncConnectors() {
+  connectors.value = mergeConnectorsWithMarket(
+    localConnectors.value,
+    marketConnectorItems.value
+  )
+}
+
+function setLocalConnectors(list: ConnectorView[]) {
+  localConnectors.value = list
+  syncConnectors()
+}
+
+function upsertLocalConnector(updated: ConnectorView) {
+  const exists = localConnectors.value.some(c => c.connectorId === updated.connectorId)
+  setLocalConnectors(
+    exists
+      ? localConnectors.value.map(c =>
+          c.connectorId === updated.connectorId ? updated : c
+        )
+      : [...localConnectors.value, updated]
+  )
+}
+
+let connectorsLoadPromise: Promise<void> | null = null
+
+/**
+ * 拉取本地连接器与市场目录并合并：市场未安装项也会出现在加号菜单里。
+ * 任一侧失败保留上一次结果；在途请求复用，避免打开菜单时重复打接口。
+ */
+function ensureConnectorsLoaded(): Promise<void> {
+  if (connectorsLoadPromise) return connectorsLoadPromise
+  connectorsLoadPromise = (async () => {
+    connectorsLoading.value = true
+    try {
+      const [local, market] = await Promise.all([
+        listConnectors().catch(e => {
+          console.error('[composer] load connectors failed', e)
+          return null
+        }),
+        listConnectorMarket().catch(e => {
+          console.error('[composer] load connector market failed', e)
+          return null
+        })
+      ])
+      if (market) marketConnectorItems.value = market.connectors ?? []
+      if (local) localConnectors.value = local
+      if (local || market) syncConnectors()
+    } finally {
+      connectorsLoading.value = false
+      connectorsLoadPromise = null
+    }
+  })()
+  return connectorsLoadPromise
 }
 
 function ensureSummonCatalogLoaded() {
@@ -787,6 +833,29 @@ function onAddMenuAuthorizeConnector(id: string) {
   void connectorAuthRunner.start(target)
 }
 
+/** 菜单里点击市场未安装连接器：先下载安装，未启用再交给授权 / 启用流程。 */
+async function onAddMenuInstallConnector(id: string) {
+  if (connectorBusyId.value) return
+  connectorBusyId.value = id
+  connectorAuthPending[id] = true
+  connectorAuthPhase[id] = 'installing'
+  let installed: ConnectorView | null = null
+  try {
+    installed = await installConnectorFromMarket(id)
+    marketConnectorItems.value = marketConnectorItems.value.map(item =>
+      item.slug === id ? { ...item, installed: true } : item
+    )
+    upsertLocalConnector(installed)
+  } catch (e) {
+    console.error('[composer] install connector from market failed', e)
+  } finally {
+    delete connectorAuthPending[id]
+    delete connectorAuthPhase[id]
+    connectorBusyId.value = null
+  }
+  if (installed && !installed.enabled) void connectorAuthRunner.start(installed)
+}
+
 onUnmounted(() => {
   connectorAuthRunner.dispose()
 })
@@ -798,9 +867,7 @@ async function onAddMenuToggleConnector(id: string) {
   connectorBusyId.value = id
   try {
     const updated = target.enabled ? await disableConnector(id) : await enableConnector(id)
-    connectors.value = connectors.value.map(c =>
-      c.connectorId === id ? updated : c
-    )
+    upsertLocalConnector(updated)
   } catch (e) {
     console.error('[composer] toggle connector failed', e)
   } finally {
@@ -2513,6 +2580,7 @@ onUnmounted(() => {
           @select-mode="onAddMenuSelectMode"
           @toggle-connector="onAddMenuToggleConnector"
           @authorize-connector="onAddMenuAuthorizeConnector"
+          @install-connector="onAddMenuInstallConnector"
           @open-connectors="onAddMenuOpenConnectors"
         />
         <div

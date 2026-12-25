@@ -425,6 +425,19 @@ fn cli_extra_env_for(env: &dyn Environment, cli: &CliConfig) -> BTreeMap<String,
         .collect()
 }
 
+/// 合并包内 `cli.env` 与调用方注入的连接器运行环境（`CONNECTOR_DIR` / `POINTER_API_BASE` /
+/// `POINTER_ADMIN_TOKEN_FILE`）；注入值优先。
+fn merge_extra_env(
+    base: BTreeMap<String, String>,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = base;
+    for (k, v) in extra {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 /// 运行 `status` 命令并判定连接状态。
 pub fn check_status(
     env: &dyn Environment,
@@ -432,10 +445,22 @@ pub fn check_status(
     platform: &str,
     timeout: Duration,
 ) -> Result<CliStatus> {
+    check_status_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`check_status`]，额外注入连接器运行环境（`CONNECTOR_DIR` 等）。
+pub fn check_status_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<CliStatus> {
     let Some(cmd) = status_command(cli, platform) else {
         return Ok(CliStatus::Unknown);
     };
-    let out = run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)?;
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    let out = run_shell_command(env, &cmd, &extra, timeout)?;
     Ok(if status_output_matches(cli, &out) {
         CliStatus::Connected
     } else {
@@ -450,10 +475,22 @@ pub fn check_version(
     platform: &str,
     timeout: Duration,
 ) -> Result<Option<bool>> {
+    check_version_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`check_version`]，额外注入连接器运行环境。
+pub fn check_version_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<Option<bool>> {
     let Some((cmd, min)) = version_check_spec(cli, platform) else {
         return Ok(None);
     };
-    let out = run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)?;
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    let out = run_shell_command(env, &cmd, &extra, timeout)?;
     let Some(actual) = parse_version(&out.stdout).or_else(|| parse_version(&out.stderr)) else {
         return Ok(Some(false));
     };
@@ -470,9 +507,21 @@ pub fn run_init(
     platform: &str,
     timeout: Duration,
 ) -> Result<CliRunOutput> {
+    run_init_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`run_init`]，额外注入连接器运行环境。
+pub fn run_init_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<CliRunOutput> {
     let cmd = init_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 init 命令"))?;
-    run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    run_shell_command(env, &cmd, &extra, timeout)
 }
 
 /// 执行 `unAuth` 命令。
@@ -482,9 +531,21 @@ pub fn run_un_auth(
     platform: &str,
     timeout: Duration,
 ) -> Result<CliRunOutput> {
+    run_un_auth_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`run_un_auth`]，额外注入连接器运行环境。
+pub fn run_un_auth_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<CliRunOutput> {
     let cmd = un_auth_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 unAuth 命令"))?;
-    run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    run_shell_command(env, &cmd, &extra, timeout)
 }
 
 /// 依次执行 `auth` 步骤：`skipIf` 成功则跳过；某步失败即停止并返回错误。
@@ -494,11 +555,22 @@ pub fn run_auth_steps(
     platform: &str,
     timeout: Duration,
 ) -> Result<Vec<CliRunOutput>> {
+    run_auth_steps_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`run_auth_steps`]，额外注入连接器运行环境。
+pub fn run_auth_steps_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<Vec<CliRunOutput>> {
     let steps = auth_steps(cli, platform);
     if steps.is_empty() {
         return Err(anyhow!("该连接器在平台 `{platform}` 上没有 auth 命令"));
     }
-    let extra = cli_extra_env_for(env, cli);
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
     let mut outputs = Vec::new();
     for step in steps {
         if let Some(skip) = &step.skip_if {
@@ -861,18 +933,22 @@ pub fn run_shell_command_streaming(
 }
 
 /// 流式执行 `auth` 步骤：`skipIf` 成功则跳过；某步失败 / 超时 / 被取消即停止。
+///
+/// `extra_env` 为宿主侧连接器运行环境（`CONNECTOR_DIR` / `POINTER_API_BASE` /
+/// `POINTER_ADMIN_TOKEN_FILE`，路径已按宿主路径映射），覆盖包内 `cli.env` 同名键。
 pub fn run_auth_steps_streaming(
     cli: &CliConfig,
     platform: &str,
     timeout: Duration,
     cancel: &AtomicBool,
+    extra_env: &BTreeMap<String, String>,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<Vec<CliRunOutput>> {
     let steps = auth_steps(cli, platform);
     if steps.is_empty() {
         return Err(anyhow!("该连接器在平台 `{platform}` 上没有 auth 命令"));
     }
-    let extra = cli_extra_env(cli);
+    let extra = merge_extra_env(cli_extra_env(cli), extra_env);
     let mut outputs = Vec::new();
     for step in steps {
         if cancel.load(Ordering::Relaxed) {
@@ -920,16 +996,20 @@ pub fn run_auth_steps_streaming(
 }
 
 /// 流式执行 `init` 命令（安装 CLI），实时回传安装进度。
+///
+/// `extra_env` 为宿主侧连接器运行环境（`CONNECTOR_DIR` / `POINTER_API_BASE` /
+/// `POINTER_ADMIN_TOKEN_FILE`，路径已按宿主路径映射），覆盖包内 `cli.env` 同名键。
 pub fn run_init_streaming(
     cli: &CliConfig,
     platform: &str,
     timeout: Duration,
     cancel: &AtomicBool,
+    extra_env: &BTreeMap<String, String>,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<CliRunOutput> {
     let cmd = init_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 init 命令"))?;
-    let extra = cli_extra_env(cli);
+    let extra = merge_extra_env(cli_extra_env(cli), extra_env);
     run_shell_command_streaming(&cmd, &extra, timeout, cancel, on_output)
 }
 
@@ -1378,6 +1458,7 @@ mod tests {
             platform,
             Duration::from_secs(5),
             &cancel,
+            &BTreeMap::new(),
             &mut |c| output.push_str(c),
         )
         .unwrap();
@@ -1399,10 +1480,78 @@ mod tests {
             platform,
             Duration::from_secs(5),
             &cancel,
+            &BTreeMap::new(),
             &mut |_| {},
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("denied"), "{err:#}");
+    }
+
+    #[test]
+    fn env_injection_reaches_status_un_auth_and_streaming_auth() {
+        if crate::env::skip_test_without_posix_shell("connector cli env injection") {
+            return;
+        }
+        let env = crate::env::process_io();
+        let platform = if cfg!(target_os = "windows") { "win32" } else { "linux" };
+        let cli = parse_cli_config(&format!(
+            r#"{{
+                "status": {{"{platform}":"echo $CONNECTOR_DIR"}},
+                "statusMatch": "system-connectors/pointer-admin",
+                "unAuth": {{"{platform}":"echo $POINTER_ADMIN_TOKEN_FILE"}}
+            }}"#
+        ))
+        .unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CONNECTOR_DIR".to_string(),
+            "/data/system-connectors/pointer-admin".to_string(),
+        );
+        extra.insert(
+            "POINTER_ADMIN_TOKEN_FILE".to_string(),
+            "/data/pointer-admin/auth.json".to_string(),
+        );
+
+        let status = check_status_with_env(
+            env.as_ref(),
+            &cli,
+            platform,
+            Duration::from_secs(5),
+            &extra,
+        )
+        .unwrap();
+        assert_eq!(status, CliStatus::Connected);
+
+        let out = run_un_auth_with_env(
+            env.as_ref(),
+            &cli,
+            platform,
+            Duration::from_secs(5),
+            &extra,
+        )
+        .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert!(out.stdout.contains("/data/pointer-admin/auth.json"), "{out:?}");
+
+        let auth_cli = parse_cli_config(&format!(
+            r#"{{"auth":{{"{platform}":"echo $CONNECTOR_DIR"}}}}"#
+        ))
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut output = String::new();
+        run_auth_steps_streaming(
+            &auth_cli,
+            platform,
+            Duration::from_secs(5),
+            &cancel,
+            &extra,
+            &mut |c| output.push_str(c),
+        )
+        .unwrap();
+        assert!(
+            output.contains("/data/system-connectors/pointer-admin"),
+            "{output:?}"
+        );
     }
 
     #[test]
@@ -1424,11 +1573,45 @@ mod tests {
             platform,
             Duration::from_secs(5),
             &cancel,
+            &BTreeMap::new(),
             &mut |c| output.push_str(c),
         )
         .unwrap();
         assert!(out.success(), "{out:?}");
         assert!(output.contains("installing"), "{output:?}");
         assert!(output.contains("done"), "{output:?}");
+    }
+
+    #[test]
+    fn init_streaming_injects_connector_runtime_env() {
+        if crate::env::skip_test_without_posix_shell("connector cli streaming init env") {
+            return;
+        }
+        let platform = if cfg!(target_os = "windows") { "win32" } else { "linux" };
+        let cli = parse_cli_config(&format!(
+            r#"{{"init":{{"{platform}":"echo $CONNECTOR_DIR"}}}}"#
+        ))
+        .unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CONNECTOR_DIR".to_string(),
+            "/data/system-connectors/pointer-admin".to_string(),
+        );
+        let cancel = AtomicBool::new(false);
+        let mut output = String::new();
+        let out = run_init_streaming(
+            &cli,
+            platform,
+            Duration::from_secs(5),
+            &cancel,
+            &extra,
+            &mut |c| output.push_str(c),
+        )
+        .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert!(
+            output.contains("/data/system-connectors/pointer-admin"),
+            "{output:?}"
+        );
     }
 }

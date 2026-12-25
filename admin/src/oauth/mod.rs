@@ -1,8 +1,9 @@
-//! OAuth 2.0 授权码 + PKCE，以及 partner 接口。
+//! OAuth 2.0 授权码 + PKCE、设备授权（连接器），以及 partner 接口。
 
 pub mod authorize;
 pub mod clients;
 pub mod code;
+pub mod device;
 pub mod partner;
 pub mod token;
 
@@ -19,6 +20,12 @@ pub fn router() -> Router<Shared> {
             "/oauth/authorize",
             get(authorize::page).post(authorize::submit),
         )
+        // 设备授权（RFC 8628）：连接器发码 / 用户确认 / 轮询换 token。
+        .route("/oauth/device", get(device::page))
+        .route("/oauth/device/login", post(device::login))
+        .route("/oauth/device/decision", post(device::decision))
+        .route("/oauth/device/code", post(device::device_code))
+        .route("/oauth/device/token", post(device::device_token))
         .route("/auth/oauth/exchange-code", post(token::exchange_code))
         .route("/auth/app/token", post(token::app_token))
         .route("/auth/app/logout", post(token::app_logout))

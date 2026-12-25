@@ -858,58 +858,6 @@ pub struct AppState {
     pub entry: crate::process_entry::ProcessEntry,
 }
 
-/// 内置 `pointer-admin` 连接器是否应视为「有平台会话」。
-///
-/// - 内存里已有平台用户（`platform_user_id()` 有值，access token 过期但 refresh
-///   token 可刷新时也算）：直接 true；
-/// - 仅剩 `auth.dat` 里的 refresh token（内存会话尚未加载）时，还必须有控制面
-///   地址（`request_base()` 非空）。开源 standalone 构建没有控制面，但本机数据
-///   目录可能残留之前 managed 构建的 `auth.dat`，不能因此误显示。
-fn builtin_admin_session_present(auth: &crate::platform_auth::PlatformAuthManager) -> bool {
-    if auth.platform_user_id().is_some() {
-        return true;
-    }
-    auth.has_session() && !auth.request_base().trim().is_empty()
-}
-
-/// 按平台登录态同步内置 `pointer-admin` 连接器：包存在性 + 工具注册/注销。
-///
-/// 只要平台会话存在（`builtin_admin_session_present`）就注入合成包；用户启用时
-/// 注册 `admin_*` 工具（真正发请求时再由 `ensure_access_token()` 刷新）。只有
-/// 登出 / 清会话（或 standalone 仅有残留 auth.dat）才移除合成包并注销工具。
-fn sync_builtin_admin_session(
-    connectors: &crate::connectors::registry::ConnectorRegistry,
-    tools: &crate::tools::ToolRegistry,
-    auth: &Arc<crate::platform_auth::PlatformAuthManager>,
-) {
-    // 内置 admin 工具名固定；平台会话是单例，登出 / 换人时先清掉旧工具。
-    for name in ["admin_help", "admin_api", "admin_publish_package"] {
-        tools.unregister(name);
-    }
-    if !builtin_admin_session_present(auth) {
-        connectors.remove_builtin_admin();
-        return;
-    }
-    // 只有 auth.dat 里的 refresh token（内存会话尚未加载）时先注入合成包，
-    // 等 `sync_connector_sessions(session_user_id)` 拿到用户后再注册工具。
-    connectors.ensure_builtin_admin();
-    let Some(uid) = auth.platform_user_id() else {
-        return;
-    };
-    let Ok(user) = crate::user_ctx::get_or_create(&uid) else {
-        return;
-    };
-    let env = user.io_arc();
-    let store = crate::connectors::registry::ConnectorStateStore::for_env(env);
-    let key = crate::connectors::runtime::connector_session_key_for(
-        &uid,
-        crate::connectors::admin::BUILTIN_ADMIN_ID,
-    );
-    if store.is_active(crate::connectors::admin::BUILTIN_ADMIN_ID) {
-        crate::connectors::admin::register_tools(tools, &key, auth.clone());
-    }
-}
-
 impl AppState {
     /// 构造 AppState；会话库打不开就失败，启动阶段必须把原因报给调用方。
     pub fn try_new() -> anyhow::Result<Self> {
@@ -1075,17 +1023,6 @@ impl AppState {
                 super::deferred_token_finalize::DeferredTokenFinalizeStore::new(),
             entry: crate::process_entry::current(),
         };
-        // 内置 pointer-admin 连接器：登录 / 登出 / token 刷新时自动注入或注销。
-        {
-            let weak = Arc::downgrade(&state.platform_auth);
-            let tools = state.tools.clone();
-            let connectors = state.connectors.clone();
-            state.platform_auth.add_session_hook(move || {
-                if let Some(auth) = weak.upgrade() {
-                    sync_builtin_admin_session(&connectors, &tools, &auth);
-                }
-            });
-        }
         state.spawn_mcp_watchdog();
         let consoles = state.console_sessions.clone();
         crate::conversation_execution::set_console_closer(move |cid| {
@@ -1747,27 +1684,6 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))
     }
 
-    /// 平台会话是否存在（内置 `pointer-admin` 连接器只在此状态下可见/可用）。
-    ///
-    /// 用 `builtin_admin_session_present` 而非 `session_view().logged_in`：
-    /// access token 过期但 refresh token 仍在、或桌面端刚启动内存会话尚未加载
-    /// （只有 `auth.dat` 且有控制面地址）时用户仍是已登录，连接器不应凭空消失；
-    /// 真正发请求时由 `ensure_access_token()` 刷新。
-    fn builtin_admin_logged_in(&self) -> bool {
-        builtin_admin_session_present(&self.active_platform_auth())
-    }
-
-    /// 按平台登录态注入或移除内置 `pointer-admin` 合成包，返回当前是否存在。
-    fn reconcile_builtin_admin_package(&self) -> bool {
-        if self.builtin_admin_logged_in() {
-            self.connectors.ensure_builtin_admin();
-            true
-        } else {
-            self.connectors.remove_builtin_admin();
-            false
-        }
-    }
-
     /// 连接器：启用/禁用一个连接器（写用户状态 + 合并 `mcp.json`），并立即同步会话。
     ///
     /// 仅处理连接器本身的状态与工具装配；OAuth 登录、CLI 安装/登录由调用方按需触发。
@@ -1777,7 +1693,6 @@ impl AppState {
         connector_id: &str,
         enabled: bool,
     ) -> anyhow::Result<()> {
-        self.reconcile_builtin_admin_package();
         let env = self.connector_user_env(session_user_id)?;
         if self.connectors.get_for(env.as_ref(), connector_id).is_none() {
             return Err(anyhow::anyhow!("连接器 {connector_id} 不存在"));
@@ -1809,17 +1724,11 @@ impl AppState {
     /// - 占位符缺密钥时 fail closed（跳过该 server，不发送未解析值）；
     /// - CLI-only 连接器不注册 MCP 工具。
     pub fn sync_connector_sessions(&self, session_user_id: &str) -> anyhow::Result<()> {
-        self.reconcile_builtin_admin_package();
         let env = self.connector_user_env(session_user_id)?;
         let store = crate::connectors::registry::ConnectorStateStore::for_env(env.clone());
         let states = store.load();
         let skills = self.skills_for(session_user_id);
-        let builtin_key = crate::connectors::runtime::connector_session_key_for(
-            session_user_id,
-            crate::connectors::admin::BUILTIN_ADMIN_ID,
-        );
-        // 内置连接器工具不是 MCP 工具，`unregister_mcp_by_plugin` 不会命中，单独注销。
-        self.tools.unregister_by_plugin(&builtin_key);
+        let api_base = self.active_platform_auth().request_base();
         let packages = self.connectors.list_for(env.as_ref());
         for pkg in &packages {
             let key = crate::connectors::runtime::connector_session_key_for(session_user_id, &pkg.id);
@@ -1844,16 +1753,6 @@ impl AppState {
                 continue;
             }
             let key = crate::connectors::runtime::connector_session_key_for(session_user_id, &pkg.id);
-            if pkg.kind == crate::connectors::ConnectorKind::BuiltinAdmin {
-                if self.builtin_admin_logged_in() {
-                    crate::connectors::admin::register_tools(
-                        &self.tools,
-                        &key,
-                        self.active_platform_auth(),
-                    );
-                }
-                continue;
-            }
             // 连接器技能：加载失败只 warn，不影响 MCP 装配。
             // 技能注册表按用户隔离，plugin_id 沿用不带用户维度的 `connector:<id>`。
             let skill_key = crate::connectors::runtime::connector_session_key(&pkg.id);
@@ -1866,14 +1765,21 @@ impl AppState {
             if pkg.mcp.is_none() {
                 continue;
             }
+            let extra_env = crate::connectors::runtime::connector_env_map(
+                &pkg.id,
+                &pkg.dir,
+                env.home_root(),
+                &api_base,
+            );
             if pkg.needs_cli_pre_auth() {
                 if let Some(cli) = &pkg.cli {
                     let platform = crate::connectors::cli::current_platform();
-                    match crate::connectors::cli::check_status(
+                    match crate::connectors::cli::check_status_with_env(
                         env.as_ref(),
                         cli,
                         platform,
                         std::time::Duration::from_secs(5),
+                        &extra_env,
                     ) {
                         Ok(crate::connectors::cli::CliStatus::Connected) => {}
                         Ok(other) => {
@@ -1914,10 +1820,11 @@ impl AppState {
             let clients = crate::connectors::runtime::activate_connector_mcp(
                 &self.tools,
                 session_user_id,
-                &pkg,
+                pkg,
                 &resolver,
                 token.as_deref(),
                 &env,
+                &api_base,
             );
             if !clients.is_empty() {
                 self.mcp_sessions.register(&key, clients);
@@ -1955,7 +1862,6 @@ impl AppState {
     pub fn connector_rescan(&self, session_user_id: &str) -> anyhow::Result<usize> {
         let env = self.connector_user_env(session_user_id)?;
         let count = self.connectors.scan_for(env.as_ref())?;
-        self.reconcile_builtin_admin_package();
         log::info!("连接器重扫完成（用户 {session_user_id}）：{count} 个");
         Ok(count)
     }
@@ -2090,7 +1996,6 @@ impl AppState {
         &self,
         session_user_id: &str,
     ) -> anyhow::Result<Vec<crate::connectors::registry::ConnectorView>> {
-        self.reconcile_builtin_admin_package();
         if let Err(err) = self.ensure_connector_sessions_synced(session_user_id) {
             log::warn!("connectors: ensure sync for view failed user={session_user_id}: {err:#}");
         }
@@ -2111,7 +2016,6 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
-        self.reconcile_builtin_admin_package();
         let env = self.connector_user_env(session_user_id)?;
         let pkg = self
             .connectors
@@ -2139,7 +2043,6 @@ impl AppState {
         let auth_mode = match pkg.kind {
             crate::connectors::ConnectorKind::McpOAuth => "oauth",
             crate::connectors::ConnectorKind::McpServerSide => "server-side",
-            crate::connectors::ConnectorKind::BuiltinAdmin => "platform",
             _ => "cli",
         };
         let has_token = crate::connectors::oauth::load_token(creds, &pkg.id)
@@ -2164,15 +2067,13 @@ impl AppState {
             && (pkg.kind == crate::connectors::ConnectorKind::McpOAuth
                 || (pkg.kind == crate::connectors::ConnectorKind::McpServerSide
                     && has_http_mcp));
-        let needs_platform_login = pkg.kind == crate::connectors::ConnectorKind::BuiltinAdmin
-            && !self.builtin_admin_logged_in();
         // OAuth 已拿到 token 即视为 authorized，不因尚未启用而被 `disabled` 覆盖
         // （前端据此区分「未连接」与「已授权但未启用」）。
         let status = if needs_oauth && has_token {
             "authorized"
         } else if !active {
             "disabled"
-        } else if needs_platform_login || needs_oauth {
+        } else if needs_oauth {
             "needs-auth"
         } else {
             "enabled"
@@ -2208,7 +2109,6 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<Option<std::path::PathBuf>> {
-        self.reconcile_builtin_admin_package();
         let env = self.connector_user_env(session_user_id)?;
         Ok(self
             .connectors
@@ -2399,20 +2299,68 @@ impl AppState {
         Ok(start)
     }
 
+    /// 连接器 CLI：取连接器包与其 `cli.json` 配置（包或配置不存在时报错）。
+    fn connector_cli_package(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> anyhow::Result<(
+        Arc<crate::connectors::manifest::ConnectorPackage>,
+        crate::connectors::manifest::CliConfig,
+    )> {
+        let env = self.connector_user_env(session_user_id)?;
+        let pkg = self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
+        let cli = pkg
+            .cli
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 没有 CLI 配置"))?;
+        Ok((pkg, cli))
+    }
+
     /// 连接器 CLI：取连接器包里的 `cli.json` 配置（不存在时报错）。
     fn connector_cli_config(
         &self,
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::manifest::CliConfig> {
-        let env = self.connector_user_env(session_user_id)?;
-        let pkg = self
-            .connectors
-            .get_for(env.as_ref(), connector_id)
-            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
-        pkg.cli
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 没有 CLI 配置"))
+        Ok(self.connector_cli_package(session_user_id, connector_id)?.1)
+    }
+
+    /// 连接器运行环境（环境内执行）：`CONNECTOR_DIR`（环境路径）、`POINTER_API_BASE`、
+    /// `pointer-admin` 的 `POINTER_ADMIN_TOKEN_FILE`（环境路径）。
+    fn connector_runtime_env(
+        &self,
+        env: &dyn crate::env::Environment,
+        pkg: &crate::connectors::manifest::ConnectorPackage,
+    ) -> std::collections::BTreeMap<String, String> {
+        let api_base = self.active_platform_auth().request_base();
+        crate::connectors::runtime::connector_env_map(
+            &pkg.id,
+            &pkg.dir,
+            env.home_root(),
+            &api_base,
+        )
+    }
+
+    /// 连接器运行环境（宿主侧执行，如 CLI auth）：路径经 `PathMap::to_host` 映射为宿主路径。
+    fn connector_host_runtime_env(
+        &self,
+        env: &dyn crate::env::Environment,
+        pkg: &crate::connectors::manifest::ConnectorPackage,
+    ) -> std::collections::BTreeMap<String, String> {
+        let api_base = self.active_platform_auth().request_base();
+        let pkg_dir = env
+            .path_map()
+            .to_host(&pkg.dir)
+            .unwrap_or_else(|_| pkg.dir.clone());
+        let home = env
+            .path_map()
+            .to_host(env.home_root())
+            .unwrap_or_else(|_| env.home_root().to_path_buf());
+        crate::connectors::runtime::connector_env_map(&pkg.id, &pkg_dir, &home, &api_base)
     }
 
     fn cli_action_snapshot(
@@ -2480,18 +2428,25 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::cli::CliStatusView> {
-        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let (pkg, cli) = self.connector_cli_package(session_user_id, connector_id)?;
         let platform = crate::connectors::cli::current_platform();
         let env = self.connector_user_env(session_user_id)?;
+        let extra_env = self.connector_runtime_env(env.as_ref(), &pkg);
         let action_key = connector_cli_action_key(session_user_id, connector_id);
         let timeout = std::time::Duration::from_secs(5);
-        let status =
-            crate::connectors::cli::check_status(env.as_ref(), &cli, platform, timeout)?;
-        let version_ok = match crate::connectors::cli::check_version(
+        let status = crate::connectors::cli::check_status_with_env(
             env.as_ref(),
             &cli,
             platform,
             timeout,
+            &extra_env,
+        )?;
+        let version_ok = match crate::connectors::cli::check_version_with_env(
+            env.as_ref(),
+            &cli,
+            platform,
+            timeout,
+            &extra_env,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -2531,7 +2486,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::cli::CliActionStarted> {
-        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let (pkg, cli) = self.connector_cli_package(session_user_id, connector_id)?;
         let platform = crate::connectors::cli::current_platform();
         let action_key = connector_cli_action_key(session_user_id, connector_id);
         if crate::connectors::cli::init_command(&cli, platform).is_none() {
@@ -2539,6 +2494,9 @@ impl AppState {
                 "该连接器在平台 `{platform}` 上没有 init 命令"
             ));
         }
+        let env = self.connector_user_env(session_user_id)?;
+        // init 在宿主执行：路径先经 PathMap 映射为宿主路径（与 auth 一致）。
+        let host_extra_env = self.connector_host_runtime_env(env.as_ref(), &pkg);
         let Some(runtime) = Self::start_cli_action(&self.connector_cli_install, &action_key)
         else {
             return Ok(crate::connectors::cli::CliActionStarted { started: false });
@@ -2555,6 +2513,7 @@ impl AppState {
                     platform,
                     std::time::Duration::from_secs(TIMEOUT_SECS),
                     &cancel,
+                    &host_extra_env,
                     &mut on_output,
                 )
             };
@@ -2618,7 +2577,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::cli::CliActionStarted> {
-        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let (pkg, cli) = self.connector_cli_package(session_user_id, connector_id)?;
         let platform = crate::connectors::cli::current_platform();
         let steps = crate::connectors::cli::auth_steps(&cli, platform);
         if steps.is_empty() {
@@ -2626,6 +2585,10 @@ impl AppState {
                 "该连接器在平台 `{platform}` 上没有 auth 命令"
             ));
         }
+        let env = self.connector_user_env(session_user_id)?;
+        // auth 在宿主执行：路径先经 PathMap 映射为宿主路径。
+        let host_extra_env = self.connector_host_runtime_env(env.as_ref(), &pkg);
+        let env_extra_env = self.connector_runtime_env(env.as_ref(), &pkg);
         let action_key = connector_cli_action_key(session_user_id, connector_id);
         let Some(runtime) = Self::start_cli_action(&self.connector_cli_auth, &action_key) else {
             return Ok(crate::connectors::cli::CliActionStarted { started: false });
@@ -2643,6 +2606,8 @@ impl AppState {
         tokio::spawn(async move {
             const TIMEOUT_SECS: u64 = 300;
             let cli_task = cli.clone();
+            let host_extra_env_task = host_extra_env.clone();
+            let env_extra_env_task = env_extra_env.clone();
             let rt_for_task = runtime.clone();
             let cid_task = cid.clone();
             let cancel_task = cancel.clone();
@@ -2666,6 +2631,7 @@ impl AppState {
                     platform,
                     std::time::Duration::from_secs(TIMEOUT_SECS),
                     &cancel_task,
+                    &host_extra_env_task,
                     &mut on_output,
                 );
                 // 状态在阻塞线程里直接落定：取消时即使 tokio 调度线程正被同步等待占用，
@@ -2688,11 +2654,12 @@ impl AppState {
                             Ok(env) => {
                                 let mut connected = false;
                                 for attempt in 0..3 {
-                                    match crate::connectors::cli::check_status(
+                                    match crate::connectors::cli::check_status_with_env(
                                         env.as_ref(),
                                         &cli_task,
                                         platform,
                                         std::time::Duration::from_secs(5),
+                                        &env_extra_env_task,
                                     ) {
                                         Ok(crate::connectors::cli::CliStatus::Disconnected)
                                             if attempt < 2 =>
@@ -2800,7 +2767,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::cli::CliCommandResult> {
-        let cli = self.connector_cli_config(session_user_id, connector_id)?;
+        let (pkg, cli) = self.connector_cli_package(session_user_id, connector_id)?;
         let platform = crate::connectors::cli::current_platform();
         let action_key = connector_cli_action_key(session_user_id, connector_id);
         Self::cancel_cli_action(&self.connector_cli_auth, &action_key);
@@ -2827,11 +2794,13 @@ impl AppState {
             }
         }
         let env = self.connector_user_env(session_user_id)?;
-        let out = crate::connectors::cli::run_un_auth(
+        let extra_env = self.connector_runtime_env(env.as_ref(), &pkg);
+        let out = crate::connectors::cli::run_un_auth_with_env(
             env.as_ref(),
             &cli,
             platform,
             std::time::Duration::from_secs(30),
+            &extra_env,
         )?;
         let result = crate::connectors::cli::logout_result(out);
         // 登出后清空登录状态快照（保留取消标志，旧任务若仍在收尾不会误标 succeeded）。
@@ -7310,6 +7279,56 @@ mod connector_tests {
         }
     }
 
+    /// 写一个系统 `pointer-admin` 连接器包：`mcp.json`（`preAuth: "cli"` + stdio）、
+    /// `cli.json`（status 恒不匹配）与 `skills/pointer-admin/SKILL.md`。
+    fn write_pointer_admin_package(root: &std::path::Path) {
+        let dir = root.join("pointer-admin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mcp.json"),
+            serde_json::json!({
+                "preAuth": "cli",
+                "mcpServers": {
+                    "pointer-admin": {
+                        "type": "stdio",
+                        "command": "python3",
+                        "commandByPlatform": { "darwin": "python3", "linux": "python3", "win32": "py -3" },
+                        "args": ["${CONNECTOR_DIR}/server.py", "mcp"],
+                        "tools": {
+                            "admin_help": { "approvalMode": "auto", "riskLevel": "low" },
+                            "admin_api": { "approvalMode": "prompt", "riskLevel": "high" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cli.json"),
+            serde_json::json!({
+                "auth": { "darwin": "echo auth", "linux": "echo auth", "win32": "echo auth" },
+                "status": {
+                    "darwin": "echo disconnected",
+                    "linux": "echo disconnected",
+                    "win32": "echo disconnected"
+                },
+                "unAuth": { "darwin": "echo out", "linux": "echo out", "win32": "echo out" },
+                "statusMatch": "^connected$",
+                "authWaitForExit": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sdir = dir.join("skills").join("pointer-admin");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("SKILL.md"),
+            "---\nname: pointer-admin\ndescription: Pointer Admin 技能\n---\n\n# pointer-admin\n",
+        )
+        .unwrap();
+    }
+
     /// 写一个 server-side（带静态请求头）的 HTTP MCP 连接器，分类为 `McpServerSide`。
     fn write_server_side_connector(root: &std::path::Path, id: &str, mcp_url: &str) {
         let dir = root.join(id);
@@ -7945,6 +7964,43 @@ mod connector_tests {
     }
 
     #[tokio::test]
+    async fn cli_install_injects_connector_runtime_env() {
+        if crate::env::skip_test_without_posix_shell("connector cli install env") {
+            return;
+        }
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        let platform = crate::connectors::cli::current_platform();
+        let cmd = "echo $CONNECTOR_DIR";
+        write_cli_raw(
+            &root,
+            "demo-env",
+            &format!(
+                r#"{{"init":{{"{platform}":{}}}}}"#,
+                serde_json::to_string(cmd).unwrap()
+            ),
+        );
+        let state = std::sync::Arc::new(AppState::new());
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+
+        let started = state
+            .connector_cli_install_spawn(LOCAL_USER_ID, "demo-env")
+            .unwrap();
+        assert!(started.started);
+        let view = wait_cli_view(&state, "demo-env", |v| {
+            v.install_state != "running"
+        })
+        .await;
+        assert_eq!(view.install_state, "succeeded", "{view:?}");
+        assert!(
+            view.install_output.contains("demo-env"),
+            "init 应拿到 CONNECTOR_DIR: {view:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn cli_logout_is_idempotent_and_cancels_auth() {
         if crate::env::skip_test_without_posix_shell("connector cli logout idempotent") {
             return;
@@ -8218,223 +8274,113 @@ mod connector_tests {
         assert_eq!(catalog.connectors.len(), 2);
     }
 
-    fn platform_session_for(user_id: &str) -> crate::platform_auth::PlatformSession {
-        crate::platform_auth::PlatformSession {
-            access_token: "test-token".into(),
-            refresh_token: String::new(),
-            expires_at: i64::MAX,
-            agent_id: String::new(),
-            user: crate::platform_auth::PlatformUserSummary {
-                id: user_id.into(),
-                nickname: Some(user_id.into()),
-                is_platform_admin: false,
-                included_tokens: 0,
-                consumed_tokens: 0,
-                token_quota_exhausted: false,
-            },
-        }
-    }
-
-    /// 未登录平台：内置连接器不出现、不注册工具（不破坏空目录测试契约）。
+    /// 系统连接器 `pointer-admin`：与平台登录态无关始终可见（系统桶扫描），
+    /// 技能随包列出并在启用后加载；CLI 未登录（`preAuth: "cli"`）时不装配 MCP 工具。
     #[test]
-    fn builtin_admin_hidden_when_logged_out() {
+    fn system_pointer_admin_visible_regardless_of_login_and_loads_skills() {
         let _guard = isolate_app_data_dir();
         let state = AppState::new();
-        assert!(state.connector_views(LOCAL_USER_ID).unwrap().is_empty());
-        assert!(state
-            .tools
-            .connector_tool_names()
-            .iter()
-            .all(|name| !name.starts_with("admin_")));
-    }
+        let env = state.connector_user_env(LOCAL_USER_ID).unwrap();
+        crate::connectors::registry::ensure_connector_buckets(
+            env.home_root(),
+            false,
+            false,
+        )
+        .unwrap();
+        let shared = crate::connectors::registry::shared_system_connectors_dir().unwrap();
+        write_pointer_admin_package(&shared);
+        assert_eq!(state.connector_rescan(LOCAL_USER_ID).unwrap(), 1);
 
-    /// 登录平台后：内置卡片可见（kind=builtin-admin / auth_mode=platform），
-    /// 启用后注册 `admin_*` 工具，禁用与登出都注销。
-    #[test]
-    fn builtin_admin_visible_and_tools_follow_login_and_enable() {
-        let _guard = isolate_app_data_dir();
-        let state = AppState::new();
-        let uid = "platform-user-1";
-        state.platform_auth.set_session(platform_session_for(uid));
-
-        let views = state.connector_views(uid).unwrap();
-        let builtin = views
-            .iter()
-            .find(|v| v.connector_id == "pointer-admin")
-            .expect("登录后应出现内置连接器");
-        assert_eq!(builtin.kind, "builtin-admin");
-        assert_eq!(builtin.auth_mode, "platform");
-        assert_eq!(builtin.name, "Pointer Admin");
-        assert!(!builtin.enabled);
-        assert_eq!(builtin.status, "disabled");
-
-        state
-            .connector_set_enabled(uid, "pointer-admin", true)
-            .unwrap();
-        let view = state.connector_view(uid, "pointer-admin").unwrap();
-        assert!(view.enabled);
-        assert_eq!(view.status, "enabled");
-        for name in ["admin_api", "admin_publish_package", "admin_help"] {
-            assert!(
-                view.tools.iter().any(|t| t == name),
-                "启用后视图工具应包含 {name}: {:?}",
-                view.tools
-            );
-        }
-        let registered = state.tools.connector_tool_names();
-        for name in ["admin_api", "admin_publish_package", "admin_help"] {
-            assert!(
-                registered.iter().any(|t| t == name),
-                "启用后注册表应包含 {name}: {registered:?}"
-            );
-        }
-
-        // 禁用：工具注销，卡片保留。
-        state
-            .connector_set_enabled(uid, "pointer-admin", false)
-            .unwrap();
-        let view = state.connector_view(uid, "pointer-admin").unwrap();
-        assert!(!view.enabled);
-        assert!(view.tools.is_empty());
-        assert!(state
-            .tools
-            .connector_tool_names()
-            .iter()
-            .all(|name| !name.starts_with("admin_")));
-
-        // 再启用后登出：合成包与工具一起消失。
-        state
-            .connector_set_enabled(uid, "pointer-admin", true)
-            .unwrap();
-        state.platform_auth.clear_session();
-        assert!(state
-            .tools
-            .connector_tool_names()
-            .iter()
-            .all(|name| !name.starts_with("admin_")));
-        assert!(state
-            .connector_views(uid)
-            .unwrap()
-            .iter()
-            .all(|v| v.connector_id != "pointer-admin"));
-        assert!(state.connector_view(uid, "pointer-admin").is_err());
-    }
-
-    /// access token 已过期但 refresh token 仍在（可刷新）时：内置连接器仍可见、
-    /// 启用后工具仍在，不会因为空闲 1 小时就消失；登出后才移除。
-    #[test]
-    fn builtin_admin_survives_expired_access_token_with_refresh() {
-        let _guard = isolate_app_data_dir();
-        let state = AppState::new();
-        let uid = "platform-user-expired";
-        let mut expired = platform_session_for(uid);
-        expired.access_token = "expired-access-token".into();
-        expired.refresh_token = "refresh-token-1".into();
-        expired.expires_at = 1; // 早已过期
-        state.platform_auth.set_session(expired);
-        assert!(
-            !state.platform_auth.session_view().logged_in,
-            "前提：session_view().logged_in 在 access token 过期时为 false"
-        );
-
-        let views = state.connector_views(uid).unwrap();
-        let builtin = views
-            .iter()
-            .find(|v| v.connector_id == "pointer-admin")
-            .expect("过期但可刷新的会话仍应显示内置连接器");
-        assert_eq!(builtin.status, "disabled");
-
-        state
-            .connector_set_enabled(uid, "pointer-admin", true)
-            .unwrap();
-        let view = state.connector_view(uid, "pointer-admin").unwrap();
-        assert!(view.enabled);
-        assert_eq!(view.status, "enabled");
-        let registered = state.tools.connector_tool_names();
-        for name in ["admin_api", "admin_publish_package", "admin_help"] {
-            assert!(
-                registered.iter().any(|t| t == name),
-                "过期会话启用后注册表应包含 {name}: {registered:?}"
-            );
-        }
-
-        // 刷新后（set_session 写入新的未过期 access token）工具仍在。
-        let mut refreshed = platform_session_for(uid);
-        refreshed.access_token = "fresh-access-token".into();
-        refreshed.refresh_token = "refresh-token-2".into();
-        state.platform_auth.set_session(refreshed);
-        let registered = state.tools.connector_tool_names();
-        for name in ["admin_api", "admin_publish_package", "admin_help"] {
-            assert!(
-                registered.iter().any(|t| t == name),
-                "刷新后注册表应包含 {name}: {registered:?}"
-            );
-        }
-
-        // 登出后才移除。
-        state.platform_auth.clear_session();
-        assert!(state
-            .tools
-            .connector_tool_names()
-            .iter()
-            .all(|name| !name.starts_with("admin_")));
-        assert!(state
-            .connector_views(uid)
-            .unwrap()
-            .iter()
-            .all(|v| v.connector_id != "pointer-admin"));
-    }
-
-    /// 只有 auth.dat 里的 refresh token、内存会话尚未加载（`platform_user_id()`
-    /// 为 None）时：有控制面地址（mock base）才显示内置连接器并可启用注册工具；
-    /// 开源 standalone（无控制面地址）下即使残留 auth.dat 也不显示。
-    #[test]
-    fn builtin_admin_auth_dat_requires_control_plane_base() {
-        let _guard = isolate_app_data_dir();
-        crate::storage::save_platform_refresh_token("rt-from-auth-dat").unwrap();
-        let state = AppState::new();
-        assert!(
-            state.platform_auth.platform_user_id().is_none(),
-            "前提：内存会话尚未加载"
-        );
-        assert!(state.platform_auth.has_session());
-
-        if !crate::platform_endpoints::control_plane_bound() {
-            // standalone：没有控制面地址，残留 auth.dat 不应让卡片出现。
-            let views = state.connector_views(LOCAL_USER_ID).unwrap();
-            assert!(
-                views.iter().all(|v| v.connector_id != "pointer-admin"),
-                "standalone 下仅凭残留 auth.dat 不应显示内置连接器: {views:?}"
-            );
-            assert!(state.connector_view(LOCAL_USER_ID, "pointer-admin").is_err());
-        }
-
-        // 有控制面地址（mock base）：卡片可见，启用后注册工具。
-        state
-            .platform_auth
-            .set_request_base_for_test("http://mock-admin");
+        // 未登录平台：系统连接器照样可见。
         let views = state.connector_views(LOCAL_USER_ID).unwrap();
-        let builtin = views
+        let admin = views
             .iter()
             .find(|v| v.connector_id == "pointer-admin")
-            .expect("有控制面地址时，只有 auth.dat refresh token 也应显示内置连接器");
-        assert_eq!(builtin.kind, "builtin-admin");
-        assert_eq!(builtin.auth_mode, "platform");
-        assert_eq!(builtin.status, "disabled");
+            .expect("系统连接器应始终可见");
+        assert_eq!(admin.kind, "mcp-stdio-cli");
+        assert_eq!(admin.auth_mode, "cli");
+        assert_eq!(admin.status, "disabled");
+        assert_eq!(admin.skills, vec!["pointer-admin".to_string()]);
+        assert!(admin.tools.is_empty());
 
+        // 启用：技能加载；CLI 未登录 → 不装配 MCP 工具。
         state
             .connector_set_enabled(LOCAL_USER_ID, "pointer-admin", true)
             .unwrap();
         let view = state.connector_view(LOCAL_USER_ID, "pointer-admin").unwrap();
         assert!(view.enabled);
-        assert_eq!(view.status, "enabled");
-        let registered = state.tools.connector_tool_names();
-        for name in ["admin_api", "admin_publish_package", "admin_help"] {
-            assert!(
-                registered.iter().any(|t| t == name),
-                "启用后注册表应包含 {name}: {registered:?}"
-            );
-        }
+        assert!(view.tools.is_empty(), "CLI 未登录不应装配 MCP 工具");
+        let skill = state
+            .skills_for(LOCAL_USER_ID)
+            .get("pointer-admin")
+            .expect("启用后应加载连接器技能");
+        assert_eq!(skill.plugin_id.as_deref(), Some("connector:pointer-admin"));
+        assert!(state
+            .skills_for(LOCAL_USER_ID)
+            .default_enabled_ids()
+            .contains(&"pointer-admin".to_string()));
+
+        // 禁用：技能注销，卡片保留。
+        state
+            .connector_set_enabled(LOCAL_USER_ID, "pointer-admin", false)
+            .unwrap();
+        assert!(state.skills_for(LOCAL_USER_ID).get("pointer-admin").is_none());
+        let view = state.connector_view(LOCAL_USER_ID, "pointer-admin").unwrap();
+        assert!(!view.enabled);
+        assert_eq!(view.status, "disabled");
+    }
+
+    /// CLI/MCP 运行环境：注入 `CONNECTOR_DIR`、`POINTER_API_BASE`；`pointer-admin`
+    /// 额外注入 `POINTER_ADMIN_TOKEN_FILE`（环境内用环境路径，宿主侧用宿主映射路径），
+    /// 其它连接器不注入该变量。
+    #[test]
+    fn pointer_admin_runtime_env_injects_dir_base_and_token_file() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_pointer_admin_package(&root);
+        write_connector(&root, "other-cli", "http://127.0.0.1:1/mcp", None);
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        state
+            .platform_auth
+            .set_request_base_for_test("http://mock-admin/");
+        let env = state.connector_user_env(LOCAL_USER_ID).unwrap();
+
+        let admin = state.connectors.get("pointer-admin").unwrap();
+        let map = state.connector_runtime_env(env.as_ref(), &admin);
+        assert_eq!(
+            map.get("CONNECTOR_DIR").map(String::as_str),
+            Some(admin.dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            map.get("POINTER_API_BASE").map(String::as_str),
+            Some("http://mock-admin")
+        );
+        let expected_token = env
+            .home_root()
+            .join(".pointer")
+            .join("connectors")
+            .join("pointer-admin")
+            .join("auth.json");
+        assert_eq!(
+            map.get("POINTER_ADMIN_TOKEN_FILE").map(String::as_str),
+            Some(expected_token.to_string_lossy().as_ref())
+        );
+
+        // local 档位宿主映射是恒等映射：宿主侧环境与 env 侧一致。
+        let host_map = state.connector_host_runtime_env(env.as_ref(), &admin);
+        assert_eq!(host_map, map);
+
+        // 非 pointer-admin 连接器不注入 admin token 文件。
+        let other = state.connectors.get("other-cli").unwrap();
+        let other_map = state.connector_runtime_env(env.as_ref(), &other);
+        assert!(!other_map.contains_key("POINTER_ADMIN_TOKEN_FILE"));
+        assert_eq!(
+            other_map.get("CONNECTOR_DIR").map(String::as_str),
+            Some(other.dir.to_string_lossy().as_ref())
+        );
     }
 }
 

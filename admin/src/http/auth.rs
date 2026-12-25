@@ -264,7 +264,7 @@ async fn resolve_auth(store: &AdminStore, token: &str) -> anyhow::Result<Option<
         .await
 }
 
-fn session_cookie(state: &Shared, token: &str) -> String {
+pub(crate) fn session_cookie(state: &Shared, token: &str) -> String {
     let mut cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
         state.config.cookie_name, token, state.config.session_ttl_secs

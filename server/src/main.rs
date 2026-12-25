@@ -750,6 +750,9 @@ async fn run() -> anyhow::Result<()> {
     if let Err(err) = pointer_core::skills::external::install_deploy_bundled_skills() {
         log::warn!("bundled skills install failed: {err:#}");
     }
+    if let Err(err) = pointer_core::connectors::registry::install_deploy_bundled_connectors() {
+        log::warn!("bundled system connectors install failed: {err:#}");
+    }
 
     storage::set_platform_auth_persist_enabled(false);
     if pointer_core::deployment_mode::is_standalone() {

@@ -36,6 +36,8 @@ pub const GUEST_SYSTEM_SKILLS: &str = "/home/pointer/.pointer/skills/system";
 pub const GUEST_ORG_SKILLS: &str = "/home/pointer/.pointer/skills/org";
 /// Guest overlay for enterprise org connector packages (read-only on top of home).
 pub const GUEST_ORG_CONNECTORS: &str = "/home/pointer/.pointer/connectors/org";
+/// Guest overlay for bundled system connectors (always read-only on top of home).
+pub const GUEST_SYSTEM_CONNECTORS: &str = "/home/pointer/.pointer/connectors/system";
 pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
 
 /// Layout directories created under the host data root (`{home}/.pointer`).
@@ -193,11 +195,22 @@ impl MountPlan {
             overlay_ro,
         );
         // 企业共享连接器包：只读 overlay 叠到 `~/.pointer/connectors/org`。
-        push_org_connectors_overlay(
+        push_connectors_overlay(
             &mut mounts,
             &home_host,
+            crate::connectors::registry::ORG_BUCKET,
+            GUEST_ORG_CONNECTORS,
             crate::connectors::registry::shared_org_packages_dir(),
             overlay_ro,
+        );
+        // 随包系统连接器：始终只读 overlay 叠到 `~/.pointer/connectors/system`。
+        push_connectors_overlay(
+            &mut mounts,
+            &home_host,
+            crate::connectors::registry::SYSTEM_BUCKET,
+            GUEST_SYSTEM_CONNECTORS,
+            crate::connectors::registry::shared_system_connectors_dir(),
+            true,
         );
         Ok(mounts)
     }
@@ -208,9 +221,11 @@ impl MountPlan {
     }
 }
 
-fn push_org_connectors_overlay(
+fn push_connectors_overlay(
     mounts: &mut Vec<Mount>,
     home_host: &Path,
+    bucket: &str,
+    guest: &str,
     host: Result<PathBuf>,
     read_only: bool,
 ) {
@@ -219,27 +234,27 @@ fn push_org_connectors_overlay(
             let overlay_dir = home_host
                 .join(POINTER_DIR)
                 .join("connectors")
-                .join("org");
+                .join(bucket);
             if let Err(err) = std::fs::create_dir_all(&overlay_dir) {
                 log::warn!(
-                    "mounts: ensure org connectors overlay dir {}: {err}",
+                    "mounts: ensure {bucket} connectors overlay dir {}: {err}",
                     overlay_dir.display()
                 );
             }
             let mode = if read_only { "read-only" } else { "read-write" };
             log::info!(
-                "mounts: org connectors {mode} overlay host={} guest={}",
+                "mounts: {bucket} connectors {mode} overlay host={} guest={}",
                 host_dir.display(),
-                GUEST_ORG_CONNECTORS
+                guest
             );
-            mounts.push(Mount::new(host_dir, GUEST_ORG_CONNECTORS, read_only));
+            mounts.push(Mount::new(host_dir, guest, read_only));
         }
         Ok(path) => log::warn!(
-            "mounts: org connectors dir missing, skip overlay path={}",
+            "mounts: {bucket} connectors dir missing, skip overlay path={}",
             path.display()
         ),
         Err(err) => log::warn!(
-            "mounts: resolve org connectors dir failed, skip overlay: {err:#}"
+            "mounts: resolve {bucket} connectors dir failed, skip overlay: {err:#}"
         ),
     }
 }
@@ -366,6 +381,36 @@ mod tests {
             mounts.iter().filter(|m| !m.read_only).count() == 1,
             "only home is writable"
         );
+    }
+
+    /// 系统连接器覆盖层：即使 admin 会话（其它覆盖层 rw），`connectors/system` 也始终只读。
+    #[test]
+    fn system_connectors_overlay_is_always_read_only() {
+        let _app = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        std::fs::create_dir_all(app.path().join("system-connectors").join("pointer-admin"))
+            .unwrap();
+        let users = tempfile::tempdir().unwrap();
+        for writable in [false, true] {
+            let mounts = MountPlan::for_session_with_options(
+                users.path(),
+                "alice",
+                "c-1",
+                None,
+                writable,
+            )
+            .unwrap();
+            let system = mounts
+                .iter()
+                .find(|m| m.guest == *GUEST_SYSTEM_CONNECTORS)
+                .expect("system connectors overlay");
+            assert!(
+                system.read_only,
+                "系统连接器覆盖层必须只读（overlays_writable={writable}）"
+            );
+            assert!(system.host.ends_with("system-connectors"));
+        }
     }
 
     #[test]

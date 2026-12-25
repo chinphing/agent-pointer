@@ -18,18 +18,36 @@ const ROOT = path.resolve(__dirname, '..')
 const BIN_NAME = process.platform === 'win32' ? 'pointer-server.exe' : 'pointer-server'
 const BIN_PATH = path.join(ROOT, 'target', 'release', BIN_NAME)
 const DIST_DIR = path.join(ROOT, 'dist')
-const SKILLS_DIR = path.join(ROOT, 'skills')
-// 沙箱镜像的构建上下文（Dockerfile + 入口脚本 + 桌面菜单），随包分发，
-// 让目标机能直接 `docker build -f docker/... .`，不必再拿仓库。
-const DOCKER_DIR = path.join(ROOT, 'docker')
 const CONFIG_EXAMPLE = path.join(ROOT, 'server', 'pointer-server.toml.example')
+
+/**
+ * 随包目录：源目录名 = zip / release 内目录名。
+ * - skills/：默认内置技能
+ * - system-connectors/：系统连接器包（如 pointer-admin），服务端从
+ *   `{exe_dir}/system-connectors` 同步到 `{app_data}/system-connectors`
+ * - docker/：沙箱镜像的构建上下文（Dockerfile + 入口脚本 + 桌面菜单），
+ *   让目标机能直接 `docker build -f docker/... .`，不必再拿仓库
+ */
+export const BUNDLED_DIR_NAMES = ['skills', 'system-connectors', 'docker']
+/** 系统连接器目录里必须存在的包（缺一个，随包系统连接器就不完整）。 */
+export const REQUIRED_SYSTEM_CONNECTOR_PACKAGES = ['pointer-admin']
 
 function ensureInputs() {
   const missing = []
   if (!fs.existsSync(BIN_PATH)) missing.push(BIN_PATH)
   if (!fs.existsSync(DIST_DIR)) missing.push(DIST_DIR)
-  if (!fs.existsSync(SKILLS_DIR)) missing.push(SKILLS_DIR)
-  if (!fs.existsSync(DOCKER_DIR)) missing.push(DOCKER_DIR)
+  for (const name of BUNDLED_DIR_NAMES) {
+    const dir = path.join(ROOT, name)
+    if (!fs.existsSync(dir)) {
+      missing.push(dir)
+      continue
+    }
+    if (name !== 'system-connectors') continue
+    for (const pkg of REQUIRED_SYSTEM_CONNECTOR_PACKAGES) {
+      const pkgDir = path.join(dir, pkg)
+      if (!fs.existsSync(pkgDir)) missing.push(pkgDir)
+    }
+  }
   if (!fs.existsSync(CONFIG_EXAMPLE)) missing.push(CONFIG_EXAMPLE)
   if (missing.length > 0) {
     console.error('[package-server] Missing required inputs:')
@@ -162,15 +180,17 @@ function main() {
 
   fs.copyFileSync(BIN_PATH, path.join(stagingDir, BIN_NAME))
   copyTree(DIST_DIR, path.join(stagingDir, 'dist'))
-  copyTree(SKILLS_DIR, path.join(stagingDir, 'skills'))
-  copyTree(DOCKER_DIR, path.join(stagingDir, 'docker'))
+  for (const name of BUNDLED_DIR_NAMES) {
+    copyTree(path.join(ROOT, name), path.join(stagingDir, name))
+  }
   fs.copyFileSync(CONFIG_EXAMPLE, path.join(stagingDir, 'pointer-server.toml.example'))
   syncServerDeployScripts(stagingDir)
 
   const releaseDir = path.join(ROOT, 'target', 'release')
   syncServerDeployScripts(releaseDir)
-  copyTree(SKILLS_DIR, path.join(releaseDir, 'skills'))
-  copyTree(DOCKER_DIR, path.join(releaseDir, 'docker'))
+  for (const name of BUNDLED_DIR_NAMES) {
+    copyTree(path.join(ROOT, name), path.join(releaseDir, name))
+  }
 
   // Defence in depth: the staging tree is built from explicit inputs (never the
   // repository root), but no release may carry per-developer or signing material.
@@ -188,10 +208,19 @@ function main() {
   console.log(`  pointer-server/${BIN_NAME}`)
   console.log('  pointer-server/dist/')
   console.log('  pointer-server/skills/          (default bundled skills)')
+  console.log('  pointer-server/system-connectors/ (bundled system connectors, e.g. pointer-admin)')
+  console.log('  pointer-server/docker/          (sandbox image build context)')
   console.log('  pointer-server/pointer-server.toml.example')
   console.log('  pointer-server/start.sh / stop.sh / restart.sh / status.sh')
   console.log('  pointer-server/start.ps1 / stop.ps1 / restart.ps1 / status.ps1 (Windows)')
   console.log('[package-server] Deploy: unzip, cd pointer-server, copy pointer-server.toml.example → pointer-server.toml, then ./start.sh or .\\start.ps1')
 }
 
-main()
+function isDirectRun() {
+  const entry = process.argv[1]
+  if (!entry) return false
+  return path.resolve(entry) === fileURLToPath(import.meta.url)
+}
+
+// Importing this module (unit tests) must not run the packager.
+if (isDirectRun()) main()

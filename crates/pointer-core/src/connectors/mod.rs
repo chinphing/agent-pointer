@@ -7,10 +7,11 @@
 //! - [`runtime`]：MCP 连接/工具注册（`mcp__<connector>__<tool>`）、占位符解析；
 //! - [`oauth`]：401 发现、PKCE、授权 URL、token 交换/刷新；
 //! - [`credentials`]：AES-256-GCM + HKDF-SHA256 凭据文件；
-//! - [`cli`]：平台命令选择、版本检查、状态匹配与执行封装；
-//! - [`admin`]：内置 `pointer-admin` 连接器（复用平台登录态调管理端 `/api/admin/*`）。
+//! - [`cli`]：平台命令选择、版本检查、状态匹配与执行封装。
+//!
+//! `pointer-admin` 管理端连接器已改为随包系统连接器（`system-connectors/pointer-admin/`），
+//! 经 `system` 桶扫描、CLI 授权与 MCP stdio 子进程运行，不再在此处合成包。
 
-pub mod admin;
 pub mod cli;
 pub mod credentials;
 pub mod manifest;

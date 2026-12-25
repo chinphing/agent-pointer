@@ -73,8 +73,6 @@ pub enum ConnectorKind {
     McpStdioCli,
     /// 纯 CLI 连接器（`cli.json`）。
     CliOnly,
-    /// Pointer 内置连接器（不来自包目录；由宿主按平台登录态注入）。
-    BuiltinAdmin,
 }
 
 impl ConnectorKind {
@@ -84,7 +82,6 @@ impl ConnectorKind {
             ConnectorKind::McpServerSide => "mcp-server-side",
             ConnectorKind::McpStdioCli => "mcp-stdio-cli",
             ConnectorKind::CliOnly => "cli-only",
-            ConnectorKind::BuiltinAdmin => "builtin-admin",
         }
     }
 }
@@ -146,6 +143,16 @@ pub struct ConnectorMcpServer {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// 按平台覆盖启动命令（`commandByPlatform`）：
+    /// - 字符串形式（如 `"py -3"`）只覆盖 command 前缀，`args` 仍沿用；
+    /// - 数组形式（如 `["python3", "${CONNECTOR_DIR}/server.py", "mcp"]`）是完整 argv，
+    ///   首项为 command、其余为 args。
+    #[serde(
+        default,
+        rename = "commandByPlatform",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub command_by_platform: HashMap<String, CommandLines>,
     #[serde(default)]
     pub args: Vec<String>,
     /// 需要注入/解析的动态环境变量（可含 `${NAME}` / `${secrets.NAME}`）。
@@ -210,6 +217,23 @@ impl ConnectorMcpServer {
             }
         }
         self.command.is_some() && self.url.is_none()
+    }
+
+    /// 按平台取 `commandByPlatform` 里的覆盖项（支持 `macos`→`darwin`、
+    /// `windows`→`win32` 别名）。
+    pub fn command_for_platform(&self, platform: &str) -> Option<&CommandLines> {
+        if let Some(cmd) = self.command_by_platform.get(platform) {
+            return Some(cmd);
+        }
+        let alias = match platform {
+            "darwin" => "macos",
+            "win32" => "windows",
+            _ => "",
+        };
+        if !alias.is_empty() {
+            return self.command_by_platform.get(alias);
+        }
+        None
     }
 }
 
@@ -860,5 +884,43 @@ mod tests {
         assert_eq!(cmd.for_platform("win32").as_deref(), Some("echo a && echo b"));
         assert_eq!(cmd.for_platform("darwin").as_deref(), Some("echo mac"));
         assert_eq!(cmd.for_platform("linux"), None);
+    }
+
+    #[test]
+    fn mcp_server_parses_command_by_platform_string_and_array() {
+        let raw = r#"{
+            "mcpServers": {
+              "pointer-admin": {
+                "type": "stdio",
+                "command": "python3",
+                "commandByPlatform": {
+                  "darwin": "python3",
+                  "win32": "py -3",
+                  "linux": ["python3", "${CONNECTOR_DIR}/server.py", "mcp"]
+                },
+                "args": ["${CONNECTOR_DIR}/server.py", "mcp"]
+              }
+            }
+        }"#;
+        let cfg = parse_mcp_config(raw).unwrap();
+        let server = cfg.mcp_servers.get("pointer-admin").unwrap();
+        assert_eq!(
+            server.command_for_platform("darwin"),
+            Some(&CommandLines::One("python3".to_string()))
+        );
+        assert_eq!(
+            server.command_for_platform("win32"),
+            Some(&CommandLines::One("py -3".to_string()))
+        );
+        assert_eq!(
+            server.command_for_platform("linux"),
+            Some(&CommandLines::Many(vec![
+                "python3".to_string(),
+                "${CONNECTOR_DIR}/server.py".to_string(),
+                "mcp".to_string()
+            ]))
+        );
+        assert_eq!(server.command_for_platform("freebsd"), None);
+        assert_eq!(server.command.as_deref(), Some("python3"));
     }
 }

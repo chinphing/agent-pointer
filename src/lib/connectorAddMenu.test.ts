@@ -3,10 +3,12 @@ import {
   buildConnectorEntries,
   connectorNeedsAuth,
   connectorToggleAction,
-  isConnectorConnected
+  isConnectorConnected,
+  isMarketOnlyConnector,
+  mergeConnectorsWithMarket
 } from './connectorAddMenu'
 import { filterSummonItems } from './summonCatalog'
-import type { ConnectorView } from '../types/connector'
+import type { ConnectorMarketItem, ConnectorView } from '../types/connector'
 
 function connector(over: Partial<ConnectorView> = {}): ConnectorView {
   return {
@@ -19,6 +21,23 @@ function connector(over: Partial<ConnectorView> = {}): ConnectorView {
     status: 'disabled',
     skills: [],
     tools: [],
+    ...over
+  }
+}
+
+function marketItem(over: Partial<ConnectorMarketItem> = {}): ConnectorMarketItem {
+  return {
+    slug: 'demo',
+    name: 'Demo',
+    description: '',
+    version: '1.0.0',
+    hash: '',
+    sizeBytes: 0,
+    activation: 'optional',
+    installed: false,
+    installedVersion: '',
+    installedHash: '',
+    enabled: false,
     ...over
   }
 }
@@ -75,5 +94,41 @@ describe('connector add-menu helpers', () => {
     expect(filterSummonItems(entries, 'issues').map(e => e.id)).toEqual(['github'])
     expect(filterSummonItems(entries, 'cli').map(e => e.id)).toEqual(['feishu-cli'])
     expect(filterSummonItems(entries, 'nope')).toEqual([])
+  })
+
+  it('merges market-only connectors after local ones and skips installed / duplicate slugs', () => {
+    const merged = mergeConnectorsWithMarket(
+      [connector({ connectorId: 'github', name: 'GitHub' })],
+      [
+        marketItem({ slug: 'github', name: 'GitHub 市场', description: 'dup' }),
+        marketItem({ slug: 'feishu', name: '飞书', description: '飞书连接器' }),
+        marketItem({ slug: 'already', name: '已安装', installed: true })
+      ]
+    )
+    expect(merged.map(c => c.connectorId)).toEqual(['github', 'feishu'])
+    expect(merged[0].name).toBe('GitHub')
+    expect(merged[1]).toMatchObject({
+      connectorId: 'feishu',
+      name: '飞书',
+      description: '飞书连接器',
+      kind: 'market',
+      authMode: '',
+      enabled: false,
+      status: 'disabled',
+      skills: [],
+      tools: [],
+      avatar: null
+    })
+    expect(isMarketOnlyConnector(merged[0])).toBe(false)
+    expect(isMarketOnlyConnector(merged[1])).toBe(true)
+  })
+
+  it('falls back to slug for unnamed market connectors and tolerates missing catalog', () => {
+    const merged = mergeConnectorsWithMarket([], [
+      marketItem({ slug: 'unnamed', name: '', description: '' })
+    ])
+    expect(merged[0]).toMatchObject({ connectorId: 'unnamed', name: 'unnamed' })
+    expect(mergeConnectorsWithMarket([], null)).toEqual([])
+    expect(mergeConnectorsWithMarket([], undefined)).toEqual([])
   })
 })

@@ -1350,6 +1350,29 @@ mod tests {
         assert!(first.data.join("memories").is_dir() || second.data.join("workspaces").is_dir());
     }
 
+    /// 系统连接器桶：local 档位软链到 `{app_data}/system-connectors`，沙箱档位为真实挂载点。
+    #[test]
+    fn ensure_layout_links_system_connector_bucket() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let users = temp.path().join("users");
+        let layout =
+            ensure_user_layout_at(&users, "carol", "c-1", SkillBucketMode::Symlink).unwrap();
+        let system = layout.home.join(".pointer").join("connectors").join("system");
+        let shared = crate::connectors::registry::shared_system_connectors_dir().unwrap();
+        assert!(crate::skills::shared_link::is_symlink_to(&system, &shared));
+
+        let sandbox =
+            ensure_user_layout_at(&users, "carol", "c-1", SkillBucketMode::MountPoint).unwrap();
+        assert_eq!(sandbox.home, layout.home);
+        let meta = std::fs::symlink_metadata(&system).unwrap();
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "沙箱档位 system 连接器桶必须是真实目录（挂载点）"
+        );
+    }
+
     /// 沙箱档位：`system` / `org` 必须是真实目录（容器挂载点），不能是软链。
     ///
     /// 软链写的是宿主绝对路径，进了容器是断链，`skill_read` 直接看不到 SKILL.md。

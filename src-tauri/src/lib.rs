@@ -367,13 +367,19 @@ pub fn run() {
             if let Err(err) = install_bundled_skills(app) {
                 log::warn!("install bundled skills failed: {err}");
             }
+            // 随包系统连接器：资源目录 `system-connectors/` → `{app_data}/system-connectors`
+            // （`connectors/system` 桶软链到该共享目录）。
+            if let Err(err) = install_bundled_system_connectors(app) {
+                log::warn!("install bundled system connectors failed: {err}");
+            }
             // 桌面三桶：`{pointer_home}/skills/{user,system,org}`（system / org 软链到
             // 共享缓存）。必须在 bundled skills 同步之后：软链目标此时才有内容。
             // 服务端入口不走这里——它按用户档位建树（`ensure_user_layout`）。
             if let Err(err) = pointer_core::skills::external::ensure_host_skill_buckets() {
                 log::warn!("ensure host skill buckets failed: {err:#}");
             }
-            // 连接器双桶：`{home}/.pointer/connectors/{user,org}`（`org` 软链到共享市场包目录）。
+            // 连接器三桶：`{home}/.pointer/connectors/{user,system,org}`（`system` 软链到
+            // `{app_data}/system-connectors`，`org` 软链到共享市场包目录）。
             if let Err(err) = pointer_core::connectors::registry::ensure_host_connector_buckets() {
                 log::warn!("ensure host connector buckets failed: {err:#}");
             }
@@ -797,6 +803,36 @@ fn install_bundled_skills(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
         );
     } else {
         log::info!("bundled skills: installed {:?}", installed);
+    }
+    Ok(())
+}
+
+/// 同步随包系统连接器（`system-connectors/<id>/`）到共享系统连接器目录。
+fn install_bundled_system_connectors(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sources = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("system-connectors");
+        if bundled.exists() {
+            sources.push(bundled);
+        }
+    }
+    // `tauri dev` 时 resource_dir 可能无 system-connectors；回退到仓库 system-connectors/
+    let dev_connectors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../system-connectors");
+    if dev_connectors.exists() {
+        sources.push(dev_connectors);
+    }
+    if sources.is_empty() {
+        log::warn!("bundled system connectors: no source directory found");
+        return Ok(());
+    }
+    let installed = pointer_core::connectors::registry::sync_system_connector_dirs(&sources)?;
+    if installed.is_empty() {
+        log::info!(
+            "bundled system connectors: all present under {}",
+            pointer_core::connectors::registry::shared_system_connectors_dir()?.display()
+        );
+    } else {
+        log::info!("bundled system connectors: installed {:?}", installed);
     }
     Ok(())
 }

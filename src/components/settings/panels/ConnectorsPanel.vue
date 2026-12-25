@@ -937,7 +937,7 @@ function closeAuthModal() {
         :data-connector-card="c.connectorId"
         role="button"
         tabindex="0"
-        class="flex cursor-pointer flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors hover:bg-hover/40"
+        class="group flex cursor-pointer flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors hover:bg-hover/40"
         @click="openDetail(c)"
         @keydown.enter.prevent="openDetail(c)"
       >
@@ -958,8 +958,11 @@ function closeAuthModal() {
           </div>
           <button
             type="button"
-            class="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition-colors disabled:opacity-70"
-            :class="cardActionClass(c)"
+            class="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition disabled:opacity-70"
+            :class="[
+              cardActionClass(c),
+              cardActionKey(c) === 'connect' ? 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100' : ''
+            ]"
             :disabled="cardActionKey(c) === 'connected'"
             @click.stop="onCardAction(c)"
           >

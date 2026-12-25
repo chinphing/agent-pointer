@@ -231,6 +231,7 @@
     "addMenuConnectorAuthorizing": "授权中…",
     "addMenuConnectorInstalling": "安装中…",
     "addMenuConnectorDisconnected": "未连接",
+    "addMenuConnectorNotInstalled": "未安装",
     "addMenuNeverUsed": "未使用",
     "addMenuJustNow": "刚刚",
     "addMenuMinutesAgo": "{n}m前",

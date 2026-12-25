@@ -195,6 +195,15 @@ async fn bootstrap(store: &AdminStore, cfg: &AdminConfig) -> Result<()> {
                 &[],
             )
             .await?;
+            // 管理端连接器：公共客户端（没有 secret），走设备授权（/oauth/device*）。
+            oauth::clients::upsert(
+                store,
+                oauth::clients::CLIENT_CONNECTOR,
+                "",
+                oauth::clients::KIND_CONNECTOR,
+                &[],
+            )
+            .await?;
         }
         None => log::warn!(
             "未配置 POINTER_ADMIN_OAUTH_SECRET：/oauth/* 与 /auth/app/token 会返回 503"

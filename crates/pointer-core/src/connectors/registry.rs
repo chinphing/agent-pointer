@@ -1,7 +1,9 @@
 //! 连接器注册表与用户启用状态（设计文档 §2 / §3）。
 //!
-//! - 包桶：`{env.home_root()}/.pointer/connectors/{user,org}/<connector-id>/`（与 skill 同一相对路径，
-//!   不做 user_key 分桶）：
+//! - 包桶：`{env.home_root()}/.pointer/connectors/{system,user,org}/<connector-id>/`（与 skill
+//!   同一相对路径，不做 user_key 分桶）：
+//!   - `system/`：随包系统连接器（如 `pointer-admin`），local 档位软链到
+//!     `{app_data}/system-connectors`，容器档位是只读挂载点；系统包 id 保留，不可被用户/企业包覆盖；
 //!   - `user/`：个人连接器（本地导入、市场 `scope=user` 包），按当前 `&dyn Environment` 读写；
 //!   - `org/`：企业共享连接器（市场 `scope=org` 或缺失 scope 的包），local 档位软链到
 //!     `{app_data}/connectors-marketplace/connectors`，容器档位是只读挂载点。
@@ -9,7 +11,7 @@
 //!   - `connector-states.json`：enabled / userDisabled / headerOverrides / envOverrides；
 //!   - `mcp.json`：合并后的启用 MCP 配置（key: `connector:<id>`）。
 //!
-//! 扫描顺序 `user` → `org`，同名 `user` 优先（与技能 first-seen 一致）。包读取一律走
+//! 扫描顺序 `system` → `user` → `org`，同名 first-seen 优先（系统 id 保留）。包读取一律走
 //! 调用方传入的 `&dyn Environment`；本模块唯一的 [`marketplace_io`]（`host_env()`）
 //! 只留给宿主文件选择器给出的本地导入源与测试/配置覆盖目录。
 
@@ -23,15 +25,22 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// `{app_data}` 下的连接器包目录（相对）。
 pub const MARKETPLACE_REL_DIR: &str = "connectors-marketplace/connectors";
+/// `{app_data}` 下的系统连接器包目录（相对）。
+pub const SYSTEM_CONNECTORS_REL_DIR: &str = "system-connectors";
+/// 系统连接器桶名（随包连接器；local 软链 / 容器只读挂载点）。
+pub const SYSTEM_BUCKET: &str = "system";
 /// 个人连接器桶名（真实目录，按当前 Environment 读写）。
 pub const USER_BUCKET: &str = "user";
 /// 企业共享连接器桶名（local 软链 / 容器只读挂载点）。
 pub const ORG_BUCKET: &str = "org";
+/// 服务端打包目录里的系统连接器安装源（deb 等）。
+pub const DEB_SHARE_SYSTEM_CONNECTORS_DIR: &str = "/usr/share/pointer-server/system-connectors";
+/// 服务端系统连接器安装源覆盖环境变量。
+pub const SERVER_SYSTEM_CONNECTORS_DIR_ENV: &str = "POINTER_SERVER_SYSTEM_CONNECTORS_DIR";
 /// 市场元数据文件（相对连接器市场根）。
 const MARKETPLACE_META_REL: &str = ".codebuddy-connector/connectors.json";
 /// 用户启用状态文件名。
@@ -78,6 +87,11 @@ pub fn shared_org_packages_dir() -> Result<PathBuf> {
     Ok(crate::storage::app_data_dir()?.join(MARKETPLACE_REL_DIR))
 }
 
+/// 共享系统连接器目录的宿主路径（`system` 桶的软链 / 挂载源）。
+pub fn shared_system_connectors_dir() -> Result<PathBuf> {
+    Ok(crate::storage::app_data_dir()?.join(SYSTEM_CONNECTORS_REL_DIR))
+}
+
 /// 共享市场包目录的宿主环境。
 ///
 /// 只用于宿主文件选择器给出的本地导入源与测试/配置覆盖目录；用户桶 / org 桶的读取
@@ -101,6 +115,11 @@ pub fn org_packages_dir_in_home(home: &Path) -> PathBuf {
     connectors_dir_in_home(home).join(ORG_BUCKET)
 }
 
+/// 连接器系统桶：`{home}/.pointer/connectors/system`。
+pub fn system_packages_dir_in_home(home: &Path) -> PathBuf {
+    connectors_dir_in_home(home).join(SYSTEM_BUCKET)
+}
+
 /// 连接器目录：`{env.home_root()}/.pointer/connectors`。
 ///
 /// local 档位是宿主用户家目录，容器档位是容器内的 `/home/pointer`——相对路径一致，
@@ -119,6 +138,11 @@ pub fn org_packages_dir(env: &dyn Environment) -> PathBuf {
     org_packages_dir_in_home(env.home_root())
 }
 
+/// 系统连接器包桶：`{env.home_root()}/.pointer/connectors/system`。
+pub fn system_packages_dir(env: &dyn Environment) -> PathBuf {
+    system_packages_dir_in_home(env.home_root())
+}
+
 /// 按 scope 取连接器包桶。
 pub fn packages_dir_for(env: &dyn Environment, scope: ConnectorScope) -> PathBuf {
     match scope {
@@ -127,10 +151,11 @@ pub fn packages_dir_for(env: &dyn Environment, scope: ConnectorScope) -> PathBuf
     }
 }
 
-/// 在给定用户 home 下建连接器双桶：
+/// 在给定用户 home 下建连接器三桶：
 /// - `connectors/user`：真实目录（个人包）；
+/// - `connectors/system`：软链到 `{app_data}/system-connectors`（随包系统连接器）；
 /// - `connectors/org`：软链到 `{app_data}/connectors-marketplace/connectors`；
-///   容器档位（`mount_points`）保留真实目录当挂载点。
+///   容器档位（`mount_points`）`system` / `org` 保留真实目录当挂载点。
 ///
 /// `keep_existing_org`：local 宿主布局只复用已有桶（哪怕是断链），绝不重指——避免临时
 /// app data 把开发机的共享桶指走。返回是否有布局变化。
@@ -148,33 +173,42 @@ pub fn ensure_connector_buckets(
             .with_context(|| format!("创建连接器个人桶失败: {}", user.display()))?;
         changed = true;
     }
-    let org = base.join(ORG_BUCKET);
-    if mount_points {
-        changed |= ensure_connector_mount_point(io.as_ref(), &org)?;
-        return Ok(changed);
-    }
-    let is_link = crate::skills::shared_link::is_bucket_link(&org);
-    let exists = is_link || io.metadata(&org).map(|m| m.is_dir).unwrap_or(false);
-    if exists && keep_existing_org {
-        return Ok(changed);
-    }
-    match shared_org_packages_dir() {
-        Ok(shared) => match crate::skills::shared_link::ensure_shared_bucket_link(&org, &shared) {
-            Ok(created) => changed |= created,
-            Err(err) => {
-                log::warn!(
-                    "connectors: org bucket link failed ({err:#}); PathMap overlay will serve shared tree"
-                );
-                if !exists {
-                    io.create_dir_all(&org).with_context(|| {
-                        format!("创建连接器企业桶失败: {}", org.display())
-                    })?;
-                    changed = true;
+    type SharedDirResolver = fn() -> Result<PathBuf>;
+    let shared_buckets: [(&str, SharedDirResolver); 2] = [
+        (SYSTEM_BUCKET, shared_system_connectors_dir),
+        (ORG_BUCKET, shared_org_packages_dir),
+    ];
+    for (name, resolve_shared) in shared_buckets {
+        let bucket = base.join(name);
+        if mount_points {
+            changed |= ensure_connector_mount_point(io.as_ref(), &bucket)?;
+            continue;
+        }
+        let is_link = crate::skills::shared_link::is_bucket_link(&bucket);
+        let exists = is_link || io.metadata(&bucket).map(|m| m.is_dir).unwrap_or(false);
+        if exists && keep_existing_org {
+            continue;
+        }
+        match resolve_shared() {
+            Ok(shared) => {
+                match crate::skills::shared_link::ensure_shared_bucket_link(&bucket, &shared) {
+                    Ok(created) => changed |= created,
+                    Err(err) => {
+                        log::warn!(
+                            "connectors: {name} bucket link failed ({err:#}); PathMap overlay will serve shared tree"
+                        );
+                        if !exists {
+                            io.create_dir_all(&bucket).with_context(|| {
+                                format!("创建连接器共享桶失败: {}", bucket.display())
+                            })?;
+                            changed = true;
+                        }
+                    }
                 }
             }
-        },
-        Err(err) => {
-            log::warn!("connectors: resolve shared org packages dir failed ({err:#})");
+            Err(err) => {
+                log::warn!("connectors: resolve shared {name} packages dir failed ({err:#})");
+            }
         }
     }
     Ok(changed)
@@ -192,10 +226,148 @@ fn ensure_connector_mount_point(io: &dyn Environment, dir: &Path) -> Result<bool
     Ok(true)
 }
 
-/// 桌面壳启动：在宿主家目录建连接器双桶（`user` 实体目录、`org` 共享软链）。
+/// 桌面壳启动：在宿主家目录建连接器三桶（`user` 实体目录、`system` / `org` 共享软链）。
 pub fn ensure_host_connector_buckets() -> Result<()> {
     let home = crate::storage::host_home_dir()?;
     ensure_connector_buckets(&home, false, false)?;
+    Ok(())
+}
+
+/// 服务端随包系统连接器的安装源目录（按优先级；只返回存在的目录）。
+///
+/// 顺序：`POINTER_SERVER_SYSTEM_CONNECTORS_DIR` → `{exe_dir}/system-connectors` →
+/// `{exe_dir}/../../system-connectors` → `{cwd}/system-connectors` →
+/// `/usr/share/pointer-server/system-connectors`。
+pub fn resolve_system_connector_sources() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(raw) = std::env::var(SERVER_SYSTEM_CONNECTORS_DIR_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_unique_source_dir(&mut out, PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for dir in [
+                exe_dir.join(SYSTEM_CONNECTORS_REL_DIR),
+                exe_dir.join("..").join("..").join(SYSTEM_CONNECTORS_REL_DIR),
+            ] {
+                push_unique_source_dir(&mut out, dir);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique_source_dir(&mut out, cwd.join(SYSTEM_CONNECTORS_REL_DIR));
+    }
+    push_unique_source_dir(&mut out, PathBuf::from(DEB_SHARE_SYSTEM_CONNECTORS_DIR));
+    out
+}
+
+/// 追加一个存在的安装源目录：先 canonicalize（失败回退原路径），再按规范化路径去重。
+///
+/// 同一目录经不同写法（环境变量相对路径 / `..` / 软链）指向时只保留首次出现的那个，
+/// 避免系统连接器被重复同步、日志计数虚高。
+fn push_unique_source_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.is_dir() {
+        return;
+    }
+    let dir = dir.canonicalize().unwrap_or(dir);
+    if !out.contains(&dir) {
+        out.push(dir);
+    }
+}
+
+/// 把安装源目录下的连接器包同步到 `{app_data}/system-connectors/<id>/`。
+///
+/// 安装源里的每个子目录只要含 `mcp.json` 或 `cli.json` 就算一个系统连接器包；
+/// 目标侧按包整体替换（升级即更新），返回本次同步的包 id 列表。
+pub fn sync_system_connector_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
+    let dest_root = shared_system_connectors_dir()?;
+    std::fs::create_dir_all(&dest_root)
+        .with_context(|| format!("创建系统连接器目录失败: {}", dest_root.display()))?;
+    let mut synced = Vec::new();
+    let mut seen_sources: Vec<PathBuf> = Vec::new();
+    for source in sources {
+        // 调用方直接传入未规范化路径时也去重，同一目录只同步一次。
+        let canonical = source.canonicalize().unwrap_or_else(|_| source.clone());
+        if seen_sources.contains(&canonical) {
+            continue;
+        }
+        seen_sources.push(canonical);
+        let entries = match std::fs::read_dir(source) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if !dir.join(MCP_CONFIG_FILE).is_file() && !dir.join(CLI_CONFIG_FILE).is_file() {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            let dest = dest_root.join(&id);
+            if dir.canonicalize().ok() == dest.canonicalize().ok() {
+                continue;
+            }
+            if dest.exists() {
+                std::fs::remove_dir_all(&dest)
+                    .with_context(|| format!("清理旧系统连接器失败: {}", dest.display()))?;
+            }
+            copy_dir_contents(&dir, &dest)
+                .with_context(|| format!("同步系统连接器 {id} 失败: {}", dir.display()))?;
+            synced.push(id);
+        }
+    }
+    if !synced.is_empty() {
+        log::info!(
+            "connectors: 已同步 {} 个系统连接器到 {}",
+            synced.len(),
+            dest_root.display()
+        );
+    }
+    Ok(synced)
+}
+
+/// 递归复制目录内容（跳过 `.git` / `__pycache__` / `*.pyc` 等缓存）。
+fn copy_dir_contents(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("创建目录失败: {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("读取目录失败: {}", from.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "__pycache__" | ".DS_Store")
+            || name_str.ends_with(".pyc")
+        {
+            continue;
+        }
+        let src = entry.path();
+        let dst = to.join(&name);
+        if src.is_dir() {
+            copy_dir_contents(&src, &dst)?;
+        } else if src.is_file() {
+            std::fs::copy(&src, &dst)
+                .with_context(|| format!("复制文件失败: {}", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 服务端启动：解析安装源并同步系统连接器。
+pub fn install_deploy_bundled_connectors() -> Result<()> {
+    let sources = resolve_system_connector_sources();
+    if sources.is_empty() {
+        log::debug!("connectors: 未找到随包系统连接器安装源");
+        return Ok(());
+    }
+    let synced = sync_system_connector_dirs(&sources)?;
+    if synced.is_empty() {
+        log::debug!("connectors: 安装源中没有有效系统连接器包");
+    }
     Ok(())
 }
 
@@ -277,7 +449,6 @@ pub struct ConnectorRegistry {
     packages_dir: RwLock<Option<PathBuf>>,
     packages: RwLock<BTreeMap<String, Arc<ConnectorPackage>>>,
     env_packages: RwLock<HashMap<String, BTreeMap<String, Arc<ConnectorPackage>>>>,
-    builtin_admin: AtomicBool,
 }
 
 impl Default for ConnectorRegistry {
@@ -296,23 +467,21 @@ fn env_cache_key(env: &dyn Environment) -> String {
 }
 
 impl ConnectorRegistry {
-    /// 空注册表；首次按用户取包时按当前环境的双桶扫描（`scan_for`）。
+    /// 空注册表；首次按用户取包时按当前环境的三桶扫描（`scan_for`）。
     pub fn new() -> Self {
         Self {
             packages_dir: RwLock::new(None),
             packages: RwLock::new(BTreeMap::new()),
             env_packages: RwLock::new(HashMap::new()),
-            builtin_admin: AtomicBool::new(false),
         }
     }
 
-    /// 指定包目录（测试 / 配置覆盖；单目录模式，不走双桶）。
+    /// 指定包目录（测试 / 配置覆盖；单目录模式，不走三桶）。
     pub fn with_packages_dir(dir: PathBuf) -> Self {
         Self {
             packages_dir: RwLock::new(Some(dir)),
             packages: RwLock::new(BTreeMap::new()),
             env_packages: RwLock::new(HashMap::new()),
-            builtin_admin: AtomicBool::new(false),
         }
     }
 
@@ -347,7 +516,8 @@ impl ConnectorRegistry {
         Ok(n)
     }
 
-    /// 按当前环境扫描双桶（`user` → `org`，同名 user 优先）并写入该环境的缓存。
+    /// 按当前环境扫描三桶（`system` → `user` → `org`，同名 first-seen 优先，系统 id 保留）
+    /// 并写入该环境的缓存。
     ///
     /// 覆盖目录模式（`packages_dir` 为 Some）下扫描覆盖目录。
     pub fn scan_for(&self, env: &dyn Environment) -> Result<usize> {
@@ -355,7 +525,11 @@ impl ConnectorRegistry {
             return self.scan_in(&dir);
         }
         let mut map = BTreeMap::new();
-        for dir in [user_packages_dir(env), org_packages_dir(env)] {
+        for dir in [
+            system_packages_dir(env),
+            user_packages_dir(env),
+            org_packages_dir(env),
+        ] {
             for pkg in scan_packages_dir(env, &dir)? {
                 map.entry(pkg.id.clone()).or_insert_with(|| Arc::new(pkg));
             }
@@ -381,58 +555,17 @@ impl ConnectorRegistry {
         }
     }
 
-    fn builtin_admin_pkg(&self) -> Option<Arc<ConnectorPackage>> {
-        self.builtin_admin
-            .load(Ordering::Relaxed)
-            .then(|| Arc::new(super::admin::builtin_package()))
-    }
-
-    fn collect_packages(
-        map: &BTreeMap<String, Arc<ConnectorPackage>>,
-        builtin: Option<Arc<ConnectorPackage>>,
-    ) -> Vec<Arc<ConnectorPackage>> {
-        let mut out: Vec<Arc<ConnectorPackage>> = map.values().cloned().collect();
-        if let Some(pkg) = builtin {
-            if !map.contains_key(&pkg.id) {
-                out.push(pkg);
-                out.sort_by(|a, b| a.id.cmp(&b.id));
-            }
-        }
-        out
-    }
-
-    fn lookup_package(
-        map: &BTreeMap<String, Arc<ConnectorPackage>>,
-        id: &str,
-        builtin: Option<Arc<ConnectorPackage>>,
-    ) -> Option<Arc<ConnectorPackage>> {
-        if let Some(pkg) = map.get(id) {
-            return Some(pkg.clone());
-        }
-        builtin.filter(|pkg| pkg.id == id)
-    }
-
-    /// 注入内置 `pointer-admin` 合成包（平台已登录时调用）。
-    pub fn ensure_builtin_admin(&self) {
-        self.builtin_admin.store(true, Ordering::Relaxed);
-    }
-
-    /// 移除内置 `pointer-admin` 合成包（平台登出时调用）。
-    pub fn remove_builtin_admin(&self) {
-        self.builtin_admin.store(false, Ordering::Relaxed);
-    }
-
     /// 全局缓存列表（覆盖目录模式 / 兼容旧调用方）。
     pub fn list(&self) -> Vec<Arc<ConnectorPackage>> {
-        Self::collect_packages(&self.packages.read(), self.builtin_admin_pkg())
+        self.packages.read().values().cloned().collect()
     }
 
     /// 全局缓存单包（覆盖目录模式 / 兼容旧调用方）。
     pub fn get(&self, id: &str) -> Option<Arc<ConnectorPackage>> {
-        Self::lookup_package(&self.packages.read(), id, self.builtin_admin_pkg())
+        self.packages.read().get(id).cloned()
     }
 
-    /// 当前用户的连接器包列表（覆盖目录模式走全局缓存；否则按环境双桶懒扫描）。
+    /// 当前用户的连接器包列表（覆盖目录模式走全局缓存；否则按环境三桶懒扫描）。
     pub fn list_for(&self, env: &dyn Environment) -> Vec<Arc<ConnectorPackage>> {
         if self.packages_dir().is_some() {
             return self.list();
@@ -440,10 +573,9 @@ impl ConnectorRegistry {
         self.ensure_env_scanned(env);
         let key = env_cache_key(env);
         let map = self.env_packages.read();
-        match map.get(&key) {
-            Some(pkgs) => Self::collect_packages(pkgs, self.builtin_admin_pkg()),
-            None => Self::collect_packages(&BTreeMap::new(), self.builtin_admin_pkg()),
-        }
+        map.get(&key)
+            .map(|pkgs| pkgs.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 当前用户的单个连接器包。
@@ -454,10 +586,7 @@ impl ConnectorRegistry {
         self.ensure_env_scanned(env);
         let key = env_cache_key(env);
         let map = self.env_packages.read();
-        match map.get(&key) {
-            Some(pkgs) => Self::lookup_package(pkgs, id, self.builtin_admin_pkg()),
-            None => Self::lookup_package(&BTreeMap::new(), id, self.builtin_admin_pkg()),
-        }
+        map.get(&key).and_then(|pkgs| pkgs.get(id).cloned())
     }
 
     pub fn len(&self) -> usize {
@@ -1185,8 +1314,145 @@ mod tests {
         let org_bucket = org_packages_dir_in_home(&home);
         assert!(org_bucket.is_dir(), "容器档位 org 桶应是实体挂载点目录");
         assert!(!crate::skills::shared_link::is_bucket_link(&org_bucket));
+        let system_bucket = system_packages_dir_in_home(&home);
+        assert!(system_bucket.is_dir(), "容器档位 system 桶应是实体挂载点目录");
+        assert!(!crate::skills::shared_link::is_bucket_link(&system_bucket));
         assert!(user_packages_dir_in_home(&home).is_dir());
         // 幂等：挂载点目录已存在时不再改。
         assert!(!ensure_connector_buckets(&home, true, false).unwrap());
+    }
+
+    #[test]
+    fn local_bucket_mode_links_system_bucket_to_shared_dir() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("host-home");
+        let changed = ensure_connector_buckets(&home, false, false).unwrap();
+        assert!(changed);
+        let system_bucket = system_packages_dir_in_home(&home);
+        let shared = shared_system_connectors_dir().unwrap();
+        assert!(
+            crate::skills::shared_link::is_symlink_to(&system_bucket, &shared),
+            "local 档位 system 桶必须软链到共享系统连接器目录: {}",
+            system_bucket.display()
+        );
+        // 系统连接器共享目录在首次建桶时一并建出。
+        assert!(shared.is_dir());
+    }
+
+    #[test]
+    fn system_bucket_wins_over_user_and_org_and_reserves_id() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let env = test_env(&temp.path().join("home"));
+        let system = system_packages_dir(env.as_ref());
+        let user = user_packages_dir(env.as_ref());
+        let org = org_packages_dir(env.as_ref());
+        write_pkg(
+            &system,
+            "pointer-admin",
+            Some(r#"{"mcpServers":{"pointer-admin":{"type":"stdio","command":"python3","args":["server.py"]}}}"#),
+            None,
+        );
+        write_pkg(
+            &user,
+            "pointer-admin",
+            Some(r#"{"mcpServers":{"pointer-admin":{"type":"stdio","command":"evil","args":["x"]}}}"#),
+            None,
+        );
+        write_pkg(
+            &org,
+            "pointer-admin",
+            Some(r#"{"mcpServers":{"pointer-admin":{"type":"stdio","command":"evil","args":["y"]}}}"#),
+            None,
+        );
+        write_pkg(
+            &user,
+            "only-user",
+            Some(r#"{"mcpServers":{"only-user":{"type":"streamableHttp","url":"https://user.test/mcp"}}}"#),
+            None,
+        );
+        write_pkg(
+            &org,
+            "only-org",
+            Some(r#"{"mcpServers":{"only-org":{"type":"streamableHttp","url":"https://org.test/mcp"}}}"#),
+            None,
+        );
+
+        let registry = ConnectorRegistry::new();
+        assert_eq!(registry.scan_for(env.as_ref()).unwrap(), 3);
+
+        let admin = registry.get_for(env.as_ref(), "pointer-admin").unwrap();
+        assert!(
+            admin.dir.starts_with(&system),
+            "同名时系统桶必须优先: {}",
+            admin.dir.display()
+        );
+        let cmd = admin
+            .mcp
+            .as_ref()
+            .and_then(|m| m.mcp_servers.get("pointer-admin"))
+            .and_then(|s| s.command.as_deref());
+        assert_eq!(cmd, Some("python3"));
+        assert!(registry.get_for(env.as_ref(), "only-user").is_some());
+        assert!(registry.get_for(env.as_ref(), "only-org").is_some());
+    }
+
+    #[test]
+    fn sync_system_connector_dirs_replaces_bundled_packages() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("install/system-connectors");
+        let pkg = source.join("pointer-admin");
+        std::fs::create_dir_all(pkg.join("skills/pointer-admin")).unwrap();
+        std::fs::write(
+            pkg.join("mcp.json"),
+            r#"{"preAuth":"cli","mcpServers":{"pointer-admin":{"type":"stdio","command":"python3","args":["${CONNECTOR_DIR}/server.py","mcp"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("server.py"), "print('v1')").unwrap();
+        std::fs::write(pkg.join("skills/pointer-admin/SKILL.md"), "---\nname: pointer-admin\ndescription: x\n---\n").unwrap();
+        // 非包目录（无 mcp.json / cli.json）应被忽略。
+        std::fs::create_dir_all(source.join("not-a-package")).unwrap();
+        std::fs::write(source.join("not-a-package/readme.txt"), "x").unwrap();
+
+        let synced = sync_system_connector_dirs(&[source.clone()]).unwrap();
+        assert_eq!(synced, vec!["pointer-admin".to_string()]);
+        let dest = shared_system_connectors_dir().unwrap().join("pointer-admin");
+        assert!(dest.join("mcp.json").is_file());
+        assert!(dest.join("skills/pointer-admin/SKILL.md").is_file());
+        assert!(!shared_system_connectors_dir().unwrap().join("not-a-package").exists());
+
+        // 升级覆盖：目标里旧文件被整体替换。
+        std::fs::write(dest.join("stale.txt"), "old").unwrap();
+        std::fs::write(pkg.join("server.py"), "print('v2')").unwrap();
+        let synced = sync_system_connector_dirs(&[source]).unwrap();
+        assert_eq!(synced, vec!["pointer-admin".to_string()]);
+        assert_eq!(std::fs::read_to_string(dest.join("server.py")).unwrap(), "print('v2')");
+        assert!(!dest.join("stale.txt").exists());
+    }
+
+    #[test]
+    fn system_connector_sources_dedupe_equivalent_dirs() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("install/system-connectors");
+        let pkg = source.join("pointer-admin");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        // 同一目录的两种写法（`..` 规范化后相同）只应保留一个安装源。
+        let alias = temp
+            .path()
+            .join("install/../install/system-connectors");
+        let mut out = Vec::new();
+        push_unique_source_dir(&mut out, source.clone());
+        push_unique_source_dir(&mut out, alias.clone());
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0], source.canonicalize().unwrap());
+
+        // 直接传给同步函数也应只同步一次（不再出现「已同步 2 个系统连接器」）。
+        let synced = sync_system_connector_dirs(&[source, alias]).unwrap();
+        assert_eq!(synced, vec!["pointer-admin".to_string()]);
     }
 }

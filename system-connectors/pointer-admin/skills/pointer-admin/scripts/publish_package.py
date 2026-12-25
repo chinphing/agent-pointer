@@ -15,6 +15,9 @@
 发布成功后 `PUT /api/admin/resources/{id}` 把 `pluginId` 写进资源 `payload`——
 控制面下发插件目录时靠它定位安装目录，缺了会被拒绝。
 
+发布连接器（`--kind connector`）时，未显式传 `--name` / `--description` 会从包内根目录
+`connector.json` 自动回填（显式参数优先；缺失或非法时忽略，不阻断发布）。
+
 先加 `--dry-run` 只校验并打印将要上传的字段与包大小，不发请求。
 令牌默认读环境变量 `POINTER_ADMIN_TOKEN`（写在 `~/.pointer/.env`），
 地址默认读 `POINTER_ADMIN_URL`；任何输出都不会打印令牌。
@@ -46,6 +49,7 @@ MANIFESTS = {
 PUBLISH_PATH = "/api/admin/market/publish"
 RESOURCES_PATH = "/api/admin/resources"
 PLUGIN_MANIFEST = "pointer-plugin.toml"
+CONNECTOR_META_FILE = "connector.json"
 #: 本地运行产生的缓存目录，不打进包里。
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git"}
 
@@ -264,6 +268,49 @@ def parse_plugin_id(text: str) -> str:
             return value
         top_level_id = top_level_id or value
     return top_level_id
+
+
+def parse_connector_meta(raw: str | bytes) -> tuple[str, str]:
+    """从 `connector.json` 文本读 (name, description)；缺失/非法返回空串。
+
+    与 Rust 端 `ConnectorMeta` 口径一致：必须是 JSON 对象，字段缺省视为空，
+    出现非字符串值则整份元数据视为无效。
+    """
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return "", ""
+    if not isinstance(parsed, dict):
+        return "", ""
+    values: dict[str, str] = {}
+    for key in ("name", "description"):
+        value = parsed.get(key, "")
+        if not isinstance(value, str):
+            return "", ""
+        values[key] = value.strip()
+    return values["name"], values["description"]
+
+
+def connector_meta_from_zip(data: bytes) -> tuple[str, str]:
+    """从打包后的连接器 zip 根目录读 `connector.json` 的 (name, description)。"""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        return "", ""
+    with archive:
+        try:
+            info = archive.getinfo(CONNECTOR_META_FILE)
+        except KeyError:
+            return "", ""
+        if info.is_dir() or info.file_size > MAX_SKILL_ENTRY_BYTES:
+            return "", ""
+        try:
+            raw = archive.read(info)
+        except (KeyError, zipfile.BadZipFile, RuntimeError, OSError):
+            return "", ""
+    return parse_connector_meta(raw)
 
 
 def read_plugin_id(source: Path) -> str:
@@ -504,18 +551,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.library and kind != "skill":
             raise PublishError("只有技能支持 --library")
 
+        source = Path(args.path)
+        data, entries = pack_package(kind, source, slug)
+        name = args.name
+        description = args.description
+        # 连接器包内已有 connector.json（含 name/description）：显式参数缺省时回填。
+        if kind == "connector" and (not name or not description):
+            meta_name, meta_desc = connector_meta_from_zip(data)
+            if not name and meta_name:
+                name = meta_name
+            if not description and meta_desc:
+                description = meta_desc
         fields = build_fields(
             kind,
             slug,
             version,
-            name=args.name,
-            description=args.description,
+            name=name,
+            description=description,
             activation=args.activation,
             library=args.library,
             visibility=args.visibility,
         )
-        source = Path(args.path)
-        data, entries = pack_package(kind, source, slug)
         # 插件必须把清单里的 [plugin].id 写进资源 payload.pluginId，
         # 控制面下发目录时靠它定安装目录；缺失在发布前就拦下。
         plugin_id = plugin_id_for_source(kind, source)

@@ -96,16 +96,20 @@ pub fn parse_tool_call_arguments_strict(raw: &str) -> Result<serde_json::Value> 
         }
     }
 
+    // 仅在顶层对象只含包装键本身时才解包；若同时带有兄弟字段（如 DeferExecuteTool 的
+    // `tool_name`），`arguments` 是合法参数名，不能丢弃其余字段。
     if let Value::Object(map) = &v {
-        for key in ["arguments", "params", "parameters", "input"] {
-            if let Some(inner) = map.get(key) {
-                if inner.is_object() {
-                    return Ok(inner.clone());
-                }
-                if let Value::String(s) = inner {
-                    if let Ok(nested) = parse_tool_call_arguments_strict(s) {
-                        if nested.is_object() {
-                            return Ok(nested);
+        if map.len() == 1 {
+            for key in ["arguments", "params", "parameters", "input"] {
+                if let Some(inner) = map.get(key) {
+                    if inner.is_object() {
+                        return Ok(inner.clone());
+                    }
+                    if let Value::String(s) = inner {
+                        if let Ok(nested) = parse_tool_call_arguments_strict(s) {
+                            if nested.is_object() {
+                                return Ok(nested);
+                            }
                         }
                     }
                 }
@@ -1441,7 +1445,7 @@ impl ToolRegistry {
     /// 某个会话用户可见的连接器 MCP 工具名。
     ///
     /// 共享条目按 `connector_owners` 判断归属；另兼容直接以用户 scoped `plugin_id`
-    /// 注册的连接器工具（内置 `pointer-admin`）。
+    /// 注册的连接器工具（历史内置连接器遗留路径）。
     pub fn connector_tool_names_for(&self, session_user_id: &str) -> Vec<String> {
         let owner = Self::user_owner_key(session_user_id);
         let prefix = crate::connectors::runtime::connector_plugin_prefix_for(session_user_id);
@@ -1842,6 +1846,15 @@ mod parse_args_tests {
         let raw = r#"{"arguments":{"path":"a.txt","content":"z"}}"#;
         let v = parse_tool_call_arguments(raw);
         assert_eq!(v["path"], "a.txt");
+    }
+
+    #[test]
+    fn keeps_arguments_when_sibling_fields_exist() {
+        // DeferExecuteTool 的 `arguments` 是合法参数名，与 `tool_name` 同级，不能被当作包装键解包。
+        let raw = r#"{"tool_name":"mcp__pointer-admin__admin_help","arguments":{}}"#;
+        let v = parse_tool_call_arguments(raw);
+        assert_eq!(v["tool_name"], "mcp__pointer-admin__admin_help");
+        assert!(v["arguments"].is_object());
     }
 
     #[test]

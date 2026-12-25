@@ -416,6 +416,33 @@ describe('ConnectorsPanel wiring', () => {
     )
   })
 
+  it('reveals the connect button only on card hover / keyboard focus', () => {
+    // 卡片需带 group，按钮才能用 group-hover 在悬停时显现。
+    const cardStart = panel.indexOf(':data-connector-card="c.connectorId"')
+    expect(cardStart).toBeGreaterThanOrEqual(0)
+    const cardTagStart = panel.lastIndexOf('<div', cardStart)
+    const cardTag = panel.slice(cardTagStart, panel.indexOf('>', cardStart))
+    expect(cardTag).toContain('group')
+
+    // 仅「连接」态默认透明，hover / focus-visible 时显示；连接中 / 已连接保持可见。
+    const actionStart = panel.indexOf('cardActionClass(c)')
+    expect(actionStart).toBeGreaterThanOrEqual(0)
+    const actionButton = panel.slice(panel.lastIndexOf('<button', actionStart), actionStart + 400)
+    expect(actionButton).toContain("cardActionKey(c) === 'connect'")
+    expect(actionButton).toContain('opacity-0')
+    expect(actionButton).toContain('group-hover:opacity-100')
+    expect(actionButton).toContain('focus-visible:opacity-100')
+  })
+
+  it('ships an avatar image inside the built-in pointer-admin connector package', () => {
+    const avatar = readFileSync(
+      new URL('../../../../system-connectors/pointer-admin/avatars/pointer-admin.png', import.meta.url)
+    )
+    expect(avatar.length).toBeGreaterThan(0)
+    // PNG magic number
+    expect(avatar.subarray(0, 4).toString('hex')).toBe('89504e47')
+  })
+
   it('describes the add-custom-connector card as local package import only', () => {
     const zh = JSON.parse(readFileSync(new URL('../../../locales/zh-CN.json', import.meta.url), 'utf8'))
     const en = JSON.parse(readFileSync(new URL('../../../locales/en.json', import.meta.url), 'utf8'))

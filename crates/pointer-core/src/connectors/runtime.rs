@@ -8,7 +8,7 @@
 //!   `[A-Za-z0-9_-]`，超长截断加哈希）；`disabledTools` 按原始工具名过滤；
 //!   `timeout` 透传到 `tools/call`。
 
-use super::manifest::{ConnectorMcpServer, ConnectorPackage};
+use super::manifest::{CommandLines, ConnectorMcpServer, ConnectorPackage};
 use crate::plugins::manifest::{McpServerDecl, McpToolPolicy};
 use crate::plugins::mcp::{
     filter_mcp_tools, resolve_mcp_tool_needs_approval, resolve_mcp_tool_risk, truncate_mcp_output,
@@ -18,7 +18,8 @@ use crate::tools::{ToolEntry, ToolHandler, ToolRegistry};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -28,6 +29,102 @@ pub const CONNECTOR_PLUGIN_PREFIX: &str = "connector:";
 const MAX_WIRE_NAME_LEN: usize = 64;
 /// 未声明 timeout 时 `tools/call` 的默认超时（与插件 MCP 一致）。
 const DEFAULT_CONNECTOR_CALL_TIMEOUT_MS: u64 = 30_000;
+
+/// 连接器包目录环境变量（`${CONNECTOR_DIR}` 占位符也替换成该路径）。
+pub const CONNECTOR_DIR_ENV: &str = "CONNECTOR_DIR";
+/// 平台控制面地址环境变量。
+pub const POINTER_API_BASE_ENV: &str = "POINTER_API_BASE";
+/// `pointer-admin` 登录态文件环境变量。
+pub const POINTER_ADMIN_TOKEN_FILE_ENV: &str = "POINTER_ADMIN_TOKEN_FILE";
+/// 随包系统连接器 `pointer-admin` 的 id。
+pub const POINTER_ADMIN_CONNECTOR_ID: &str = "pointer-admin";
+
+/// `pointer-admin` 登录态文件在环境内的默认位置：
+/// `{home}/.pointer/connectors/pointer-admin/auth.json`。
+pub fn pointer_admin_token_file(home_root: &Path) -> PathBuf {
+    home_root
+        .join(".pointer")
+        .join("connectors")
+        .join(POINTER_ADMIN_CONNECTOR_ID)
+        .join("auth.json")
+}
+
+/// 连接器 CLI / MCP 子进程的公共环境变量：
+/// `CONNECTOR_DIR`、`POINTER_API_BASE`，以及 `pointer-admin` 的 `POINTER_ADMIN_TOKEN_FILE`。
+///
+/// `pkg_dir` / `home_root` 用哪套路径由调用方决定：环境内执行传 guest/local 路径，
+/// 宿主侧执行（CLI auth）先经 `PathMap::to_host` 映射成宿主路径。
+pub fn connector_env_map(
+    connector_id: &str,
+    pkg_dir: &Path,
+    home_root: &Path,
+    api_base: &str,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if !pkg_dir.as_os_str().is_empty() {
+        env.insert(
+            CONNECTOR_DIR_ENV.to_string(),
+            pkg_dir.to_string_lossy().into_owned(),
+        );
+    }
+    let base = api_base.trim().trim_end_matches('/');
+    if !base.is_empty() {
+        env.insert(POINTER_API_BASE_ENV.to_string(), base.to_string());
+    }
+    if connector_id == POINTER_ADMIN_CONNECTOR_ID {
+        env.insert(
+            POINTER_ADMIN_TOKEN_FILE_ENV.to_string(),
+            pointer_admin_token_file(home_root)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    env
+}
+
+/// 按平台 + 包目录解析 stdio MCP server 的启动命令与参数。
+///
+/// - `commandByPlatform` 字符串形式：拆成「命令 + 前缀参数」，再拼 `server.args`；
+/// - `commandByPlatform` 数组形式：完整 argv（首项命令、其余参数，不再拼 `server.args`）；
+/// - 平台不匹配时回退 `command` / `args`；
+/// - 命令与参数里的 `${CONNECTOR_DIR}` 替换为 `connector_dir`。
+pub fn resolve_server_command(
+    server: &ConnectorMcpServer,
+    platform: &str,
+    connector_dir: Option<&Path>,
+) -> (String, Vec<String>) {
+    let dir = connector_dir.map(|d| d.to_string_lossy().into_owned());
+    let subst = |raw: &str| -> String {
+        match &dir {
+            Some(d) => raw.replace("${CONNECTOR_DIR}", d),
+            None => raw.to_string(),
+        }
+    };
+    let base_args = || server.args.iter().map(|a| subst(a)).collect::<Vec<_>>();
+    match server.command_for_platform(platform) {
+        Some(CommandLines::One(line)) => {
+            let mut parts = line.split_whitespace();
+            let command = parts.next().unwrap_or("").to_string();
+            let mut args: Vec<String> = parts.map(subst).collect();
+            args.extend(base_args());
+            (subst(&command), args)
+        }
+        Some(CommandLines::Many(argv)) => {
+            let mut iter = argv.iter();
+            let command = iter.next().cloned().unwrap_or_default();
+            let rest: Vec<String> = iter.map(|p| subst(p)).collect();
+            if rest.is_empty() {
+                (subst(&command), base_args())
+            } else {
+                (subst(&command), rest)
+            }
+        }
+        None => (
+            subst(server.command.as_deref().unwrap_or("")),
+            base_args(),
+        ),
+    }
+}
 
 /// 连接器在 `McpSessionManager` 里的会话 key（`connector:<id>`，不含用户维度）。
 ///
@@ -251,13 +348,61 @@ pub struct PreparedConnectorMcp {
 
 /// 把 `mcp.json` 的 server 声明 + 占位符解析结果装配成可连接的 [`PreparedConnectorMcp`]。
 ///
-/// `oauth_token` 存在时自动加 `Authorization: Bearer <token>`。
+/// `oauth_token` 存在时自动加 `Authorization: Bearer <token>`。不带包目录与额外运行环境，
+/// 供纯声明装配与单测使用；真实连接走 [`prepare_connector_mcp_with_env`]。
 pub fn prepare_connector_mcp(
     connector_id: &str,
     server_key: &str,
     server: &ConnectorMcpServer,
     resolver: &dyn PlaceholderResolver,
     oauth_token: Option<&str>,
+) -> Result<PreparedConnectorMcp> {
+    prepare_connector_mcp_inner(
+        connector_id,
+        None,
+        server_key,
+        server,
+        resolver,
+        oauth_token,
+        &BTreeMap::new(),
+        super::cli::current_platform(),
+    )
+}
+
+/// 同 [`prepare_connector_mcp`]，但带上包目录（替换 `${CONNECTOR_DIR}` / `commandByPlatform`）
+/// 与连接器运行环境变量（`CONNECTOR_DIR`、`POINTER_API_BASE`、`POINTER_ADMIN_TOKEN_FILE`）。
+pub fn prepare_connector_mcp_with_env(
+    connector_id: &str,
+    pkg_dir: &Path,
+    server_key: &str,
+    server: &ConnectorMcpServer,
+    resolver: &dyn PlaceholderResolver,
+    oauth_token: Option<&str>,
+    runtime_env: &BTreeMap<String, String>,
+    platform: &str,
+) -> Result<PreparedConnectorMcp> {
+    prepare_connector_mcp_inner(
+        connector_id,
+        Some(pkg_dir),
+        server_key,
+        server,
+        resolver,
+        oauth_token,
+        runtime_env,
+        platform,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_connector_mcp_inner(
+    connector_id: &str,
+    pkg_dir: Option<&Path>,
+    server_key: &str,
+    server: &ConnectorMcpServer,
+    resolver: &dyn PlaceholderResolver,
+    oauth_token: Option<&str>,
+    runtime_env: &BTreeMap<String, String>,
+    platform: &str,
 ) -> Result<PreparedConnectorMcp> {
     let transport = if server.is_stdio() {
         "stdio"
@@ -282,7 +427,7 @@ pub fn prepare_connector_mcp(
         headers.insert("Authorization".to_string(), format!("Bearer {token}"));
     }
 
-    // 环境变量：staticEnv 打底，env 覆盖。
+    // 环境变量：staticEnv 打底，env 覆盖，连接器运行环境最后覆盖（不参与占位符解析）。
     let mut env_map: HashMap<String, String> = HashMap::new();
     for (k, v) in &server.static_env {
         env_map.insert(k.clone(), v.clone());
@@ -290,10 +435,19 @@ pub fn prepare_connector_mcp(
     for (k, v) in &server.env {
         env_map.insert(k.clone(), v.clone());
     }
-    let env = resolve_map(&env_map, resolver)?;
+    let mut env = resolve_map(&env_map, resolver)?;
+    for (k, v) in runtime_env {
+        env.insert(k.clone(), v.clone());
+    }
 
     let mut process_env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     process_env.sort();
+
+    let (command, args) = if transport == "stdio" {
+        resolve_server_command(server, platform, pkg_dir)
+    } else {
+        (server.command.clone().unwrap_or_default(), server.args.clone())
+    };
 
     let disabled_tools: HashSet<String> = server
         .disabled_tools
@@ -310,8 +464,8 @@ pub fn prepare_connector_mcp(
     let decl = McpServerDecl {
         name: server_key.to_string(),
         transport: transport.to_string(),
-        command: server.command.clone().unwrap_or_default(),
-        args: server.args.clone(),
+        command,
+        args,
         env: env.clone(),
         url: server.url.clone(),
         headers: if headers.is_empty() {
@@ -546,6 +700,7 @@ pub fn activate_prepared_connector_mcp(
 
 /// 按连接器包 + 解析器准备全部 MCP server 并逐个连接注册。
 ///
+/// `api_base` 为平台控制面地址（注入 `POINTER_API_BASE`；空串时不注入）。
 /// 单个 server 失败只记录日志并跳过（与插件 MCP 装配语义一致），返回成功连接的 client。
 pub fn activate_connector_mcp(
     tools: &ToolRegistry,
@@ -554,11 +709,22 @@ pub fn activate_connector_mcp(
     resolver: &dyn PlaceholderResolver,
     oauth_token: Option<&str>,
     env: &Arc<dyn crate::env::Environment>,
+    api_base: &str,
 ) -> Vec<Arc<McpClient>> {
+    let runtime_env = connector_env_map(&pkg.id, &pkg.dir, env.home_root(), api_base);
+    let platform = super::cli::current_platform();
     let mut clients = Vec::new();
     for (server_key, server) in pkg.mcp_servers() {
-        let prepared = match prepare_connector_mcp(&pkg.id, server_key, server, resolver, oauth_token)
-        {
+        let prepared = match prepare_connector_mcp_with_env(
+            &pkg.id,
+            &pkg.dir,
+            server_key,
+            server,
+            resolver,
+            oauth_token,
+            &runtime_env,
+            platform,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 log::warn!(
@@ -1162,5 +1328,122 @@ mod tests {
         forget_connector_clients(&connector_session_key_for("carol", "dynnote"));
         forget_connector_clients(&connector_session_key_for("dave", "dynnote"));
         drop(clients_a);
+    }
+
+    #[test]
+    fn resolve_server_command_uses_platform_override_and_connector_dir() {
+        let server: ConnectorMcpServer = serde_json::from_str(
+            r#"{
+                "type":"stdio","command":"python3",
+                "commandByPlatform":{
+                    "darwin":"python3",
+                    "win32":"py -3",
+                    "linux":["python3","${CONNECTOR_DIR}/server.py","mcp"]
+                },
+                "args":["${CONNECTOR_DIR}/server.py","mcp"]
+            }"#,
+        )
+        .unwrap();
+        let dir = Path::new("/opt/pointer/pointer-admin");
+        let script = "/opt/pointer/pointer-admin/server.py".to_string();
+
+        let (cmd, args) = resolve_server_command(&server, "darwin", Some(dir));
+        assert_eq!(cmd, "python3");
+        assert_eq!(args, vec![script.clone(), "mcp".to_string()]);
+
+        // 字符串形式带参数前缀："py -3" → command=py, 前缀参数 ["-3"] 再拼 args。
+        let (cmd, args) = resolve_server_command(&server, "win32", Some(dir));
+        assert_eq!(cmd, "py");
+        assert_eq!(
+            args,
+            vec!["-3".to_string(), script.clone(), "mcp".to_string()]
+        );
+
+        // 数组形式是完整 argv，不再拼 server.args。
+        let (cmd, args) = resolve_server_command(&server, "linux", Some(dir));
+        assert_eq!(cmd, "python3");
+        assert_eq!(args, vec![script.clone(), "mcp".to_string()]);
+
+        // 平台不匹配 → 回退 command / args。
+        let (cmd, args) = resolve_server_command(&server, "freebsd", Some(dir));
+        assert_eq!(cmd, "python3");
+        assert_eq!(args, vec![script, "mcp".to_string()]);
+    }
+
+    #[test]
+    fn connector_env_map_injects_admin_token_only_for_pointer_admin() {
+        let home = Path::new("/home/pointer");
+        let pkg = Path::new("/home/pointer/.pointer/connectors/system/pointer-admin");
+        let env = connector_env_map("pointer-admin", pkg, home, "https://api.example.test/");
+        assert_eq!(
+            env.get(CONNECTOR_DIR_ENV).map(String::as_str),
+            Some("/home/pointer/.pointer/connectors/system/pointer-admin")
+        );
+        assert_eq!(
+            env.get(POINTER_API_BASE_ENV).map(String::as_str),
+            Some("https://api.example.test")
+        );
+        assert_eq!(
+            env.get(POINTER_ADMIN_TOKEN_FILE_ENV).map(String::as_str),
+            Some("/home/pointer/.pointer/connectors/pointer-admin/auth.json")
+        );
+
+        let other = connector_env_map("getnote", pkg, home, "");
+        assert!(!other.contains_key(POINTER_ADMIN_TOKEN_FILE_ENV));
+        assert!(!other.contains_key(POINTER_API_BASE_ENV));
+        assert_eq!(
+            other.get(CONNECTOR_DIR_ENV).map(String::as_str),
+            Some("/home/pointer/.pointer/connectors/system/pointer-admin")
+        );
+    }
+
+    #[test]
+    fn prepare_with_env_applies_command_by_platform_and_runtime_env() {
+        let server: ConnectorMcpServer = serde_json::from_str(
+            r#"{
+                "type":"stdio","command":"python3",
+                "commandByPlatform":{"darwin":"python3"},
+                "args":["${CONNECTOR_DIR}/server.py","mcp"]
+            }"#,
+        )
+        .unwrap();
+        let dir = Path::new("/home/pointer/.pointer/connectors/system/pointer-admin");
+        let runtime_env = connector_env_map(
+            "pointer-admin",
+            dir,
+            Path::new("/home/pointer"),
+            "https://api.example.test",
+        );
+        let prepared = prepare_connector_mcp_with_env(
+            "pointer-admin",
+            dir,
+            "pointer-admin",
+            &server,
+            &resolver(&[]),
+            None,
+            &runtime_env,
+            "darwin",
+        )
+        .unwrap();
+        assert_eq!(prepared.decl.command, "python3");
+        assert_eq!(
+            prepared.decl.args,
+            vec![
+                "/home/pointer/.pointer/connectors/system/pointer-admin/server.py".to_string(),
+                "mcp".to_string()
+            ]
+        );
+        assert!(prepared
+            .process_env
+            .iter()
+            .any(|(k, v)| k == CONNECTOR_DIR_ENV
+                && v == "/home/pointer/.pointer/connectors/system/pointer-admin"));
+        assert!(prepared
+            .process_env
+            .iter()
+            .any(|(k, v)| k == POINTER_API_BASE_ENV && v == "https://api.example.test"));
+        assert!(prepared.process_env.iter().any(|(k, v)| k
+            == POINTER_ADMIN_TOKEN_FILE_ENV
+            && v == "/home/pointer/.pointer/connectors/pointer-admin/auth.json"));
     }
 }

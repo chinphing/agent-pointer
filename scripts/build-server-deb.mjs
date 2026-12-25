@@ -24,6 +24,12 @@ const BIN_NAME = 'pointer-server'
 const BIN_PATH = path.join(ROOT, 'target', 'release', BIN_NAME)
 const DIST_DIR = path.join(ROOT, 'dist')
 const SKILLS_DIR = path.join(ROOT, 'skills')
+// 随包系统连接器（如 pointer-admin）；registry.rs 的 DEB_SHARE_SYSTEM_CONNECTORS_DIR 与此一致
+const SYSTEM_CONNECTORS_DIR = path.join(ROOT, 'system-connectors')
+/** 系统连接器在 deb 内的安装目录（对应 pointer-core 的 DEB_SHARE_SYSTEM_CONNECTORS_DIR）。 */
+export const DEB_SYSTEM_CONNECTORS_DIR = '/usr/share/pointer-server/system-connectors'
+/** 系统连接器目录里必须存在的包（缺一个，随包系统连接器就不完整）。 */
+export const REQUIRED_SYSTEM_CONNECTOR_PACKAGES = ['pointer-admin']
 // 沙箱镜像构建上下文，随包分发（目标机可直接 docker build）
 const DOCKER_DIR = path.join(ROOT, 'docker')
 const CONFIG_EXAMPLE = path.join(ROOT, 'server', 'pointer-server.toml.example')
@@ -35,6 +41,14 @@ function ensureInputs() {
   if (!fs.existsSync(BIN_PATH)) missing.push(BIN_PATH)
   if (!fs.existsSync(DIST_DIR)) missing.push(DIST_DIR)
   if (!fs.existsSync(SKILLS_DIR)) missing.push(SKILLS_DIR)
+  if (!fs.existsSync(SYSTEM_CONNECTORS_DIR)) {
+    missing.push(SYSTEM_CONNECTORS_DIR)
+  } else {
+    for (const pkg of REQUIRED_SYSTEM_CONNECTOR_PACKAGES) {
+      const pkgDir = path.join(SYSTEM_CONNECTORS_DIR, pkg)
+      if (!fs.existsSync(pkgDir)) missing.push(pkgDir)
+    }
+  }
   if (!fs.existsSync(DOCKER_DIR)) missing.push(DOCKER_DIR)
   if (!fs.existsSync(CONFIG_EXAMPLE)) missing.push(CONFIG_EXAMPLE)
   if (missing.length > 0) {
@@ -79,6 +93,40 @@ function ensureLinuxDebTooling() {
     console.error('[build-deb] dpkg-deb not found. Install: sudo apt install dpkg')
     process.exit(1)
   }
+}
+
+/**
+ * systemd 服务单元。
+ *
+ * 系统连接器目录用环境变量显式指定，避免只靠 exe 相对路径推断。
+ */
+export function systemdServiceUnit() {
+  return `[Unit]
+Description=Pointer Server — AI Agent Service
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pointer-server
+Restart=on-failure
+RestartSec=5
+Environment=POINTER_DEPLOYMENT_MODE=standalone
+Environment=POINTER_APP_DATA_DIR=/var/lib/pointer-server
+Environment=POINTER_SERVER_CONFIG=/etc/pointer-server/pointer-server.toml
+Environment=POINTER_SERVER_STATIC_DIR=/usr/share/pointer-server/dist
+Environment=POINTER_SERVER_SKILLS_DIR=/usr/share/pointer-server/skills
+Environment=POINTER_SERVER_SYSTEM_CONNECTORS_DIR=${DEB_SYSTEM_CONNECTORS_DIR}
+
+# Security
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+`
 }
 
 /**
@@ -142,6 +190,7 @@ function main() {
   // usr/bin/        → pointer-server
   // usr/share/pointer-server/dist/  → Vue frontend
   // usr/share/pointer-server/skills/ → bundled skills
+  // usr/share/pointer-server/system-connectors/ → 随包系统连接器（如 pointer-admin）
   // usr/share/pointer-server/docker/ → 沙箱镜像构建上下文
   // etc/pointer-server/ → pointer-server.toml.example
   // lib/systemd/system/ → pointer-server.service
@@ -164,6 +213,9 @@ function main() {
   // Skills
   copyTree(SKILLS_DIR, path.join(D, 'usr', 'share', 'pointer-server', 'skills'))
 
+  // 随包系统连接器（安装到 registry.rs 约定的 /usr/share/pointer-server/system-connectors）
+  copyTree(SYSTEM_CONNECTORS_DIR, path.join(D, ...DEB_SYSTEM_CONNECTORS_DIR.split('/').filter(Boolean)))
+
   // Sandbox image build context
   copyTree(DOCKER_DIR, path.join(D, 'usr', 'share', 'pointer-server', 'docker'))
 
@@ -175,34 +227,7 @@ function main() {
   // Systemd service
   const systemdDir = path.join(D, 'lib', 'systemd', 'system')
   mkdir(systemdDir)
-  writeFile(
-    path.join(systemdDir, 'pointer-server.service'),
-    `[Unit]
-Description=Pointer Server — AI Agent Service
-After=network.target
-Wants=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/pointer-server
-Restart=on-failure
-RestartSec=5
-Environment=POINTER_DEPLOYMENT_MODE=standalone
-Environment=POINTER_APP_DATA_DIR=/var/lib/pointer-server
-Environment=POINTER_SERVER_CONFIG=/etc/pointer-server/pointer-server.toml
-Environment=POINTER_SERVER_STATIC_DIR=/usr/share/pointer-server/dist
-Environment=POINTER_SERVER_SKILLS_DIR=/usr/share/pointer-server/skills
-
-# Security
-NoNewPrivileges=yes
-PrivateDevices=yes
-ProtectSystem=full
-ProtectHome=yes
-
-[Install]
-WantedBy=multi-user.target
-`
-  )
+  writeFile(path.join(systemdDir, 'pointer-server.service'), systemdServiceUnit())
 
   // DEBIAN control
   const debianDir = path.join(D, 'DEBIAN')

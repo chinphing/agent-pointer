@@ -49,6 +49,19 @@ def make_connector_dir(root: Path, manifest: str = "mcp.json") -> Path:
     return directory
 
 
+def make_connector_dir_with_meta(
+    root: Path,
+    meta: dict | str | None = None,
+    *,
+    manifest: str = "mcp.json",
+) -> Path:
+    directory = make_connector_dir(root, manifest)
+    if meta is not None:
+        text = meta if isinstance(meta, str) else json.dumps(meta, ensure_ascii=False)
+        write(directory / "connector.json", text)
+    return directory
+
+
 def zip_names(data: bytes) -> list[str]:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         return sorted(info.filename for info in archive.infolist() if not info.is_dir())
@@ -425,6 +438,186 @@ class DryRunTest(unittest.TestCase):
             )
             self.assertEqual(code, 1)
             self.assertIn("library", err)
+
+
+class ConnectorMetaBackfillTest(unittest.TestCase):
+    def run_main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pub.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_connector_directory_backfills_name_and_description(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir_with_meta(
+                Path(tmp),
+                {"id": "my-connector", "name": " 演示连接器 ", "description": "一句话说明"},
+            )
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["fields"]["name"], "演示连接器")
+            self.assertEqual(report["fields"]["description"], "一句话说明")
+            self.assertEqual(report["package"]["entries"], 3)
+
+    def test_connector_zip_backfills_after_flattening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "my-connector.zip"
+            path.write_bytes(
+                make_zip(
+                    {
+                        "my-connector/mcp.json": b"{}\n",
+                        "my-connector/connector.json": json.dumps(
+                            {"name": "压缩包连接器", "description": "zip 内元数据"},
+                            ensure_ascii=False,
+                        ).encode("utf-8"),
+                    }
+                )
+            )
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(path),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["fields"]["name"], "压缩包连接器")
+            self.assertEqual(report["fields"]["description"], "zip 内元数据")
+
+    def test_connector_explicit_args_override_connector_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir_with_meta(
+                Path(tmp),
+                {"name": "元数据名", "description": "元数据描述"},
+            )
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--name", "显式名",
+                    "--description", "显式描述",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["fields"]["name"], "显式名")
+            self.assertEqual(report["fields"]["description"], "显式描述")
+
+    def test_connector_explicit_name_keeps_meta_description(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir_with_meta(
+                Path(tmp),
+                {"name": "元数据名", "description": "元数据描述"},
+            )
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--name", "显式名",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["fields"]["name"], "显式名")
+            self.assertEqual(report["fields"]["description"], "元数据描述")
+
+    def test_connector_without_connector_json_leaves_fields_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp))
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertNotIn("name", report["fields"])
+            self.assertNotIn("description", report["fields"])
+
+    def test_connector_invalid_connector_json_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir_with_meta(Path(tmp), "{not json")
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertNotIn("name", report["fields"])
+            self.assertNotIn("description", report["fields"])
+
+    def test_connector_non_string_meta_fields_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir_with_meta(
+                Path(tmp),
+                {"name": 123, "description": "描述"},
+            )
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertNotIn("name", report["fields"])
+            self.assertNotIn("description", report["fields"])
+
+    def test_skill_ignores_connector_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_skill_dir(Path(tmp))
+            write(
+                directory / "connector.json",
+                json.dumps({"name": "不该回填", "description": "不该回填"}, ensure_ascii=False),
+            )
+            code, out, err = self.run_main(
+                [
+                    "--kind", "skill",
+                    "--path", str(directory),
+                    "--slug", "my-skill",
+                    "--version", "1.0.0",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertNotIn("name", report["fields"])
+            self.assertNotIn("description", report["fields"])
+
+    def test_parse_connector_meta_handles_missing_fields(self) -> None:
+        self.assertEqual(pub.parse_connector_meta('{"name":" A "}'), ("A", ""))
+        self.assertEqual(pub.parse_connector_meta("[]"), ("", ""))
+        self.assertEqual(pub.parse_connector_meta(b'{"description":null}'), ("", ""))
 
 
 class FakeResponse:

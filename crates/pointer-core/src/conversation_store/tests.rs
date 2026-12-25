@@ -4535,4 +4535,33 @@ mod tests {
         assert_eq!(asst.status, "done");
         assert_eq!(asst.tool_calls.as_ref().unwrap()[0].status, "failed");
     }
+
+    #[test]
+    fn conversation_preview_prefers_bubble_text_and_strips_skill_blocks() {
+        let mut with_bubble = msg(
+            "u1",
+            Role::User,
+            "原文\n\n<skill>\n<name>x</name>\n<path>p</path>\nbody\n</skill>",
+            1,
+        );
+        with_bubble.ui_bindings = Some(MessageUiBindings {
+            bubble_text: Some("气泡原文".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            crate::conversation_store::conversation_preview(&[with_bubble]),
+            "气泡原文"
+        );
+
+        let with_block = msg(
+            "u2",
+            Role::User,
+            "只取原文\n\n<skill>\n<name>x</name>\n<path>p</path>\nbody\n</skill>",
+            2,
+        );
+        assert_eq!(
+            crate::conversation_store::conversation_preview(&[with_block]),
+            "只取原文"
+        );
+    }
 }

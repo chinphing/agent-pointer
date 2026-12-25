@@ -6,7 +6,7 @@ import PanelHeader from '../settings/PanelHeader.vue'
 import PanelGlyph from '../settings/PanelGlyph.vue'
 import PanelSearch from '../settings/PanelSearch.vue'
 import PanelTabs from '../settings/PanelTabs.vue'
-import { useSkillsStore } from '../../stores/skills'
+import { skillMatchesAvailable, useSkillsStore } from '../../stores/skills'
 import { iconForAgentAvatar } from '../../lib/agentIcons'
 import { refreshOrgCatalog, skillOrgAvatarPath } from '../../lib/api'
 import { isTauriRuntime } from '../../lib/runtime'
@@ -56,7 +56,15 @@ const sourceFilters = computed(() =>
 )
 
 onMounted(async () => {
-  // 打开面板先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。
+  // 启动时 App.vue 已把本地技能与企业目录拉进内存：进面板直接复用，不再全量刷新。
+  if (skills.loaded) {
+    if (!skills.effective[currentAgentId.value]) {
+      await skills.loadEffectiveIds(currentAgentId.value)
+    }
+    return
+  }
+  // 还没走过启动加载（如单测直接挂载）：退回全量刷新。
+  // 先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。
   await refreshOrgCatalog().catch(() => {})
   await refreshSkills()
 })
@@ -117,12 +125,17 @@ async function refreshSkills() {
 /** 常规技能列表不包含专家插件自带的技能；那些技能在专家详情里展示。 */
 const visibleSkills = computed(() => skills.skills.filter(skill => !skill.pluginId))
 
+function skillLabel(skill: SkillDef): string {
+  return skill.displayName?.trim() || skill.name
+}
+
 const filtered = computed(() => {
   const keyword = q.value.trim().toLowerCase()
   return visibleSkills.value.filter(skill => {
     if (sourceFilter.value !== 'all' && skillSource(skill).kind !== sourceFilter.value) return false
     if (!keyword) return true
     return (
+      skillLabel(skill).toLowerCase().includes(keyword) ||
       skill.name.toLowerCase().includes(keyword) ||
       skill.description.toLowerCase().includes(keyword) ||
       skill.tags.join(' ').toLowerCase().includes(keyword)
@@ -139,9 +152,19 @@ const installedOrgCount = computed(
   () => visibleSkills.value.filter(s => skillSource(s).kind === 'org').length
 )
 
+/**
+ * 后端 `available` 可能短暂包含已落盘的技能（下载刚完成的那一帧）：
+ * 本地已有同一条目时不再渲染「可启用」卡片，避免同名卡片同时出现、随后网格重排。
+ */
+const visibleAvailable = computed(() =>
+  skills.available.filter(
+    item => !visibleSkills.value.some(skill => skillMatchesAvailable(skill, item))
+  )
+)
+
 /** 企业「可启用」（目录里还没下载）的技能只在「全部 / 企业」页签下渲染，计数与渲染保持一致。 */
 function sourceCount(id: string): number {
-  const availableCount = skills.available.length
+  const availableCount = visibleAvailable.value.length
   if (id === 'all') return visibleSkills.value.length + availableCount
   if (id === 'org') return installedOrgCount.value + availableCount
   return visibleSkills.value.filter(s => skillSource(s).kind === id).length
@@ -161,7 +184,7 @@ function toggleSkill(skill: SkillDef) {
 const filteredAvailable = computed(() => {
   if (sourceFilter.value !== 'all' && sourceFilter.value !== 'org') return []
   const keyword = q.value.trim().toLowerCase()
-  return skills.available.filter(item => {
+  return visibleAvailable.value.filter(item => {
     if (!keyword) return true
     return (
       item.name.toLowerCase().includes(keyword) ||
@@ -239,6 +262,86 @@ async function toggleAvailable(item: AvailableOrgSkill) {
   }
 }
 
+// ── 统一列表：已安装 + 可启用（企业目录），按「用户可见名称」稳定排序 ──
+
+interface SkillCard {
+  /** 稳定 key：`kind:id`，同名的排序兜底，也用作 v-for key。 */
+  key: string
+  kind: 'installed' | 'available'
+  id: string
+  /** 用户可见名称（已安装 = displayName/name；可启用 = 目录显示名/slug）。 */
+  label: string
+  description: string
+  descriptionTitle: string
+  enabled: boolean
+  /** 可启用项正在下载：switch 禁用并显示旋转指示。 */
+  busy: boolean
+  avatarSrc: string | null
+  skill?: SkillDef
+  item?: AvailableOrgSkill
+}
+
+/** 可见名称排序：自然序 + 忽略大小写/变音，中英文都按用户看到的名称排。 */
+const labelCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+
+function compareCards(a: SkillCard, b: SkillCard): number {
+  return labelCollator.compare(a.label, b.label) || a.key.localeCompare(b.key)
+}
+
+/**
+ * 已安装与可启用合并成一张列表：两边的排序键都是「可见名称」，
+ * 所以启用/下载完成后条目从可启用变成已安装，位置保持不变。
+ */
+const unifiedSkills = computed<SkillCard[]>(() => {
+  const cards: SkillCard[] = []
+  for (const skill of filtered.value) {
+    const label = skillLabel(skill)
+    cards.push({
+      key: `installed:${skill.id}`,
+      kind: 'installed',
+      id: skill.id,
+      label,
+      description: skill.description,
+      descriptionTitle: `${skillSource(skill).label} · ${skill.description}`,
+      enabled: skillEnabled(skill.id),
+      busy: false,
+      avatarSrc: skillAvatarSrc(skill.id, skill.avatar),
+      skill
+    })
+  }
+  for (const item of filteredAvailable.value) {
+    const label = item.name.trim() || item.slug
+    const description = item.description || item.slug
+    cards.push({
+      key: `available:${item.id}`,
+      kind: 'available',
+      id: item.id,
+      label,
+      description,
+      descriptionTitle: description,
+      enabled: availableEnabled(item),
+      busy: availableBusy(item),
+      avatarSrc: orgSkillAvatarSrc(item),
+      item
+    })
+  }
+  return cards.sort(compareCards)
+})
+
+/** 已安装卡片整卡可点（切换启用）；可启用卡片要下载安装包，只允许点 switch，避免误触。 */
+function onCardClick(card: SkillCard) {
+  if (card.kind !== 'installed') return
+  if (card.skill) toggleSkill(card.skill)
+}
+
+function onSwitchClick(card: SkillCard) {
+  if (card.kind === 'installed') {
+    if (card.skill) toggleSkill(card.skill)
+    return
+  }
+  if (card.item) void toggleAvailable(card.item)
+}
+
 async function onImportFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -248,7 +351,7 @@ async function onImportFile(event: Event) {
   importMessage.value = ''
   try {
     const result = await skills.importZip(file)
-    const names = result.imported.map(skill => skill.name).join('、')
+    const names = result.imported.map(skill => skillLabel(skill)).join('、')
     importMessage.value = result.imported.length
       ? t('skills.imported', { count: result.imported.length, names })
       : t('skills.importedNone')
@@ -316,100 +419,52 @@ async function onImportFile(event: Event) {
       </div>
     </div>
 
-    <!-- 企业目录里还没下载的技能：下载即启用（已下载的在下方列表里）。 -->
-    <div v-if="filteredAvailable.length" class="space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2">
-          <h3 class="text-[13px] font-medium text-muted">{{ t('skills.availableTitle') }}</h3>
-          <span class="rounded-md bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent tabular-nums">
-            {{ filteredAvailable.length }}
-          </span>
-          <span
-            v-if="installedOrgCount"
-            class="text-[11px] text-muted tabular-nums"
-          >
-            {{ t('skills.availableInstalled', { count: installedOrgCount }) }}
-          </span>
-        </div>
-        <p class="text-[12px] text-muted">{{ t('skills.availableHint') }}</p>
-      </div>
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-        <div
-          v-for="item in filteredAvailable"
-          :key="item.id"
-          :data-available-skill-card="item.id"
-          class="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:bg-hover/40"
-        >
-          <PanelGlyph :name="item.name" :seed="item.id" size="sm" :src="orgSkillAvatarSrc(item)" />
-          <div class="min-w-0 flex-1">
-            <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="item.name">
-              {{ item.name }}
-            </p>
-            <p
-              class="mt-0.5 truncate text-[11.5px] leading-4 text-muted"
-              :title="item.description || item.slug"
-            >
-              {{ item.description || item.slug }}
-            </p>
-          </div>
-          <button
-            type="button"
-            class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60"
-            :class="availableEnabled(item)
-              ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
-              : 'border-border bg-card text-foreground hover:bg-hover'"
-            :disabled="availableBusy(item)"
-            :aria-busy="availableBusy(item)"
-            @click="toggleAvailable(item)"
-          >
-            <Loader2 v-if="availableBusy(item)" class="h-3 w-3 animate-spin" aria-hidden="true" />
-            {{
-              availableBusy(item)
-                ? t('skills.downloading')
-                : availableEnabled(item)
-                  ? t('skills.enabled')
-                  : t('skills.download')
-            }}
-          </button>
-        </div>
-      </div>
-    </div>
-
     <div v-if="loading" class="py-12 text-center text-sm text-muted">{{ t('skills.refreshing') }}</div>
+    <!-- 已安装 + 企业目录可启用合并为一张列表：同一排序键（可见名称）、同一种滑块开关。 -->
     <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
       <div
-        v-for="skill in filtered"
-        :key="skill.id"
-        :data-skill-card="skill.id"
-        role="button"
-        tabindex="0"
-        class="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:bg-hover/40"
-        @click="toggleSkill(skill)"
-        @keydown.enter.prevent="toggleSkill(skill)"
+        v-for="card in unifiedSkills"
+        :key="card.key"
+        :data-skill-card="card.kind === 'installed' ? card.id : undefined"
+        :data-available-skill-card="card.kind === 'available' ? card.id : undefined"
+        :role="card.kind === 'installed' ? 'button' : undefined"
+        :tabindex="card.kind === 'installed' ? 0 : undefined"
+        class="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:bg-hover/40"
+        :class="card.kind === 'installed' ? 'cursor-pointer' : ''"
+        @click="onCardClick(card)"
+        @keydown.enter.prevent="onCardClick(card)"
       >
-        <PanelGlyph :name="skill.name" :seed="skill.id" size="sm" :src="skillAvatarSrc(skill.id, skill.avatar)" />
+        <PanelGlyph :name="card.label" :seed="card.id" size="sm" :src="card.avatarSrc" />
         <div class="min-w-0 flex-1">
-          <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="skill.name">{{ skill.name }}</p>
-          <p class="mt-0.5 truncate text-[11.5px] leading-4 text-muted" :title="`${skillSource(skill).label} · ${skill.description}`">
-            {{ skill.description }}
+          <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="card.label">{{ card.label }}</p>
+          <p class="mt-0.5 truncate text-[11.5px] leading-4 text-muted" :title="card.descriptionTitle">
+            {{ card.description }}
           </p>
         </div>
         <button
           type="button"
           role="switch"
           class="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-          :class="skillEnabled(skill.id) ? 'bg-[#1677FF]' : 'bg-[#E5E5EA]'"
-          :aria-checked="skillEnabled(skill.id)"
-          :aria-label="skill.name"
-          @click.stop="toggleSkill(skill)"
+          :class="card.enabled ? 'bg-[#1677FF]' : 'bg-[#E5E5EA]'"
+          :aria-checked="card.enabled"
+          :aria-busy="card.busy ? 'true' : undefined"
+          :aria-label="card.label"
+          :disabled="card.busy"
+          @click.stop="onSwitchClick(card)"
         >
+          <Loader2
+            v-if="card.busy"
+            class="absolute inset-0 m-auto h-3 w-3 animate-spin text-white"
+            aria-hidden="true"
+          />
           <span
+            v-else
             class="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform"
-            :class="skillEnabled(skill.id) ? 'translate-x-[18px]' : 'translate-x-[2px]'"
+            :class="card.enabled ? 'translate-x-[18px]' : 'translate-x-[2px]'"
           />
         </button>
       </div>
-      <div v-if="!filtered.length" class="py-12 text-center text-sm text-muted lg:col-span-3">
+      <div v-if="!unifiedSkills.length" class="py-12 text-center text-sm text-muted lg:col-span-3">
         {{ t('skills.noMatch') }}
       </div>
     </div>

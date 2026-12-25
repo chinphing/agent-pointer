@@ -227,7 +227,7 @@ export function summonSkillsFromCatalog(
     .filter(skill => !skill.pluginId)
     .map(skill => ({
       id: skill.id,
-      name: skill.name || skill.id,
+      name: skill.displayName?.trim() || skill.name || skill.id,
       description: skill.description,
       tags: skill.tags,
       ...(skill.avatar ? { avatar: skill.avatar } : {})

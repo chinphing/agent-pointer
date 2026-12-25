@@ -33,7 +33,7 @@ use pointer_core::{
     plugins::manifest::McpServerDecl,
     plugins::registry::PluginView,
     provider::OpenAIProvider,
-    skills::org_sync::AvailableOrgSkill,
+    skills::org_sync::{AvailableOrgSkill, OrgSkillInstallStatus},
     storage,
     workspace_read::WorkspaceMediaBody,
 };
@@ -1024,6 +1024,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
         .route("/api/skills/available", get(list_available_skills))
+        .route("/api/skills/install-status", post(org_skill_install_status))
         .route(
             "/api/skills/available/:slug/avatar",
             get(skill_org_avatar),
@@ -1603,6 +1604,30 @@ async fn list_available_skills(
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(skills))
+}
+
+#[derive(serde::Deserialize)]
+struct OrgSkillInstallStatusBody {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+/// 按需查询若干平台技能键是否已落盘（下载轮询用）。
+///
+/// 只读内存注册表：不触发全量重扫，下载线程落盘后已自行 `reload_meta`。
+async fn org_skill_install_status(
+    State(state): State<ServerState>,
+    Json(body): Json<OrgSkillInstallStatusBody>,
+) -> Result<Json<Vec<OrgSkillInstallStatus>>, ApiError> {
+    require_platform_access(&state)?;
+    let core = state.core.clone();
+    let keys = body.keys;
+    let statuses = spawn_blocking_web(&state, move || {
+        core.org_skill_install_status_for_ui(&keys)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(statuses))
 }
 
 /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。

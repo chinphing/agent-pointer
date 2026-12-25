@@ -21,6 +21,14 @@ const ORG_SKILLS_CACHE_DIR: &str = "org-skills";
 #[derive(Debug, Deserialize)]
 struct SkillManifest {
     name: String,
+    /// 平台技能包可选的中文展示名（`display_name` / `displayName` / `display-name`）。
+    #[serde(
+        default,
+        rename = "display_name",
+        alias = "displayName",
+        alias = "display-name"
+    )]
+    display_name: String,
     description: String,
     #[serde(default)]
     license: Option<String>,
@@ -1163,6 +1171,7 @@ fn manifest_to_skill(
     Ok(SkillDef {
         id,
         name: manifest.name,
+        display_name: manifest.display_name.trim().to_string(),
         description: manifest.description.clone(),
         tags: merge_tags(&manifest.tags, &manifest.metadata),
         // Catalog metadata only: body and resource paths load on demand via skill_read.

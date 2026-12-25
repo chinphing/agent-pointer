@@ -3,9 +3,9 @@ import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
 
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { parseMarkdown } from '../../../lib/markdownConfig'
-import { ChevronDown, ChevronUp, Clock, Download, Flag, User } from 'lucide-vue-next'
+import { Clock, Download, Flag, User } from 'lucide-vue-next'
 import type { ChatMessage } from '../../../types/chat'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
 import ChatAttachmentActions from './ChatAttachmentActions.vue'
@@ -13,7 +13,12 @@ import ChatAudioPlayer from './ChatAudioPlayer.vue'
 import ChatAudioTranscript from './ChatAudioTranscript.vue'
 import ZoomableImage from './ZoomableImage.vue'
 import AttachmentFileIcon from '../AttachmentFileIcon.vue'
-import { cronPromptParts, userMessageDisplayContent } from '../../../lib/messageNormalizer'
+import SummonChip from '../SummonChip.vue'
+import {
+  cronPromptParts,
+  splitSkillInjections,
+  userMessageDisplayContent
+} from '../../../lib/messageNormalizer'
 import MessageFooterActions from './MessageFooterActions.vue'
 import { useMarkdownCodeCopy } from '../../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../../composables/useMarkdownCharts'
@@ -31,10 +36,48 @@ import { useAttachmentActions } from '../../../lib/attachmentActions'
 import { isConversationNavUserMessage } from '../../../lib/conversationNav'
 import { useChatStore } from '../../../stores/chat'
 import { useMessageMilestoneStore } from '../../../stores/messageMilestones'
+import { useSkillsStore } from '../../../stores/skills'
 
 const props = defineProps<{ message: ChatMessage }>()
 const chat = useChatStore()
 const milestones = useMessageMilestoneStore()
+const skillsStore = useSkillsStore()
+
+/**
+ * 引用的技能 chip：合并 `uiBindings.skillIds`（发送时记录）与消息末尾的
+ * `<skill>` 注入块（历史消息 / 后端注入后也有正文块），展示中文名并去重。
+ */
+const skillRefs = computed(() => {
+  const out: { id: string; name: string }[] = []
+  const seenIds = new Set<string>()
+  const seenNames = new Set<string>()
+  const displayNameOf = (id: string, fallback: string): string => {
+    const local = skillsStore.skills.find(
+      skill => skill.id === id || skill.name === fallback || skill.displayName === fallback
+    )
+    const available = skillsStore.available.find(
+      skill => skill.id === id || skill.slug === id || skill.name === fallback
+    )
+    return local?.displayName?.trim() || local?.name || available?.name || fallback || id
+  }
+  const push = (id: string, fallback: string) => {
+    const key = id.trim()
+    if (!key || seenIds.has(key)) return
+    const name = displayNameOf(key, fallback)
+    if (seenNames.has(name)) return
+    seenIds.add(key)
+    seenNames.add(name)
+    out.push({ id: key, name })
+  }
+  for (const id of props.message.uiBindings?.skillIds ?? []) push(id, id)
+  for (const skill of splitSkillInjections(props.message.content).skills) {
+    const local = skillsStore.skills.find(
+      item => item.name === skill.name || item.displayName === skill.name || item.id === skill.name
+    )
+    push(local?.id ?? skill.name, skill.name)
+  }
+  return out
+})
 
 const canMarkMilestone = computed(() => isConversationNavUserMessage(props.message))
 const milestoneOn = computed(() => {
@@ -58,18 +101,8 @@ const bodyRef = ref<HTMLElement | null>(null)
 
 const displayContent = computed(() => userMessageDisplayContent(props.message))
 
-/** 定时任务消息：固定提示词折叠成 chip，任务自己的提示词仍走正文。 */
+/** 定时任务消息：固定提示词折叠成只读 chip，任务自己的提示词仍走正文。 */
 const cronParts = computed(() => cronPromptParts(props.message))
-const fixedPromptOpen = ref(false)
-watch(
-  () => props.message.id,
-  () => {
-    fixedPromptOpen.value = false
-  }
-)
-function toggleFixedPrompt() {
-  fixedPromptOpen.value = !fixedPromptOpen.value
-}
 
 const html = computed(() => parseMarkdown(displayContent.value))
 
@@ -279,21 +312,34 @@ function inlineActionsFor(att: RenderableAttachment) {
       </div>
 
       <div
-        v-if="displayContent || cronParts"
+        v-if="skillRefs.length || cronParts || displayContent"
         class="message-user-stamp w-fit max-w-full"
       >
         <div
           class="message-user-bubble w-fit max-w-full rounded-2xl panel-elevated break-words text-foreground"
         >
+          <!-- 引用的技能 chip：与输入框 chip 一致，只读展示在气泡内正文上方。 -->
+          <div
+            v-if="skillRefs.length"
+            class="skill-ref-chips flex max-w-full flex-wrap items-center gap-1.5"
+            :class="displayContent || cronParts ? 'mb-1.5' : ''"
+          >
+            <SummonChip
+              v-for="ref in skillRefs"
+              :key="ref.id"
+              kind="skill"
+              :label="ref.name"
+              :title="ref.name"
+              readonly
+            />
+          </div>
+          <!-- 定时任务固定提示词：只读 chip，不再展开。 -->
           <div
             v-if="cronParts"
             class="flex flex-col items-end gap-2"
           >
-            <button
-              type="button"
-              class="cron-fixed-prompt-chip inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2 py-1 text-xs text-foreground cursor-pointer"
-              :aria-expanded="fixedPromptOpen"
-              @click="toggleFixedPrompt"
+            <span
+              class="cron-fixed-prompt-chip inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2 py-1 text-xs text-foreground"
             >
               <span
                 class="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] bg-muted text-muted"
@@ -301,19 +347,7 @@ function inlineActionsFor(att: RenderableAttachment) {
                 <Clock class="h-3 w-3" />
               </span>
               <span class="min-w-0 truncate">{{ t('chat.cronFixedPrompt') }}</span>
-              <ChevronUp
-                v-if="fixedPromptOpen"
-                class="h-3.5 w-3.5 shrink-0 text-muted"
-              />
-              <ChevronDown
-                v-else
-                class="h-3.5 w-3.5 shrink-0 text-muted"
-              />
-            </button>
-            <div
-              v-if="fixedPromptOpen"
-              class="cron-fixed-prompt-body max-w-full whitespace-pre-wrap break-words text-xs text-muted"
-            >{{ cronParts.fixedPrompt }}</div>
+            </span>
           </div>
           <div
             v-if="displayContent"

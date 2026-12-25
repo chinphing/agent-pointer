@@ -41,6 +41,7 @@ type SkillsUpdated = Extract<StreamEvent, { kind: 'skills_updated' }>
 type ImSessionForked = Extract<StreamEvent, { kind: 'im_session_forked' }>
 type ImSessionAgentChanged = Extract<StreamEvent, { kind: 'im_session_agent_changed' }>
 type UserMessageAttachmentsUpdated = Extract<StreamEvent, { kind: 'user_message_attachments_updated' }>
+type UserMessageContentUpdated = Extract<StreamEvent, { kind: 'user_message_content_updated' }>
 type InjectedUserMessage = Extract<StreamEvent, { kind: 'injected_user_message' }>
 type InjectedAssistantMessage = Extract<StreamEvent, { kind: 'injected_assistant_message' }>
 type InjectedAssistantMessageUpdate = Extract<StreamEvent, { kind: 'injected_assistant_message_update' }>
@@ -157,6 +158,22 @@ export function handleUserMessageAttachmentsUpdated(
   msg.attachments = e.attachments
   if (e.content !== undefined) msg.content = e.content
   conv.updatedAt = Date.now()
+}
+
+/**
+ * 用户消息正文更新（本轮注入 `<skill>` 块 / 写入 bubbleText）。
+ * 只更新已有消息的 content / uiBindings，不触发 IM dedupe、标题或列表副作用。
+ */
+export function handleUserMessageContentUpdated(
+  ctx: StreamHandlerContext,
+  e: UserMessageContentUpdated
+) {
+  const conv = ctx.conversations.value.find(c => c.id === e.conversationId)
+  if (!conv) return
+  const msg = conv.messages.find(m => m.id === e.messageId)
+  if (!msg) return
+  msg.content = e.content
+  if (e.uiBindings !== undefined) msg.uiBindings = e.uiBindings
 }
 
 export function handleInjectedUserMessage(ctx: StreamHandlerContext, e: InjectedUserMessage) {

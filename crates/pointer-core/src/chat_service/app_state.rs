@@ -750,12 +750,14 @@ pub struct TurnSummons {
     pub agents: Arc<crate::agents::AgentRegistry>,
     /// 专家插件只有一个可用 worker agent 时，本回合 lead 用它（覆盖 request/global lead）。
     pub lead_agent_id: Option<String>,
-    /// 写入本回合 lead 的 `On` 开关的技能（专家插件技能 + 会话选中技能）。
+    /// 写入本回合 lead 的 `On` 开关的技能（仅专家插件自带技能，进技能索引）。
     pub skill_ids: Vec<String>,
+    /// 用户本回合显式引用的技能（chip / `/技能`），只注入正文 + 启用工具，不进技能索引。
+    pub explicit_skill_ids: Vec<String>,
 }
 
 impl TurnSummons {
-    /// 把召唤技能写成 lead 的 `On` 开关，交给 `build_plan` 解析并注入提示词。
+    /// 把专家插件技能写成 lead 的 `On` 开关，交给 `build_plan` 解析并注入技能索引。
     pub fn apply_skill_toggles(
         &self,
         agent_skill_state: &mut crate::models::AgentSkillState,
@@ -1115,13 +1117,31 @@ impl AppState {
         self.session_summons.lock().remove(cid);
     }
 
+    /// 取出并清空会话里选中的技能引用（一次性消费，下一轮不再携带）。
+    /// 专家选择仍保留为会话级状态。
+    fn take_session_skill_ids(&self, conversation_id: &str) -> Vec<String> {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return Vec::new();
+        }
+        let mut g = self.session_summons.lock();
+        let Some(entry) = g.get_mut(cid) else {
+            return Vec::new();
+        };
+        let skill_ids = std::mem::take(&mut entry.skill_ids);
+        if entry.expert_id.is_none() && entry.skill_ids.is_empty() {
+            g.remove(cid);
+        }
+        skill_ids
+    }
+
     /// 按会话召唤构造**本回合专用**的 skills / agents 注册表。
     ///
     /// - 没有召唤专家 → 原样返回基表，并清掉该会话的 skill overlay；
     /// - 命中专家插件 → fork 基表后只加载该插件的 skills / agents（不改全局注册表、
     ///   不改插件启用状态），并把该快照登记为会话 overlay 供 `skill_read` 读取。
     /// - 插件只有一个可用 worker agent 时，把它作为本回合 lead。
-    /// - 注入技能 = 插件技能 + 会话选中的 `skill_ids`。
+    /// - 注入技能 = 插件技能 + 本回合引用的 `skill_ids`（取出即清，下一轮恢复默认）。
     pub fn apply_session_summons(
         &self,
         conversation_id: &str,
@@ -1130,13 +1150,15 @@ impl AppState {
         env: &Arc<dyn crate::env::Environment>,
     ) -> TurnSummons {
         let summons = self.session_summons(conversation_id);
+        let turn_skill_ids = self.take_session_skill_ids(conversation_id);
         let fallback = |skills: Arc<SkillRegistry>, agents: Arc<crate::agents::AgentRegistry>| {
             self.skill_store.clear_conversation_overlay(conversation_id);
             TurnSummons {
                 skills,
                 agents,
                 lead_agent_id: None,
-                skill_ids: summons.skill_ids.clone(),
+                skill_ids: Vec::new(),
+                explicit_skill_ids: turn_skill_ids.clone(),
             }
         };
         let Some(expert_id) = summons.expert_id.clone() else {
@@ -1177,11 +1199,9 @@ impl AppState {
         } else {
             None
         };
-        for id in &summons.skill_ids {
-            if !skill_ids.iter().any(|existing| existing == id) {
-                skill_ids.push(id.clone());
-            }
-        }
+        // 用户显式引用的技能不进 `skill_ids`（不写 lead 的 On 开关、不进技能索引），
+        // 由本回合的 `<skill>` 正文注入 + 工具启用路径处理。
+        skill_ids.retain(|id| !turn_skill_ids.iter().any(|explicit| explicit == id));
         self.skill_store
             .set_conversation_overlay(conversation_id, skills.clone());
         TurnSummons {
@@ -1189,6 +1209,7 @@ impl AppState {
             agents,
             lead_agent_id,
             skill_ids,
+            explicit_skill_ids: turn_skill_ids,
         }
     }
 
@@ -3259,6 +3280,48 @@ impl AppState {
         ))
     }
 
+    /// 按需查询若干平台技能键是否已落盘（下载轮询用）。
+    ///
+    /// **只读内存注册表**：不调 `scan_skills_for_ui` / `reload_meta`——后台下载线程
+    /// 落盘后已经 `reload_meta`，轮询方没必要每 1.5s 触发一次全量扫描。
+    /// 键按 `resolve_id` 归一（canonical id / 包目录 slug / 目录显示名），找不到即
+    /// `installed = false`。重复键按首次出现去重，保持输入顺序。
+    pub fn org_skill_install_status_for_ui(
+        &self,
+        keys: &[String],
+    ) -> anyhow::Result<Vec<crate::skills::org_sync::OrgSkillInstallStatus>> {
+        let uid = self.settings_scope_uid()?;
+        let reg = self.skills_for(&uid);
+        let sandbox = Self::deployment_is_sandbox_tier(&uid);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() || !seen.insert(key.to_string()) {
+                continue;
+            }
+            let skill = reg.resolve_id(key).and_then(|cid| reg.get(&cid)).map(|mut skill| {
+                // 与 `scan_skills_for_ui` 同一口径：沙箱档位把 source 映射成 guest 路径。
+                if sandbox {
+                    if let Some(src) = skill.source.as_deref() {
+                        if let Some(guest) =
+                            crate::workspace_resolve::map_host_skill_path_to_guest(&uid, src)
+                        {
+                            skill.source = Some(guest);
+                        }
+                    }
+                }
+                skill
+            });
+            out.push(crate::skills::org_sync::OrgSkillInstallStatus {
+                key: key.to_string(),
+                installed: skill.is_some(),
+                skill,
+            });
+        }
+        Ok(out)
+    }
+
     /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
     ///
     /// 后台不再按周期轮询；应用启动与打开面板时各调一次即可让「可启用」
@@ -4967,6 +5030,28 @@ mod active_main_task_board_tests {
         assert!(state.session_summons("conv-1").is_empty());
     }
 
+    /// 技能引用是一次性的：回合开始取出后清空，专家选择保留。
+    #[test]
+    fn session_summons_skill_ids_are_consumed_once() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        state.set_session_summons(
+            "conv-once",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some("workbuddy.demo".into()),
+                skill_ids: vec!["teaching-design-toolkit".into()],
+            },
+        );
+        assert_eq!(
+            state.take_session_skill_ids("conv-once"),
+            vec!["teaching-design-toolkit".to_string()]
+        );
+        let left = state.session_summons("conv-once");
+        assert!(left.skill_ids.is_empty(), "技能引用应只消费一次");
+        assert_eq!(left.expert_id.as_deref(), Some("workbuddy.demo"));
+        assert!(state.take_session_skill_ids("conv-once").is_empty());
+    }
+
     /// 会话召唤专家插件：skills/agents 只进本回合 fork 出来的注册表，全局基表
     /// 和插件启用状态不变；`skill_read` 的会话 overlay 只在被召唤的会话可见。
     #[test]
@@ -5008,7 +5093,15 @@ mod active_main_task_board_tests {
         let expert_agent = applied.agents.get("demo-agent").expect("expert agent loaded");
         assert_eq!(expert_agent.def().plugin_id.as_deref(), Some(plugin_id));
         assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
-        assert!(applied.skill_ids.contains(&"extra-skill".to_string()));
+        // 用户显式引用的技能只进 explicit_skill_ids（注入正文 + 启用工具），不进技能索引开关。
+        assert!(
+            !applied.skill_ids.contains(&"extra-skill".to_string()),
+            "explicit skill 不应写进 skill_ids: {:?}",
+            applied.skill_ids
+        );
+        assert!(applied
+            .explicit_skill_ids
+            .contains(&"extra-skill".to_string()));
 
         // 全局基表未被污染，插件也没有被自动启用。
         assert!(base_skills.get("demo-skill").is_none());
@@ -7279,6 +7372,64 @@ mod skills_ui_bind_tests {
             .available_org_skills_for_ui()
             .expect("available org skills list");
         assert!(listed.is_empty(), "expected empty, got {listed:?}");
+    }
+
+    #[test]
+    fn org_skill_install_status_resolves_slug_display_name_and_canonical_id() {
+        let _guard = isolate_app_data_dir();
+        let uid = "install-status-user";
+        let state = desktop_state(uid);
+        // 目录缓存：slug `travel` 的显示名是「Travel 差旅」。
+        let cache = crate::skills::external::org_skills_cache_dir().expect("org cache");
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            r#"{"skills":[{"slug":"travel","name":"Travel 差旅","version":"1.0.0","hash":"h1","url":"/x"}]}"#,
+        )
+        .expect("write catalog");
+        // 只注册进内存注册表（source 目录并不存在）：若实现偷偷全量重扫，这条会被扫掉。
+        state.skills_for(uid).register(crate::models::SkillDef {
+            id: "travel-canonical".into(),
+            name: "travel".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: String::new(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some("/nonexistent/org-skills/travel".into()),
+            provenance: "org".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+            ..Default::default()
+        });
+
+        let statuses = state
+            .org_skill_install_status_for_ui(&[
+                "travel".into(),
+                "Travel 差旅".into(),
+                "travel-canonical".into(),
+                "missing".into(),
+                "travel".into(),
+                "  ".into(),
+            ])
+            .expect("install status");
+
+        // 重复键去重、空键忽略，顺序按首次出现。
+        assert_eq!(
+            statuses.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+            vec!["travel", "Travel 差旅", "travel-canonical", "missing"]
+        );
+        for status in &statuses[..3] {
+            assert!(status.installed, "expected installed: {status:?}");
+            assert_eq!(
+                status.skill.as_ref().map(|s| s.id.as_str()),
+                Some("travel-canonical")
+            );
+        }
+        assert!(!statuses[3].installed);
+        assert!(statuses[3].skill.is_none());
     }
 
     /// 临时把进程档位切成沙箱档位（`headless` 等价 Docker 现场），`Drop` 时恢复。

@@ -29,6 +29,10 @@ vi.mock('../../../stores/chat', () => ({
   useChatStore: () => hoisted.chatState
 }))
 
+vi.mock('../../../stores/skills', () => ({
+  useSkillsStore: () => ({ skills: [], available: [] })
+}))
+
 vi.mock('../../../stores/messageMilestones', () => ({
   useMessageMilestoneStore: () => ({
     isMilestone: () => false,

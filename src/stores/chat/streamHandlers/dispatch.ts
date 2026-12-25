@@ -33,6 +33,7 @@ import {
   handleToolRoundsExhausted,
   handleUiToast,
   handleUserMessageAttachmentsUpdated,
+  handleUserMessageContentUpdated,
   handleWorkspaceUpdated
 } from './sessionHandlers'
 import { handleRunStatus } from './statusHandlers'
@@ -147,6 +148,9 @@ export function dispatchStreamEvent(ctx: StreamHandlerContext, e: StreamEvent): 
       break
     case 'user_message_attachments_updated':
       handleUserMessageAttachmentsUpdated(ctx, e)
+      break
+    case 'user_message_content_updated':
+      handleUserMessageContentUpdated(ctx, e)
       break
     case 'injected_user_message':
       handleInjectedUserMessage(ctx, e)

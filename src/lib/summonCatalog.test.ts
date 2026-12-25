@@ -251,6 +251,16 @@ describe('catalog mapping', () => {
     ])
   })
 
+  it('prefers displayName over slug name for local platform skills', () => {
+    const mapped = summonSkillsFromCatalog([
+      skill({ id: 'teaching-design-toolkit', name: 'teaching-design-toolkit', displayName: '备课教案与教学设计' })
+    ])
+    expect(mapped[0]).toMatchObject({
+      id: 'teaching-design-toolkit',
+      name: '备课教案与教学设计'
+    })
+  })
+
   it('lists expert plugins regardless of isEnabled', () => {
     const mapped = summonExpertsFromPlugins([
       plugin({ pluginId: 'e1', name: 'Expert One', isExpert: true, isEnabled: false }),

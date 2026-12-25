@@ -351,6 +351,20 @@ pub enum StreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
     },
+    /// 用户消息正文更新（本轮注入 `<skill>` 块 / 写入气泡展示原文）。
+    UserMessageContentUpdated {
+        #[serde(rename = "conversationId")]
+        conversation_id: String,
+        #[serde(rename = "messageId")]
+        message_id: String,
+        content: String,
+        #[serde(
+            default,
+            rename = "uiBindings",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ui_bindings: Option<super::message::MessageUiBindings>,
+    },
     /// IM `/new` or idle reset created a new desktop sidebar row for the same IM thread.
     ImSessionForked {
         #[serde(rename = "conversationId")]
@@ -616,6 +630,9 @@ impl StreamEvent {
                 conversation_id, ..
             }
             | Self::UserMessageAttachmentsUpdated {
+                conversation_id, ..
+            }
+            | Self::UserMessageContentUpdated {
                 conversation_id, ..
             }
             | Self::ImSessionForked {

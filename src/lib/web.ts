@@ -585,6 +585,16 @@ export async function listAvailableOrgSkills(): Promise<
   return await request<import('../types/chat').AvailableOrgSkill[]>('/api/skills/available')
 }
 
+/** 按需查询若干平台技能键是否已落盘（下载轮询用；只读内存注册表，不重扫）。 */
+export async function getOrgSkillInstallStatus(
+  keys: string[]
+): Promise<import('../types/chat').OrgSkillInstallStatus[]> {
+  return await request<import('../types/chat').OrgSkillInstallStatus[]>(
+    '/api/skills/install-status',
+    { method: 'POST', body: JSON.stringify({ keys }) }
+  )
+}
+
 /** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
 export async function refreshOrgCatalog(): Promise<void> {
   // 204 No Content → request() 返回 undefined。

@@ -9,6 +9,8 @@ const props = defineProps<{
   label: string
   title?: string
   avatarSrc?: string | null
+  /** 只读展示（消息气泡里的技能 chip）：无删除按钮、无点击行为。 */
+  readonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -63,8 +65,24 @@ const skillStyle = computed(() => skillAvatarStyle(props.label, isDark.value))
   <div
     class="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2 py-1 text-xs text-foreground"
   >
+    <span
+      v-if="kind === 'expert' && readonly"
+      class="inline-flex min-w-0 items-center gap-1.5"
+      :title="displayTitle"
+    >
+      <img
+        v-if="showExpertAvatar"
+        :src="avatarSrc!"
+        alt=""
+        class="h-3.5 w-3.5 shrink-0 rounded-full object-cover"
+        draggable="false"
+        @error="avatarBroken = true"
+      />
+      <Sparkles v-else class="h-3.5 w-3.5 shrink-0 text-muted" />
+      <span class="min-w-0 truncate">{{ label }}</span>
+    </span>
     <button
-      v-if="kind === 'expert'"
+      v-else-if="kind === 'expert'"
       type="button"
       data-composer-add-root
       class="inline-flex min-w-0 items-center gap-1.5 text-left cursor-pointer hover:text-foreground"
@@ -96,6 +114,7 @@ const skillStyle = computed(() => skillAvatarStyle(props.label, isDark.value))
       <span class="min-w-0 truncate">{{ label }}</span>
     </span>
     <button
+      v-if="!readonly"
       type="button"
       class="shrink-0 rounded p-0.5 text-muted hover:bg-muted hover:text-foreground cursor-pointer"
       :aria-label="t('chat.addMenuRemove')"

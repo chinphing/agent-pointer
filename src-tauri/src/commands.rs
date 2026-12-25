@@ -823,6 +823,18 @@ pub fn list_available_org_skills(
         .map_err(|e| e.to_string())
 }
 
+/// 按需查询若干平台技能键是否已落盘（下载轮询用；只读内存注册表，不重扫）。
+#[tauri::command]
+pub fn org_skill_install_status(
+    state: State<'_, Arc<AppState>>,
+    keys: Vec<String>,
+) -> Result<Vec<pointer_core::skills::org_sync::OrgSkillInstallStatus>, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    state
+        .org_skill_install_status_for_ui(&keys)
+        .map_err(|e| e.to_string())
+}
+
 /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
 ///
 /// 后台不再按周期轮询；打开设置面板时调它把「可启用」列表刷到最新。

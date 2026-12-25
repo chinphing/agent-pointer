@@ -25,6 +25,9 @@ const apiState = vi.hoisted(() => ({
   refreshOrgCatalog: vi.fn(async () => undefined),
   importSkillZip: vi.fn(),
   listAvailableOrgSkills: vi.fn(async (): Promise<AvailableOrgSkill[]> => []),
+  getOrgSkillInstallStatus: vi.fn(async (keys: string[]) =>
+    keys.map(key => ({ key, installed: false }))
+  ),
   skillOrgAvatarPath: vi.fn(async () => null),
   getEffectiveSkillIds: vi.fn(async (agentId: string) => {
     return (
@@ -47,6 +50,7 @@ vi.mock('../../composables/useAgentUi', () => ({
 }))
 
 import SkillsPanel from './SkillsPanel.vue'
+import { useSkillsStore } from '../../stores/skills'
 
 const mountedApps: Array<ReturnType<typeof createApp>> = []
 
@@ -85,6 +89,36 @@ function mountPanel(): HTMLElement {
   mountedApps.push(app)
   app.mount(host)
   return host
+}
+
+/** 同时拿到 pinia store，用来模拟「可启用 → 已安装」的状态迁移。 */
+function mountPanelWithStore(): { host: HTMLElement; store: ReturnType<typeof useSkillsStore> } {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const pinia = createPinia()
+  const app = createApp(SkillsPanel)
+  app.use(pinia)
+  app.use(i18n)
+  mountedApps.push(app)
+  app.mount(host)
+  return { host, store: useSkillsStore(pinia) }
+}
+
+/** 先按启动链路把技能加载进内存，再挂载面板（模拟已加载后的首次进入）。 */
+async function mountPanelPreloaded(
+  prepare: (store: ReturnType<typeof useSkillsStore>) => Promise<void>
+): Promise<{ host: HTMLElement; store: ReturnType<typeof useSkillsStore> }> {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const pinia = createPinia()
+  const store = useSkillsStore(pinia)
+  await prepare(store)
+  const app = createApp(SkillsPanel)
+  app.use(pinia)
+  app.use(i18n)
+  mountedApps.push(app)
+  app.mount(host)
+  return { host, store }
 }
 
 async function settle() {
@@ -174,7 +208,39 @@ describe('SkillsPanel 统一有效启用列表', () => {
   })
 })
 
-describe('SkillsPanel 打开时刷新企业目录元数据', () => {
+describe('SkillsPanel 进入时复用内存技能列表', () => {
+  it('store 已加载过：直接复用内存列表，不刷新目录也不重扫', async () => {
+    const { host, store } = await mountPanelPreloaded(async s => {
+      await s.load()
+      await s.loadEffectiveIds('general')
+    })
+    await settle()
+
+    expect(store.loaded).toBe(true)
+    expect(apiState.refreshOrgCatalog).not.toHaveBeenCalled()
+    expect(apiState.reloadSkillMeta).not.toHaveBeenCalled()
+    // 只来自启动时的 store.load()，挂载不再触发全量拉取。
+    expect(apiState.listSkills).toHaveBeenCalledTimes(1)
+    expect(apiState.getEffectiveSkillIds).toHaveBeenCalledTimes(1)
+    expect(skillRow(host)).toBeTruthy()
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('已加载但当前 agent 没有 effective：只补拉 effective，不重扫', async () => {
+    const { host } = await mountPanelPreloaded(async s => {
+      await s.load()
+    })
+    await settle()
+
+    expect(apiState.refreshOrgCatalog).not.toHaveBeenCalled()
+    expect(apiState.reloadSkillMeta).not.toHaveBeenCalled()
+    expect(apiState.listSkills).toHaveBeenCalledTimes(1)
+    expect(apiState.getEffectiveSkillIds).toHaveBeenCalledWith('general')
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
+  })
+})
+
+describe('SkillsPanel 未加载过技能时的兜底刷新（loaded=false）', () => {
   it('挂载时先刷新企业目录元数据，再拉本地技能列表', async () => {
     const host = mountPanel()
     await settle()
@@ -254,10 +320,10 @@ describe('SkillsPanel 来源页签计数', () => {
     expect(tabCount(host, '用户')).toBe('0')
     expect(tabCount(host, '系统')).toBe('0')
     expect(tabCount(host, '外部')).toBe('0')
-    // 企业页签 = 已安装 1 + 可启用 2；分区标题标明「可启用」并单独给出已启用数。
-    expect(host.textContent ?? '').toContain('企业提供 · 可启用')
-    expect(host.textContent ?? '').toContain('已启用 1')
-    expect(host.textContent ?? '').toContain('出现在下方列表')
+    // 企业页签 = 已安装 1 + 可启用 2；两类卡片合并进同一个列表，不再有独立分区标题/说明。
+    expect(host.textContent ?? '').not.toContain('企业提供 · 可启用')
+    expect(host.textContent ?? '').not.toContain('出现在下方列表')
+    expect(skillRow(host)?.parentElement?.querySelector('[data-available-skill-card]')).toBeTruthy()
   })
 
   it('企业可启用技能卡片不显示安装包体积', async () => {
@@ -286,7 +352,7 @@ describe('SkillsPanel 头像显示', () => {
 
     const img = skillRow(host)?.querySelector('img')
     expect(img?.getAttribute('src')).toBe('/api/skills/travel/avatar')
-    expect(sfc).toContain(':src="skillAvatarSrc(skill.id, skill.avatar)"')
+    expect(sfc).toContain('avatarSrc: skillAvatarSrc(skill.id, skill.avatar)')
   })
 
   it('没有头像的技能仍显示首字占位', async () => {
@@ -296,6 +362,8 @@ describe('SkillsPanel 头像显示', () => {
   })
 
   it('企业「可启用」技能按 avatarUrl 走市场头像机制，无头像不发请求', async () => {
+    // 本地没有同名技能（否则按去重规则可启用卡片会被跳过）。
+    apiState.skills = []
     apiState.listAvailableOrgSkills.mockResolvedValue([
       {
         id: 'org:travel',
@@ -332,6 +400,161 @@ describe('SkillsPanel 头像显示', () => {
     expect(sfc).toContain("if ((item.avatarUrl ?? '').trim()) out.add(item.slug)")
     expect(sfc).toContain('skillOrgAvatarPath(slug)')
     expect(sfc).toContain('orgAvatars.value = { ...orgAvatars.value, [slug]: path }')
-    expect(sfc).toContain(':src="orgSkillAvatarSrc(item)"')
+    expect(sfc).toContain('avatarSrc: orgSkillAvatarSrc(item)')
+  })
+})
+
+describe('SkillsPanel 统一滑块开关与稳定排序', () => {
+  const sfc = readFileSync('src/components/skills/SkillsPanel.vue', 'utf8')
+
+  function availableItem(slug: string, name: string): AvailableOrgSkill {
+    return {
+      id: `org:${slug}`,
+      slug,
+      name,
+      description: `${name} 描述`,
+      library: 'org',
+      version: '1.0.0',
+      sizeBytes: 2048,
+      enabled: false,
+      avatarUrl: ''
+    }
+  }
+
+  function installedSkill(id: string, displayName: string): SkillDef {
+    return { ...orgSkill(), id, name: id, displayName }
+  }
+
+  function availableSwitch(host: HTMLElement, id: string): HTMLButtonElement | null {
+    return host.querySelector(`[data-available-skill-card="${id}"] button[role="switch"]`)
+  }
+
+  function cardLabels(host: HTMLElement): string[] {
+    return [...host.querySelectorAll('[data-skill-card], [data-available-skill-card]')].map(card =>
+      (card.querySelector('p')?.textContent ?? '').trim()
+    )
+  }
+
+  it('可启用卡片用滑块开关，不再是文字「启用」按钮', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('alpha', 'Alpha Skill')])
+    const host = mountPanel()
+    await settle()
+
+    const card = host.querySelector('[data-available-skill-card="org:alpha"]')
+    expect(card).toBeTruthy()
+    const toggle = availableSwitch(host, 'org:alpha')
+    expect(toggle).toBeTruthy()
+    expect(toggle!.getAttribute('aria-checked')).toBe('false')
+    expect(toggle!.getAttribute('aria-label')).toBe('Alpha Skill')
+    // 卡片里只有一个控件：滑块；卡片文字里不再出现「启用 / 下载」按钮文案。
+    expect([...card!.querySelectorAll('button')]).toHaveLength(1)
+    expect((card!.textContent ?? '').trim()).not.toContain('启用')
+    expect((card!.textContent ?? '').trim()).not.toContain('下载')
+    // 页面只有一种开关控件：每张卡片一个 role=switch。
+    expect(host.querySelectorAll('[role="switch"]')).toHaveLength(2)
+    // 结构断言：文字按钮文案已从模板移除。
+    expect(sfc).not.toContain("t('skills.enabled')")
+    expect(sfc).not.toContain("t('skills.download')")
+    expect(sfc).not.toContain("t('skills.downloading')")
+  })
+
+  it('可启用卡片的 aria-checked 反映 availableEnabled', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.effectiveByAgent = {
+      general: { agentId: 'general', ids: ['travel', 'org:alpha'], missing: [], defaultEnabled: ['travel'] }
+    }
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('alpha', 'Alpha Skill')])
+    const host = mountPanel()
+    await settle()
+
+    expect(availableSwitch(host, 'org:alpha')?.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('可启用项下载中：滑块禁用 + aria-busy，用旋转指示替代 knob', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('alpha', 'Alpha Skill')])
+    const { host, store } = mountPanelWithStore()
+    await settle()
+
+    store.available = store.available.map(item =>
+      item.id === 'org:alpha' ? { ...item, enabled: true } : item
+    )
+    store.downloading['org:alpha'] = true
+    await settle()
+
+    const toggle = availableSwitch(host, 'org:alpha')
+    expect(toggle!.disabled).toBe(true)
+    expect(toggle!.getAttribute('aria-busy')).toBe('true')
+    expect(toggle!.getAttribute('aria-checked')).toBe('true')
+    expect(toggle!.querySelector('.animate-spin')).toBeTruthy()
+    expect(toggle!.querySelector('span')).toBeNull()
+  })
+
+  it('统一列表按可见名称排序（已安装与可启用混排）', async () => {
+    apiState.skills = [installedSkill('zeta-local', 'Zeta Skill'), installedSkill('travel', 'Travel 差旅')]
+    apiState.listAvailableOrgSkills.mockResolvedValue([
+      availableItem('middle', 'Middle Skill'),
+      availableItem('alpha', 'Alpha Skill')
+    ])
+    const host = mountPanel()
+    await settle()
+
+    expect(cardLabels(host)).toEqual(['Alpha Skill', 'Middle Skill', 'Travel 差旅', 'Zeta Skill'])
+  })
+
+  it('可启用技能下载完成变为已安装后，在统一列表中的位置不变', async () => {
+    apiState.skills = [installedSkill('travel', 'Travel 差旅')]
+    apiState.listAvailableOrgSkills.mockResolvedValue([
+      availableItem('middle', 'Middle Skill'),
+      availableItem('alpha', 'Alpha Skill')
+    ])
+    const { host, store } = mountPanelWithStore()
+    await settle()
+    expect(cardLabels(host)).toEqual(['Alpha Skill', 'Middle Skill', 'Travel 差旅'])
+
+    // 模拟下载落盘：alpha 离开「可启用」清单，成为已安装技能（内部 id 与可见名称不同）。
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('middle', 'Middle Skill')])
+    apiState.skills = [
+      installedSkill('travel', 'Travel 差旅'),
+      installedSkill('alpha-skill-name', 'Alpha Skill')
+    ]
+    await store.load()
+    await settle()
+
+    expect(host.querySelector('[data-available-skill-card="org:alpha"]')).toBeNull()
+    expect(host.querySelector('[data-skill-card="alpha-skill-name"]')).toBeTruthy()
+    expect(cardLabels(host)).toEqual(['Alpha Skill', 'Middle Skill', 'Travel 差旅'])
+  })
+
+  it('available 里残留已落盘的同名条目时只渲染一张卡片，页签也不重复计数', async () => {
+    apiState.skills = [installedSkill('travel', 'Travel 差旅')]
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('travel', 'Travel 差旅')])
+    const host = mountPanel()
+    await settle()
+
+    expect(host.querySelectorAll('[data-skill-card="travel"]')).toHaveLength(1)
+    expect(host.querySelector('[data-available-skill-card]')).toBeNull()
+    expect(cardLabels(host)).toEqual(['Travel 差旅'])
+    const allTab = [...host.querySelectorAll('button')].find(b =>
+      (b.textContent ?? '').trim().startsWith('全部')
+    )
+    expect((allTab?.querySelector('span.tabular-nums')?.textContent ?? '').trim()).toBe('1')
+  })
+
+  it('按包目录名（source 末级目录）识别同一条目，不重复渲染', async () => {
+    apiState.skills = [
+      {
+        ...installedSkill('travel-2026', 'Travel 差旅'),
+        source: '/Users/me/.pointer/skills/travel'
+      }
+    ]
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('travel', 'Travel 差旅')])
+    const host = mountPanel()
+    await settle()
+
+    expect(host.querySelector('[data-skill-card="travel-2026"]')).toBeTruthy()
+    expect(host.querySelector('[data-available-skill-card]')).toBeNull()
+    expect(cardLabels(host)).toEqual(['Travel 差旅'])
   })
 })

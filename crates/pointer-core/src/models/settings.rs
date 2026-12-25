@@ -4747,6 +4747,14 @@ fn tier_cfg_from_json(
 pub struct SkillDef {
     pub id: String,
     pub name: String,
+    /// 面向用户的展示名（`SKILL.md` 的 `display_name` 或平台目录中文名）。
+    /// 缺省时 UI 回退到 `name`。
+    #[serde(
+        default,
+        rename = "displayName",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub display_name: String,
     pub description: String,
     pub tags: Vec<String>,
     #[serde(
@@ -4817,6 +4825,7 @@ impl Default for SkillDef {
         Self {
             id: String::new(),
             name: String::new(),
+            display_name: String::new(),
             description: String::new(),
             tags: Vec::new(),
             system_prompt: String::new(),

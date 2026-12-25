@@ -42,16 +42,69 @@ fn settings_have_llm_key(settings: &ModelSettings) -> bool {
             .any(|p| !p.api_key.trim().is_empty())
 }
 
-fn latest_real_user_turn(history: &[ChatMessage]) -> Option<(&str, &str)> {
-    history.iter().rev().find_map(|m| {
+fn latest_real_user_index(history: &[ChatMessage]) -> Option<usize> {
+    history.iter().enumerate().rev().find_map(|(idx, m)| {
         if !matches!(m.role, crate::models::Role::User) {
             return None;
         }
         if crate::message_context::is_synthetic_user_content(&m.content) {
             return None;
         }
-        Some((m.id.as_str(), m.content.as_str()))
+        Some(idx)
     })
+}
+
+fn latest_real_user_turn(history: &[ChatMessage]) -> Option<(&str, &str)> {
+    let idx = latest_real_user_index(history)?;
+    let m = &history[idx];
+    Some((m.id.as_str(), m.content.as_str()))
+}
+
+/// 最新用户消息的技能注入结果（决定是否落库 / 通知前端）。
+#[derive(Debug, PartialEq, Eq)]
+struct SkillInjectionUpdate {
+    /// 写回消息的正文（`<skill>` 块追加在末尾）。
+    next_content: String,
+    /// 要写入 `ui_bindings.bubble_text` 的值；`None` 表示本轮与技能无关，不写 bubbleText。
+    bubble_text: Option<String>,
+    /// 正文是否变化（含旧 `<skill>` 块被剥掉本身）。
+    content_changed: bool,
+    /// `ui_bindings.bubble_text` 是否变化。
+    bindings_changed: bool,
+}
+
+/// 计算最新用户消息的技能注入更新（纯函数，便于单测）。
+///
+/// - `before`：本轮已剥过旧 `<skill>` 块、并可能已追加 `MEDIA:` 标记的正文。
+/// - `had_old_skill_blocks`：顶部是否从原 content 剥掉了旧 `<skill>` 块（旧块移除本身
+///   也要落库 + 通知前端，即使本轮没有新块）。
+/// - `bubble_base`：用户原文剥掉 `MEDIA:` 标记后的文本（气泡展示 / `/技能` 解析用）。
+/// - 只有本轮涉及技能（剥掉旧块或注入了新块）才写 `bubble_text`；普通消息不写、不发事件。
+fn plan_skill_injection_update(
+    before: &str,
+    had_old_skill_blocks: bool,
+    skill_blocks: &[String],
+    bubble_base: &str,
+    existing_bubble_text: Option<&str>,
+) -> SkillInjectionUpdate {
+    let next_content = crate::skills::inject::append_skill_blocks(before, skill_blocks);
+    // `before` 已在顶部剥过旧块：旧块被移除时 `next_content == before`，仍算正文变化。
+    let content_changed = next_content != before || had_old_skill_blocks;
+    let skill_relevant = had_old_skill_blocks || !skill_blocks.is_empty();
+    if !skill_relevant {
+        return SkillInjectionUpdate {
+            next_content,
+            bubble_text: None,
+            content_changed,
+            bindings_changed: false,
+        };
+    }
+    SkillInjectionUpdate {
+        next_content,
+        bubble_text: Some(bubble_base.to_string()),
+        content_changed,
+        bindings_changed: existing_bubble_text != Some(bubble_base),
+    }
 }
 
 fn is_parent_board_unfinished(store: &crate::task_board::TaskBoardStore, store_key: &str) -> bool {
@@ -561,6 +614,22 @@ async fn run_chat_turn(
         ));
     }
     crate::context_compression::remember_session_llm(conversation_id, &settings, &api_key, None);
+    // 最新真实用户消息：先剥掉上一轮注入的 `<skill>` 块并记下用户原文（供 bubbleText）。
+    let latest_user_index = latest_real_user_index(ctx.history);
+    let mut latest_user_base = String::new();
+    let mut had_old_skill_blocks = false;
+    if let Some(idx) = latest_user_index {
+        let msg = &mut ctx.history[idx];
+        let original_content = msg.content.clone();
+        let base = crate::skills::inject::strip_trailing_skill_blocks(&original_content);
+        had_old_skill_blocks = base != original_content;
+        latest_user_base = base.to_string();
+        if had_old_skill_blocks {
+            msg.content = latest_user_base.clone();
+        }
+    }
+    // 气泡展示 / `/技能` 解析只看用户原文：剥掉历史 `MEDIA:` 标记（不改要发给模型的 content）。
+    let bubble_base = crate::media::strip_outbound_media_markers(&latest_user_base);
     let media_t = Instant::now();
     if let Err(e) = crate::media::apply_media_to_history(
         ctx.history,
@@ -595,7 +664,70 @@ async fn run_chat_turn(
             );
         }
     }
-    let agent_plan = AgentOrchestrator::build_plan(
+    // 本轮显式引用的技能：输入框 chip（turn_summons.explicit_skill_ids）+ 用户消息里的 `/技能`。
+    // 正文以 Codex 同款 `<skill>` 块追加到最新用户消息末尾（仅本轮生效，不改系统提示）。
+    let mut explicit_skill_ids: Vec<String> = Vec::new();
+    for id in &turn_summons.explicit_skill_ids {
+        if !explicit_skill_ids.iter().any(|x| x == id) {
+            explicit_skill_ids.push(id.clone());
+        }
+    }
+    if let Some(slash_id) =
+        crate::skills::slash::slash_skill_id(session_skills.as_ref(), &bubble_base)
+    {
+        if !explicit_skill_ids.iter().any(|x| x == &slash_id) {
+            explicit_skill_ids.push(slash_id);
+        }
+    }
+    let mut skill_blocks: Vec<String> = Vec::new();
+    for id in &explicit_skill_ids {
+        match session_skills.read_raw_instructions(turn_env.as_ref(), id) {
+            Ok(raw) => skill_blocks.push(crate::skills::inject::format_skill_block(
+                &raw.name,
+                raw.path.as_deref(),
+                &raw.body,
+            )),
+            Err(err) => log::warn!("skill inject: 读取技能正文失败 id={id}: {err:#}"),
+        }
+    }
+    if let Some(idx) = latest_user_index {
+        let msg = &mut ctx.history[idx];
+        let existing_bubble = msg
+            .ui_bindings
+            .as_ref()
+            .and_then(|b| b.bubble_text.as_deref());
+        let SkillInjectionUpdate {
+            next_content,
+            bubble_text,
+            content_changed,
+            bindings_changed,
+        } = plan_skill_injection_update(
+            &msg.content,
+            had_old_skill_blocks,
+            &skill_blocks,
+            &bubble_base,
+            existing_bubble,
+        );
+        if content_changed {
+            msg.content = next_content;
+        }
+        // 气泡只显示用户原文（`<skill>` / `MEDIA:` 不进气泡）；保留已有 uiBindings（如 skillIds）。
+        if bindings_changed {
+            let mut bindings = msg.ui_bindings.clone().unwrap_or_default();
+            bindings.bubble_text = bubble_text;
+            msg.ui_bindings = Some(bindings);
+        }
+        if content_changed || bindings_changed {
+            super::conversation_persist::upsert_message(conversation_id, msg);
+            crate::stream_broadcast::broadcast_stream(&StreamEvent::UserMessageContentUpdated {
+                conversation_id: conversation_id.to_string(),
+                message_id: msg.id.clone(),
+                content: msg.content.clone(),
+                ui_bindings: msg.ui_bindings.clone(),
+            });
+        }
+    }
+    let agent_plan = AgentOrchestrator::build_plan_with_explicit(
         &session_agents,
         &session_skills,
         turn_env.as_ref(),
@@ -604,6 +736,7 @@ async fn run_chat_turn(
         &agent_skill_state,
         lead_worker_id.as_deref(),
         crate::models::ComputerDelegation::from_settings(&settings.computer_delegation),
+        &explicit_skill_ids,
     );
     let mut agent_plan = agent_plan;
     // Headless / benchmark override (env-driven; inert unless a caller opts in).
@@ -612,39 +745,10 @@ async fn run_chat_turn(
     let prompt_override = crate::agents::LeadPromptOverride::from_env();
     prompt_override.apply(&mut agent_plan);
     let minimal_profile = agent_plan.prompt_profile.is_minimal();
-    // 用户斜杠技能：最新真实用户消息以 `/` 开头且命中可调用技能时，把技能说明
-    // 作为回合级系统块注入（不改写用户消息 / 历史）。
-    let mut slash_skill_id: Option<String> = None;
-    if let Some((_id, content)) = latest_real_user_turn(ctx.history) {
-        if let Some(block) = crate::skills::slash::slash_skill_system_block(
-            session_skills.as_ref(),
-            turn_env.as_ref(),
-            content,
-        ) {
-            agent_plan.system_prompts.push(block);
-            slash_skill_id = crate::skills::slash::parse_slash_command(content)
-                .and_then(|(cmd, _)| {
-                    crate::skills::slash::find_slash_skill(session_skills.as_ref(), cmd)
-                })
-                .map(|skill| skill.id);
-        }
-    }
-    // 会话召唤的技能（加号菜单 / 斜杠菜单选中的 chip）：同样把 SKILL.md 作为
-    // 回合级系统块注入，保证 chip 与 `/技能` 的调用效果一致。
-    for skill_id in state.session_summons(conversation_id).skill_ids {
-        if slash_skill_id.as_deref() == Some(skill_id.as_str()) {
-            continue;
-        }
-        let Some(skill) = session_skills.get(&skill_id) else {
-            continue;
-        };
-        let Ok(body) = session_skills.read(turn_env.as_ref(), &skill_id, "SKILL.md") else {
-            continue;
-        };
-        agent_plan
-            .system_prompts
-            .push(crate::skills::slash::format_summoned_skill_block(&skill, &body));
-    }
+    // 稳定规则：用户消息末尾的 `<skill>` 块仅本轮生效（文本不随轮次 / 技能变化）。
+    agent_plan
+        .system_prompts
+        .push(crate::skills::inject::EXPLICIT_SKILL_SYSTEM_RULE.to_string());
     // Effective list for inherit / skill_import persistence (not a resolve input).
     *ctx.enabled_skill_ids = agent_plan.resolved_skill_ids.clone();
     if crate::channel_outbound::is_im_conversation(conversation_id) {
@@ -950,6 +1054,79 @@ fn ensure_workspace_at_run_start(
         path.display()
     );
     Ok(path.display().to_string())
+}
+
+#[cfg(test)]
+mod skill_injection_tests {
+    use super::plan_skill_injection_update;
+
+    fn skill_block(name: &str, path: &str, body: &str) -> String {
+        crate::skills::inject::format_skill_block(name, Some(path), body)
+    }
+
+    /// 普通消息（无旧块、无新块）：不写 bubbleText、不判定变化（不落库 / 不发事件）。
+    #[test]
+    fn ordinary_message_does_not_write_bubble_text() {
+        let update = plan_skill_injection_update("你好", false, &[], "你好", None);
+        assert_eq!(update.next_content, "你好");
+        assert_eq!(update.bubble_text, None);
+        assert!(!update.content_changed);
+        assert!(!update.bindings_changed);
+    }
+
+    /// 旧 `<skill>` 块已在顶部剥掉：即使本轮没有新块，也要判定为 changed（落库 + 通知前端）。
+    #[test]
+    fn removed_old_skill_block_still_counts_as_changed() {
+        let blocks: Vec<String> = Vec::new();
+        let update = plan_skill_injection_update("用户原文", true, &blocks, "用户原文", None);
+        assert_eq!(update.next_content, "用户原文");
+        assert_eq!(update.bubble_text.as_deref(), Some("用户原文"));
+        assert!(update.content_changed);
+        assert!(update.bindings_changed);
+    }
+
+    /// 重试带附件 + 技能：旧 content 里的 `MEDIA:` 标记不进 bubbleText。
+    #[test]
+    fn retry_with_attachment_bubble_text_strips_media_marker() {
+        let file = std::env::temp_dir().join(format!(
+            "pointer-skill-inject-retry-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&file, b"test").expect("write temp media file");
+        let _session = crate::test_support::bind_user_home("skill-inject-test", &std::env::temp_dir());
+        let path = file.display().to_string();
+        let block = skill_block("demo", "/skills/demo/SKILL.md", "body");
+        let original = format!("帮我重试\n\nMEDIA:{path}?attachmentId=abc123\n\n{block}");
+        let base = crate::skills::inject::strip_trailing_skill_blocks(&original).to_string();
+        assert!(base.contains("MEDIA:"), "base should still carry the marker");
+        let bubble_base = crate::media::strip_outbound_media_markers(&base);
+        assert_eq!(bubble_base, "帮我重试");
+        let update = plan_skill_injection_update(&base, true, &[], &bubble_base, None);
+        let bubble = update.bubble_text.expect("skill-related turn writes bubbleText");
+        assert_eq!(bubble, "帮我重试");
+        assert!(!bubble.contains("MEDIA:"));
+        assert!(update.bindings_changed);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// 新注入 `<skill>` 块：正文追加块，bubbleText 只留用户原文（空原文也写，清掉旧 bubbleText）。
+    #[test]
+    fn injected_skill_block_sets_empty_bubble_text_to_clear_old() {
+        let blocks = vec![skill_block("demo", "/skills/demo/SKILL.md", "body")];
+        let before = "看下技能\n\nMEDIA:/tmp/x.png".to_string();
+        let update = plan_skill_injection_update(
+            &before,
+            false,
+            &blocks,
+            "",
+            Some("旧 bubbleText"),
+        );
+        assert!(update.next_content.starts_with(&before));
+        assert!(update.next_content.contains("<skill>"));
+        assert_eq!(update.bubble_text.as_deref(), Some(""));
+        assert!(update.content_changed);
+        assert!(update.bindings_changed);
+    }
 }
 
 #[cfg(test)]

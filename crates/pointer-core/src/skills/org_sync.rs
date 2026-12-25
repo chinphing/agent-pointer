@@ -1157,6 +1157,20 @@ pub struct AvailableOrgSkill {
     pub avatar_url: String,
 }
 
+/// 某个平台技能键（slug / 显示名 / 包内 name）当前的落盘状态（下载轮询用）。
+///
+/// 只读内存注册表得出，不触发全量重扫；下载线程落盘后已自行 `reload_meta`。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OrgSkillInstallStatus {
+    /// 查询时传入的键（原样回传，调用方按它对应回「可启用」条目）。
+    pub key: String,
+    /// 是否已落盘（注册表里能找到）。
+    pub installed: bool,
+    /// 落盘后的技能定义；未落盘时不序列化该字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<crate::models::SkillDef>,
+}
+
 /// 目录条目在 UI 侧的稳定键：优先用 slug（目录名、下载 URL、本地包目录都
 /// 按它对齐），没有 slug 才退回显示名。显示名会随语言/运营改，不能当启用键。
 fn available_key(item: &RemoteSkill) -> String {
@@ -2725,9 +2739,12 @@ mod tests {
         let _bound = crate::env::EnvironmentGuard::enter(session);
         registry.reload_meta_for(uid, env.as_ref()).expect("reload");
 
-        assert!(
-            registry.get("beike-assistant").is_some(),
-            "旧设置存显示名时，下载好的包也要进注册表"
+        let skill = registry
+            .get("beike-assistant")
+            .expect("旧设置存显示名时，下载好的包也要进注册表");
+        assert_eq!(
+            skill.display_name, "贝壳找房",
+            "展示名应取平台目录中文名，slug 保持稳定键"
         );
         assert!(
             registry.get("贝壳找房").is_some(),

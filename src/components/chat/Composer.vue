@@ -403,8 +403,9 @@ async function stopAndSendNow() {
     // Bypass screen-pick flow: stop-and-send must interrupt immediately like Cursor.
     const text = composerText.value
     const attachments = cloneComposerAttachmentsForSend(composerAttachments.value)
+    const skillIds = consumeSummonSkillSelectionForSend()
     chat.clearActiveComposer()
-    await chat.sendUserMessage(text, attachments)
+    await chat.sendUserMessage(text, attachments, skillIds)
     if (!wasGenerating) return
     const queue = chat.outboundQueueItems(convId)
     const newlyQueued =
@@ -595,13 +596,17 @@ const summonExpertCatalog = computed(() => {
   return [...local, ...remote.filter(item => !seen.has(item.id))]
 })
 const summonChipSkills = computed(() =>
-  summonSkillIds.value.map(id => ({
-    id,
-    name:
-      skillsStore.skills.find(s => s.id === id)?.name ||
-      skillsStore.available.find(item => item.id === id)?.name ||
-      id
-  }))
+  summonSkillIds.value.map(id => {
+    const local = skillsStore.skills.find(s => s.id === id)
+    return {
+      id,
+      name:
+        local?.displayName?.trim() ||
+        local?.name ||
+        skillsStore.available.find(item => item.id === id)?.name ||
+        id
+    }
+  })
 )
 const summonExpertChip = computed(() => {
   const id = summonExpertId.value
@@ -1840,10 +1845,24 @@ async function onPasteAttachments(e: ClipboardEvent) {
   )
 }
 
+/**
+ * 取出并清掉输入框里的技能 chip；引用随本条用户消息展示，
+ * 后端在本回合开始时一次性消费，下一轮不再带。
+ */
+function consumeSummonSkillSelectionForSend(): string[] {
+  const ids = [...summonSkillIds.value]
+  if (ids.length === 0) return ids
+  summonSkillIds.value = []
+  summonsDirty.value = false
+  summonsSavedConversationId.value = chat.current?.id?.trim() ?? null
+  return ids
+}
+
 function dispatchSend(textValue: string) {
   const attachments = cloneComposerAttachmentsForSend(composerAttachments.value)
+  const skillIds = consumeSummonSkillSelectionForSend()
   chat.clearActiveComposer()
-  chat.sendUserMessage(textValue, attachments)
+  chat.sendUserMessage(textValue, attachments, skillIds)
 }
 
 async function sendWithOptionalComputerScreenPick() {

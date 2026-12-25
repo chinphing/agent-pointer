@@ -237,6 +237,8 @@ export interface MessageUiBindings {
   bubbleText?: string
   /** Host-generated row kind (e.g. `idle_job_push`). */
   hostKind?: string
+  /** 用户发送时引用的技能 id（仅 UI 展示，不回灌模型上下文）。 */
+  skillIds?: string[]
 }
 
 export type ExcludedReason =
@@ -276,6 +278,7 @@ export interface OutboundQueueItem {
   id: string
   content: string
   attachments?: MediaAttachment[]
+  skillIds?: string[]
   createdAt: number
 }
 
@@ -1019,6 +1022,8 @@ export interface SessionSummons {
 export interface SkillDef {
   id: string
   name: string
+  /** 面向用户的展示名（平台技能中文名）；缺省时回退到 name。 */
+  displayName?: string
   description: string
   tags: string[]
   /** Catalog responses omit body; instructions load via skill_read. */
@@ -1063,6 +1068,18 @@ export interface AvailableOrgSkill {
   enabled: boolean
   /** 控制面头像地址（`/auth/partner/skills/<slug>/<version>/avatar`）；没有头像时为空串。 */
   avatarUrl?: string
+}
+
+/**
+ * 某个平台技能键（slug / 显示名 / 包内 name）当前的落盘状态（下载轮询用）。
+ *
+ * 只读后端内存注册表得出，不触发全量重扫。
+ */
+export interface OrgSkillInstallStatus {
+  key: string
+  installed: boolean
+  /** 落盘后的技能定义；未落盘时缺省。 */
+  skill?: SkillDef
 }
 
 export interface ExternalSkillSource {
@@ -1263,6 +1280,14 @@ export type StreamEvent =
       messageId: string
       attachments: MediaAttachment[]
       content?: string
+    }
+  /** 用户消息正文更新（本轮注入 `<skill>` 块 / 写入气泡展示原文）。 */
+  | {
+      kind: 'user_message_content_updated'
+      conversationId: string
+      messageId: string
+      content: string
+      uiBindings?: MessageUiBindings
     }
   /** App-injected assistant line (e.g. desktop capture status); shown in thread, not from model. */
   | { kind: 'injected_assistant_message'; conversationId: string; messageId: string; content: string }

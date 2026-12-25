@@ -2,11 +2,12 @@
 // `agentSkillState`（后端保存设置时据此触发按需下载）。
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AvailableOrgSkill } from '../types/chat'
+import type { AvailableOrgSkill, SkillDef } from '../types/chat'
 
 const listSkills = vi.hoisted(() => vi.fn())
 const reloadSkillMeta = vi.hoisted(() => vi.fn())
 const listAvailableOrgSkills = vi.hoisted(() => vi.fn())
+const getOrgSkillInstallStatus = vi.hoisted(() => vi.fn())
 const getEffectiveSkillIds = vi.hoisted(() => vi.fn())
 const updateUserSettings = vi.hoisted(() => vi.fn())
 const ensureAgentsCatalog = vi.hoisted(() => vi.fn())
@@ -24,6 +25,7 @@ vi.mock('../lib/api', () => ({
   reloadSkillMeta,
   importSkillZip: vi.fn(),
   listAvailableOrgSkills,
+  getOrgSkillInstallStatus,
   getEffectiveSkillIds
 }))
 vi.mock('../composables/useAgentUi', () => ({
@@ -48,6 +50,32 @@ function orgSkill(overrides: Partial<AvailableOrgSkill> = {}): AvailableOrgSkill
   }
 }
 
+function localSkill(overrides: Partial<SkillDef> = {}): SkillDef {
+  return {
+    id: 'travel',
+    name: 'travel',
+    description: '差旅费报销',
+    tags: [],
+    toolNames: [],
+    scenario: '',
+    builtin: false,
+    provenance: 'org',
+    mutable: false,
+    ...overrides
+  }
+}
+
+/** 手动控制 resolve 时机的 promise，用来验证 load() 的赋值时机。 */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
 describe('skills store 可启用清单', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -56,6 +84,7 @@ describe('skills store 可启用清单', () => {
     listSkills.mockResolvedValue([])
     reloadSkillMeta.mockResolvedValue([])
     listAvailableOrgSkills.mockResolvedValue([orgSkill()])
+    getOrgSkillInstallStatus.mockResolvedValue([])
     getEffectiveSkillIds.mockImplementation(async (agentId: string) => ({
       agentId,
       ids: [],
@@ -103,10 +132,14 @@ describe('skills store 可启用清单', () => {
     const store = useSkillsStore()
     await store.load()
     expect(store.available).toHaveLength(1)
+    const listSkillsCalls = listSkills.mock.calls.length
+    const listAvailableCalls = listAvailableOrgSkills.mock.calls.length
 
     const item = store.available[0]
-    // 下载完成后它会离开「可启用」清单（进入注册表）。
-    listAvailableOrgSkills.mockResolvedValue([])
+    // 后端下载完成：只按 key 查状态，不再全量拉列表。
+    getOrgSkillInstallStatus.mockResolvedValue([
+      { key: 'travel', installed: true, skill: localSkill() }
+    ])
     await store.setAvailableEnabled('general', item, true)
 
     expect(updateUserSettings).toHaveBeenCalledTimes(1)
@@ -119,7 +152,14 @@ describe('skills store 可启用清单', () => {
     expect(store.isDownloading('travel')).toBe(true)
 
     await vi.advanceTimersByTimeAsync(1500)
+    expect(getOrgSkillInstallStatus).toHaveBeenCalledTimes(1)
+    expect(getOrgSkillInstallStatus).toHaveBeenCalledWith(['travel'])
+    // 轮询不触发全量 load。
+    expect(listSkills).toHaveBeenCalledTimes(listSkillsCalls)
+    expect(listAvailableOrgSkills).toHaveBeenCalledTimes(listAvailableCalls)
+    // 落盘后的技能合并进本地列表，可启用条目移除。
     expect(store.available).toHaveLength(0)
+    expect(store.skills.map(s => s.id)).toContain('travel')
     expect(store.isDownloading('travel')).toBe(false)
   })
 
@@ -128,19 +168,8 @@ describe('skills store 可启用清单', () => {
     const store = useSkillsStore()
     await store.load()
     const item = store.available[0]
-    listAvailableOrgSkills.mockResolvedValue([])
-    listSkills.mockResolvedValue([
-      {
-        id: 'travel',
-        name: 'travel',
-        description: '差旅费报销',
-        tags: [],
-        toolNames: [],
-        scenario: '',
-        builtin: false,
-        provenance: 'org',
-        mutable: false
-      }
+    getOrgSkillInstallStatus.mockResolvedValue([
+      { key: 'travel', installed: true, skill: localSkill() }
     ])
 
     const pending = store.enableAvailableAndWait('general', item)
@@ -148,7 +177,104 @@ describe('skills store 可启用清单', () => {
     await vi.advanceTimersByTimeAsync(1500)
 
     await expect(pending).resolves.toBe('travel')
+    expect(getOrgSkillInstallStatus).toHaveBeenCalledWith(['travel'])
     expect(store.isDownloading('travel')).toBe(false)
+  })
+
+  it('多个下载合并为一次轮询，只查 downloading 的键', async () => {
+    vi.useFakeTimers()
+    const store = useSkillsStore()
+    listAvailableOrgSkills.mockResolvedValue([
+      orgSkill(),
+      orgSkill({ id: 'alpha', slug: 'alpha', name: 'alpha', description: '报销' })
+    ])
+    await store.load()
+
+    getOrgSkillInstallStatus.mockImplementation(async (keys: string[]) =>
+      keys.map(key =>
+        key === 'alpha'
+          ? { key, installed: true, skill: localSkill({ id: 'alpha', name: 'alpha' }) }
+          : { key, installed: false }
+      )
+    )
+
+    await store.setAvailableEnabled('general', store.available[0], true)
+    await store.setAvailableEnabled('general', store.available[1], true)
+    expect(store.isDownloading('travel')).toBe(true)
+    expect(store.isDownloading('alpha')).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(getOrgSkillInstallStatus).toHaveBeenCalledTimes(1)
+    expect(getOrgSkillInstallStatus).toHaveBeenCalledWith(['travel', 'alpha'])
+    // alpha 落盘：合并进本地、移出可启用；travel 继续等。
+    expect(store.skills.map(s => s.id)).toContain('alpha')
+    expect(store.available.map(i => i.id)).toEqual(['travel'])
+    expect(store.isDownloading('alpha')).toBe(false)
+    expect(store.isDownloading('travel')).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    // 下一轮只剩还在下载的 travel。
+    expect(getOrgSkillInstallStatus).toHaveBeenLastCalledWith(['travel'])
+  })
+
+  it('轮询超时（10 次）后保留可启用条目并收掉 loading', async () => {
+    vi.useFakeTimers()
+    const store = useSkillsStore()
+    await store.load()
+    const listSkillsCalls = listSkills.mock.calls.length
+    const listAvailableCalls = listAvailableOrgSkills.mock.calls.length
+    getOrgSkillInstallStatus.mockResolvedValue([{ key: 'travel', installed: false }])
+
+    await store.setAvailableEnabled('general', store.available[0], true)
+    for (let i = 0; i < 10; i += 1) {
+      await vi.advanceTimersByTimeAsync(1500)
+    }
+
+    expect(getOrgSkillInstallStatus).toHaveBeenCalledTimes(10)
+    expect(store.isDownloading('travel')).toBe(false)
+    expect(store.available.map(i => i.id)).toEqual(['travel'])
+    expect(store.skills).toEqual([])
+    expect(listSkills).toHaveBeenCalledTimes(listSkillsCalls)
+    expect(listAvailableOrgSkills).toHaveBeenCalledTimes(listAvailableCalls)
+  })
+
+  it('轮询请求异常也计次，不抛到 UI', async () => {
+    vi.useFakeTimers()
+    const store = useSkillsStore()
+    await store.load()
+    getOrgSkillInstallStatus.mockRejectedValue(new Error('network down'))
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await store.setAvailableEnabled('general', store.available[0], true)
+      for (let i = 0; i < 10; i += 1) {
+        await vi.advanceTimersByTimeAsync(1500)
+      }
+      expect(getOrgSkillInstallStatus).toHaveBeenCalledTimes(10)
+      expect(store.isDownloading('travel')).toBe(false)
+      expect(store.available.map(i => i.id)).toEqual(['travel'])
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('下载完成后重拉启用过该 key 的 agent effective，不触发全量 load', async () => {
+    vi.useFakeTimers()
+    const store = useSkillsStore()
+    await store.load()
+    getOrgSkillInstallStatus.mockResolvedValue([
+      { key: 'travel', installed: true, skill: localSkill() }
+    ])
+
+    await store.setAvailableEnabled('general', store.available[0], true)
+    getEffectiveSkillIds.mockClear()
+    const listSkillsCalls = listSkills.mock.calls.length
+    const listAvailableCalls = listAvailableOrgSkills.mock.calls.length
+    await vi.advanceTimersByTimeAsync(1500)
+
+    expect(getEffectiveSkillIds).toHaveBeenCalledWith('general')
+    expect(listSkills).toHaveBeenCalledTimes(listSkillsCalls)
+    expect(listAvailableOrgSkills).toHaveBeenCalledTimes(listAvailableCalls)
+    expect(reloadSkillMeta).not.toHaveBeenCalled()
   })
 
   it('兼容旧设置里用显示名启用的平台技能', async () => {
@@ -220,6 +346,66 @@ describe('skills store 可启用清单', () => {
     expect(saved.agentSkillState.general).toEqual({ travel: 'off', pdf: 'on' })
     // 旧的 opt-out 保留键不再写入。
     expect(saved.agentSkillState['_orgOptOut:general']).toBeUndefined()
+  })
+
+  it('load 并行拉取 skills 与 available，两者都回来之前不改 store', async () => {
+    const store = useSkillsStore()
+    listSkills.mockResolvedValue([localSkill({ id: 'old', name: 'old' })])
+    listAvailableOrgSkills.mockResolvedValue([orgSkill()])
+    await store.load()
+    expect(store.skills.map(s => s.id)).toEqual(['old'])
+    expect(store.available.map(i => i.id)).toEqual(['travel'])
+
+    // 下载完成：skills 先回来（已含 travel），available 稍后才回来（还带 travel）。
+    const skillsDeferred = deferred<SkillDef[]>()
+    const availableDeferred = deferred<AvailableOrgSkill[]>()
+    listSkills.mockReturnValueOnce(skillsDeferred.promise)
+    listAvailableOrgSkills.mockReturnValueOnce(availableDeferred.promise)
+
+    const pending = store.load()
+    // 两个请求是并行发出的，不是「等 skills 回来才发 available」。
+    expect(listSkills).toHaveBeenCalledTimes(2)
+    expect(listAvailableOrgSkills).toHaveBeenCalledTimes(2)
+
+    skillsDeferred.resolve([localSkill({ id: 'old', name: 'old' }), localSkill()])
+    await Promise.resolve()
+    await Promise.resolve()
+    // 只有 skills 回来时不能单独赋值：否则就是「skills 已新、available 仍旧」的跳变帧。
+    expect(store.skills.map(s => s.id)).toEqual(['old'])
+    expect(store.available.map(i => i.id)).toEqual(['travel'])
+
+    availableDeferred.resolve([])
+    await pending
+    expect(store.skills.map(s => s.id)).toEqual(['old', 'travel'])
+    expect(store.available).toEqual([])
+  })
+
+  it('load({ rescan: true }) 走 reloadSkillMeta，available 仍一起刷新', async () => {
+    const store = useSkillsStore()
+    reloadSkillMeta.mockResolvedValueOnce([localSkill()])
+    listAvailableOrgSkills.mockResolvedValueOnce([])
+    await store.load({ rescan: true })
+
+    expect(reloadSkillMeta).toHaveBeenCalledTimes(1)
+    expect(listSkills).not.toHaveBeenCalled()
+    expect(store.skills.map(s => s.id)).toEqual(['travel'])
+    expect(store.available).toEqual([])
+    expect(store.loaded).toBe(true)
+  })
+
+  it('一个请求失败时保留旧值，另一个仍正常更新', async () => {
+    const store = useSkillsStore()
+    listSkills.mockResolvedValueOnce([localSkill({ id: 'old', name: 'old' })])
+    listAvailableOrgSkills.mockResolvedValueOnce([orgSkill()])
+    await store.load()
+
+    listSkills.mockRejectedValueOnce(new Error('boom'))
+    listAvailableOrgSkills.mockResolvedValueOnce([])
+    await store.load()
+
+    expect(store.skills.map(s => s.id)).toEqual(['old'])
+    expect(store.available).toEqual([])
+    expect(store.loaded).toBe(true)
   })
 
   it('与默认一致的项不落键，空状态不留 agent 键', async () => {

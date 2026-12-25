@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod curator;
 pub mod external;
 pub mod external_probe;
+pub mod inject;
 pub mod migrate;
 pub mod org_sync;
 pub mod provenance;
@@ -35,6 +36,15 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Default)]
 pub struct SkillRegistry {
     inner: RwLock<HashMap<String, SkillDef>>,
+}
+
+/// 技能原始正文（`<skill>` 块注入用，不带 `【Skill：…】` 装饰）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSkillInstructions {
+    pub name: String,
+    /// `SKILL.md` 的路径（按环境映射后的展示形态）；没有源目录时为 `None`。
+    pub path: Option<String>,
+    pub body: String,
 }
 
 impl SkillRegistry {
@@ -112,7 +122,7 @@ impl SkillRegistry {
             (!slug.is_empty() && !name.is_empty()).then_some((slug, name))
         })
         .collect();
-        let external: Vec<_> = external
+        let mut external: Vec<_> = external
             .into_iter()
             .filter(|skill| {
                 let slug = skill
@@ -137,6 +147,20 @@ impl SkillRegistry {
                         .is_some_and(|name| enabled.contains(name))
             })
             .collect();
+        // 包内没有 display_name 时，用平台目录的中文名补齐展示名（slug 保持稳定键）。
+        for skill in &mut external {
+            if !skill.display_name.trim().is_empty() {
+                continue;
+            }
+            let slug = skill
+                .source
+                .as_deref()
+                .and_then(|source| Path::new(source).file_name())
+                .and_then(|name| name.to_str());
+            if let Some(name) = slug.and_then(|slug| catalog_names.get(slug)) {
+                skill.display_name = name.clone();
+            }
+        }
         let count = external.len();
         let mut g = self.inner.write();
         g.retain(|_, s| s.builtin || s.plugin_id.is_some());
@@ -340,6 +364,43 @@ impl SkillRegistry {
         } else {
             self.read_resource(env, id, path)
         }
+    }
+
+    /// 读取技能原始正文（Codex 同款 `<skill>` 块注入用）。
+    ///
+    /// 与 [`Self::read`] 不同：不包 `【Skill：…】` 装饰、不附凭证提示；
+    /// 优先从源目录重新读 SKILL.md 并做 base dir 替换，没有源目录时回退
+    /// 注册表缓存的 `system_prompt`。读取失败返回 `Err`，由调用方决定跳过。
+    pub fn read_raw_instructions(
+        &self,
+        env: &dyn crate::env::Environment,
+        id: &str,
+    ) -> Result<RawSkillInstructions> {
+        let skill = self
+            .get(id)
+            .ok_or_else(|| anyhow!("未找到 Skill: {id}"))?;
+        let dir = skill
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let path = skill_manifest_path(env, &skill).map(|manifest| {
+            let compact = compact_skill_location(env, &manifest);
+            map_skill_location(env, &manifest, compact)
+        });
+        let (name, body) = match dir {
+            Some(dir) => {
+                let (disk_name, raw_body) =
+                    external::read_skill_instructions_from_dir(env, Path::new(dir))
+                        .map_err(|e| anyhow!("读取 Skill 失败 ({id}): {e:#}"))?;
+                (
+                    disk_name,
+                    substitute_base_dir_in_skill_body(&raw_body, Path::new(dir)),
+                )
+            }
+            None => (skill.name.clone(), skill.system_prompt.clone()),
+        };
+        Ok(RawSkillInstructions { name, path, body })
     }
 
     fn load_instructions(&self, env: &dyn crate::env::Environment, id: &str) -> Result<String> {
@@ -762,6 +823,78 @@ mod tests {
         assert!(block.contains("<name>demo</name>"));
         assert!(block.contains("<location>/tmp/demo-skill/SKILL.md</location>"));
         assert!(block.contains("parent of `<location>`"));
+    }
+
+    #[test]
+    fn read_raw_instructions_returns_plain_body_with_manifest_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("raw-demo");
+        fs::create_dir_all(&skill_dir).expect("mkdir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: raw-demo\ndescription: d\n---\nUse {baseDir}/refs.\n",
+        )
+        .expect("write manifest");
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "raw-demo".into(),
+            name: "raw-demo".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: "cached".into(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            provenance: "user".into(),
+            mutable: true,
+            plugin_id: None,
+            default_enabled: false,
+            ..Default::default()
+        });
+        let raw = reg
+            .read_raw_instructions(crate::env::process_io().as_ref(), "raw-demo")
+            .expect("raw instructions");
+        assert_eq!(raw.name, "raw-demo");
+        assert_eq!(
+            raw.body.trim(),
+            format!("Use {}/refs.", skill_dir.to_string_lossy())
+        );
+        assert!(!raw.body.contains("【Skill："), "不应带装饰：{}", raw.body);
+        let path = raw.path.expect("manifest path");
+        assert!(path.ends_with("SKILL.md"), "{path}");
+    }
+
+    #[test]
+    fn read_raw_instructions_falls_back_to_system_prompt_and_errors_when_missing() {
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "cached-only".into(),
+            name: "Cached Only".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: "cached body".into(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: true,
+            resource_files: vec![],
+            source: None,
+            provenance: "system".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+            ..Default::default()
+        });
+        let raw = reg
+            .read_raw_instructions(crate::env::process_io().as_ref(), "cached-only")
+            .expect("fallback body");
+        assert_eq!(raw.name, "Cached Only");
+        assert_eq!(raw.body, "cached body");
+        assert!(raw.path.is_none());
+        assert!(reg
+            .read_raw_instructions(crate::env::process_io().as_ref(), "ghost")
+            .is_err());
     }
 
     #[test]

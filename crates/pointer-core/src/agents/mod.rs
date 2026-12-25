@@ -780,6 +780,35 @@ impl AgentOrchestrator {
         lead_worker_id: Option<&str>,
         computer_delegation: ComputerDelegation,
     ) -> AgentPlan {
+        Self::build_plan_with_explicit(
+            agents,
+            skills,
+            env,
+            tools,
+            enabled_skill_ids,
+            agent_skill_state,
+            lead_worker_id,
+            computer_delegation,
+            &[],
+        )
+    }
+
+    /// 与 [`Self::build_plan`] 相同，另接受本轮**显式引用**的技能 id（chip / `/技能`）。
+    ///
+    /// 显式技能只把 `tool_names` 并入本回合可用工具：不进技能索引（`system_prompts`）、
+    /// 不进 `resolved_skill_ids`。正文由调用方以 `<skill>` 块注入用户消息。
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_plan_with_explicit(
+        agents: &AgentRegistry,
+        skills: &SkillRegistry,
+        env: &dyn crate::env::Environment,
+        tools: &ToolRegistry,
+        enabled_skill_ids: &[String],
+        agent_skill_state: &AgentSkillState,
+        lead_worker_id: Option<&str>,
+        computer_delegation: ComputerDelegation,
+        explicit_skill_ids: &[String],
+    ) -> AgentPlan {
         let default_agent = agents.get(DEFAULT_LEAD_AGENT_ID).or_else(|| {
             agents.get(DEFAULT_AGENT_ID).or_else(|| {
                 agents
@@ -813,8 +842,20 @@ impl AgentOrchestrator {
             &default_enabled_ids,
         );
         let session_skill_ids = skills.canonicalize_ids(session_skill_ids);
-        let (skill_prompts, session_tools, _missing_skills) =
+        let (skill_prompts, mut session_tools, _missing_skills) =
             skills.progressive_context(env, &session_skill_ids);
+        // 显式引用的技能：只并入工具，不进技能索引、不进 resolved_skill_ids。
+        for id in explicit_skill_ids {
+            let Some(skill) = skills.get(id) else {
+                log::warn!("explicit skill: 注册表里没有 id={id}，忽略");
+                continue;
+            };
+            for t in &skill.tool_names {
+                if !session_tools.contains(t) {
+                    session_tools.push(t.clone());
+                }
+            }
+        }
         let allowed_tool_names = resolve_tools(&agent.access_policy, &session_tools, tools);
         let lead_prompt = agents.get(&agent.id).map(|a| a.system_prompt());
         let mut system_prompts = vec![agent_prompt(&agent, lead_prompt)];
@@ -1575,6 +1616,57 @@ mod builtin_agent_tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(plan.active_def.id, plan.lead_agent_id);
+    }
+
+    #[test]
+    fn explicit_skill_tools_are_enabled_without_entering_index_or_resolved_ids() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let agents = AgentRegistry::new();
+        register_builtin_agents(&agents);
+        let skills = SkillRegistry::new();
+        skills.register(crate::models::SkillDef {
+            id: "explicit-demo".into(),
+            name: "Explicit Demo".into(),
+            description: "demo".into(),
+            tool_names: vec!["web_search".into()],
+            ..Default::default()
+        });
+        let tools = ToolRegistry::new();
+        let store = std::sync::Arc::new(crate::task_board::TaskBoardStore::new());
+        crate::tools::builtin::register_all(&tools, store);
+        let state = AgentSkillState::new();
+        let plan = AgentOrchestrator::build_plan_with_explicit(
+            &agents,
+            &skills,
+            crate::env::process_io().as_ref(),
+            &tools,
+            &[],
+            &state,
+            Some("general"),
+            ComputerDelegation::Confirm,
+            &["explicit-demo".into(), "ghost-skill".into()],
+        );
+        assert!(
+            !plan
+                .resolved_skill_ids
+                .iter()
+                .any(|id| id == "explicit-demo"),
+            "resolved={:?}",
+            plan.resolved_skill_ids
+        );
+        assert!(
+            !plan
+                .system_prompts
+                .iter()
+                .any(|p| p.contains("explicit-demo") || p.contains("Explicit Demo")),
+            "explicit skill 不应进技能索引: {:?}",
+            plan.system_prompts
+        );
+        assert!(
+            plan.allowed_tool_names.contains(&"web_search".to_string()),
+            "explicit skill 的工具应启用: {:?}",
+            plan.allowed_tool_names
+        );
     }
 
     #[test]

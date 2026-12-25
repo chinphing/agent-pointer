@@ -2637,7 +2637,18 @@ pub fn conversation_preview(messages: &[ChatMessage]) -> String {
             continue;
         }
         if matches!(msg.role, Role::User) {
-            let t = msg.content.trim();
+            // 气泡展示原文优先（`<skill>` 注入块不进预览）。
+            if let Some(bubble) = msg
+                .ui_bindings
+                .as_ref()
+                .and_then(|b| b.bubble_text.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return truncate_chars(bubble, 160);
+            }
+            let content = crate::skills::inject::strip_trailing_skill_blocks(&msg.content);
+            let t = content.trim();
             if !t.is_empty() {
                 return truncate_chars(t, 160);
             }

@@ -1588,11 +1588,14 @@ pub(crate) fn patch_agent_trace_json(
     Ok(n)
 }
 
-/// Conversations whose `runs` rows were reconciled after a process restart
+/// `store_meta` flag: the one-shot historical interrupted-message repair has completed.
+pub(crate) const INTERRUPTED_MESSAGE_REPAIR_META: &str = "interrupted_message_repair_v1";
+
+/// Conversations whose `runs` rows were ever reconciled after a process restart
 /// (`reconcile_interrupted` stamps `error = 'interrupted by server restart'`).
 ///
-/// Scopes the startup message-row repair to conversations that actually had a
-/// run killed by the restart, avoiding a full scan of `messages`.
+/// The stamp stays on the row forever, so this list is only for the one-shot
+/// historical repair. Startup itself uses [`super::runs::non_terminal_conversation_ids`].
 pub(crate) fn interrupted_conversation_ids(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT conversation_id FROM runs
@@ -1604,6 +1607,26 @@ pub(crate) fn interrupted_conversation_ids(conn: &Connection) -> Result<Vec<Stri
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(crate) fn interrupted_message_repair_done_in_conn(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = ?1",
+            params![INTERRUPTED_MESSAGE_REPAIR_META],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("1"))
+}
+
+pub(crate) fn mark_interrupted_message_repair_done_in_conn(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO store_meta(key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![INTERRUPTED_MESSAGE_REPAIR_META],
+    )?;
+    Ok(())
 }
 
 /// Finalize assistant rows left looking live by a dead process.

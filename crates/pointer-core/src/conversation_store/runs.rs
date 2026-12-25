@@ -159,6 +159,24 @@ pub fn set_status(
     Ok(())
 }
 
+/// Conversation ids that still have a queued or running run.
+///
+/// Startup message repair uses this snapshot *before* [`reconcile_interrupted`]
+/// cancels those rows, so each launch only rewrites the conversations killed by
+/// this process restart.
+pub fn non_terminal_conversation_ids(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT conversation_id FROM runs
+         WHERE status IN ('queued', 'running')",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Mark runs interrupted by process restart (no in-memory dispatcher task).
 pub fn reconcile_interrupted(conn: &Connection) -> Result<u32> {
     let ts = now_ms() as i64;
@@ -351,8 +369,12 @@ mod tests {
         insert_queued(&conn, "q1", "c1", TriggerSource::Webhook, "{}", None).unwrap();
         insert_queued(&conn, "r1", "c2", TriggerSource::HttpRuns, "{}", None).unwrap();
         set_status(&conn, "r1", RunStatus::Running, None).unwrap();
+        let mut live = non_terminal_conversation_ids(&conn).unwrap();
+        live.sort();
+        assert_eq!(live, vec!["c1".to_string(), "c2".to_string()]);
         assert_eq!(reconcile_interrupted(&conn).unwrap(), 2);
         assert_eq!(get(&conn, "q1").unwrap().unwrap().status, "cancelled");
         assert_eq!(get(&conn, "r1").unwrap().unwrap().status, "cancelled");
+        assert!(non_terminal_conversation_ids(&conn).unwrap().is_empty());
     }
 }

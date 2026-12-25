@@ -4488,6 +4488,90 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_interrupted_skips_historically_interrupted_conversations() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store
+            .save_all(&[stale_streaming_conv("c-historical")])
+            .unwrap();
+        store
+            .runs_insert_queued(
+                "run-old",
+                "c-historical",
+                crate::dispatcher::TriggerSource::Ipc,
+                "{}",
+                None,
+            )
+            .unwrap();
+        {
+            let conn = store.db.conn.lock();
+            conn.execute(
+                "UPDATE runs
+                 SET status = 'cancelled',
+                     error = 'interrupted by server restart'
+                 WHERE run_id = 'run-old'",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(store.runs_reconcile_interrupted().unwrap(), 0);
+
+        let loaded = store.load_messages("c-historical").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(
+            asst.status, "streaming",
+            "startup reconcile must not rescan conversations whose interrupt stamp is only historical"
+        );
+    }
+
+    #[test]
+    fn historical_interrupted_message_repair_finalizes_leftover_streaming_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store
+            .save_all(&[stale_streaming_conv("c-leftover")])
+            .unwrap();
+        store
+            .runs_insert_queued(
+                "run-leftover",
+                "c-leftover",
+                crate::dispatcher::TriggerSource::Ipc,
+                "{}",
+                None,
+            )
+            .unwrap();
+        {
+            let conn = store.db.conn.lock();
+            conn.execute(
+                "UPDATE runs
+                 SET status = 'cancelled',
+                     error = 'interrupted by server restart'
+                 WHERE run_id = 'run-leftover'",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .repair_historical_interrupted_messages_once()
+                .unwrap(),
+            1
+        );
+        let loaded = store.load_messages("c-leftover").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(asst.status, "done");
+        assert_eq!(
+            store
+                .repair_historical_interrupted_messages_once()
+                .unwrap(),
+            0,
+            "the store_meta flag must short-circuit a replay"
+        );
+    }
+
+    #[test]
     fn finalize_interrupted_messages_skips_conversation_with_live_run() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();

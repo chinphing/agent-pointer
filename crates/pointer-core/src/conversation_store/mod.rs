@@ -106,6 +106,10 @@ impl ConversationStore {
         // Detached: startup only pays one `store_meta` primary-key read. The
         // repair itself runs chunked in the background (no-op once flagged).
         store.spawn_message_count_backfill();
+        // Historical leftover streaming rows are repaired off the startup path.
+        // The stamp on `runs.error` is permanent, so scanning those conversations
+        // on every launch re-reads hundreds of MB of JSON in multi-GB stores.
+        store.spawn_historical_interrupted_message_repair();
         Ok(store)
     }
 
@@ -1518,22 +1522,101 @@ impl ConversationStore {
     /// Cancel queued/running rows left over from a prior process (no live task),
     /// then finalize the assistant rows those dead runs left looking live
     /// (`streaming` / pending tool calls), so reloads stop reviving 「执行中」.
+    ///
+    /// Only conversations that still had a non-terminal run at the start of this
+    /// call are scanned. Historical `interrupted by server restart` stamps stay
+    /// on `runs` forever and must not pull every past conversation back into the
+    /// startup path.
     pub fn runs_reconcile_interrupted(&self) -> Result<u32> {
         self.db.execute_write(|conn| {
+            let conv_ids = runs::non_terminal_conversation_ids(conn)?;
             let n = runs::reconcile_interrupted(conn)?;
-            let conv_ids = persist::interrupted_conversation_ids(conn)?;
             let mut fixed = 0u32;
             for conv_id in &conv_ids {
                 fixed += persist::finalize_interrupted_messages_in_conn(conn, conv_id)?;
             }
-            if fixed > 0 {
-                log::info!(
-                    "conversation_store: finalized {fixed} interrupted message row(s) across {} conversation(s)",
-                    conv_ids.len()
-                );
-            }
+            log::info!(
+                "conversation_store: startup interrupted repair conversations={} finalized={fixed}",
+                conv_ids.len()
+            );
             Ok(n)
         })
+    }
+
+    /// One-shot repair of leftover `streaming` / pending rows in conversations
+    /// whose runs were interrupted by an earlier process restart.
+    ///
+    /// Idempotent via `store_meta`. Each conversation is its own write
+    /// transaction so a multi-GB store never holds the startup lock. Returns
+    /// how many message rows were rewritten (`0` when the flag is already set).
+    pub fn repair_historical_interrupted_messages_once(&self) -> Result<u32> {
+        {
+            let conn = self.db.conn.lock();
+            if persist::interrupted_message_repair_done_in_conn(&conn)? {
+                return Ok(0);
+            }
+        }
+        let conv_ids = {
+            let conn = self.db.conn.lock();
+            persist::interrupted_conversation_ids(&conn)?
+        };
+        let mut fixed = 0u32;
+        for conv_id in &conv_ids {
+            fixed += self.db.execute_write(|conn| {
+                persist::finalize_interrupted_messages_in_conn(conn, conv_id)
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.db
+            .execute_write(persist::mark_interrupted_message_repair_done_in_conn)?;
+        log::info!(
+            "conversation_store: historical interrupted message repair conversations={} finalized={fixed}",
+            conv_ids.len()
+        );
+        Ok(fixed)
+    }
+
+    /// Detached kick-off for [`Self::repair_historical_interrupted_messages_once`].
+    ///
+    /// Delayed so dispatcher startup reconcile and the first UI hydrate are not
+    /// competing with a historical JSON scan. No-op under `cfg(test)`.
+    pub fn spawn_historical_interrupted_message_repair(self: &Arc<Self>) {
+        if cfg!(test) {
+            return;
+        }
+        let done = {
+            let conn = self.db.conn.lock();
+            persist::interrupted_message_repair_done_in_conn(&conn)
+        };
+        match done {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!(
+                    "conversation_store: historical interrupted message repair flag read failed: {e:#}"
+                );
+                return;
+            }
+        }
+        let store = self.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("interrupted-msg-repair".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                match store.repair_historical_interrupted_messages_once() {
+                    Ok(n) => log::info!(
+                        "conversation_store: historical interrupted message repair finished finalized={n}"
+                    ),
+                    Err(e) => log::warn!(
+                        "conversation_store: historical interrupted message repair failed: {e:#}"
+                    ),
+                }
+            })
+        {
+            log::warn!(
+                "conversation_store: historical interrupted message repair thread spawn failed: {e}"
+            );
+        }
     }
 
     /// Finalize stale live-looking assistant rows for one conversation when no

@@ -39,6 +39,11 @@ accessPolicy:
     - skill_read
     - web_search
     - web_fetch
+    - memory
+    - session_search
+    - session_read
+    - cron_job
+    - ask_user
   denyTools: []
 ui:
   userSelectable: true

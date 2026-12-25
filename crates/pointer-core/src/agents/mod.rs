@@ -2627,6 +2627,29 @@ mod builtin_agent_tests {
     }
 
     #[test]
+    fn computer_builtin_allows_memory_session_and_ask_tools() {
+        // computer 需要记忆、历史检索、定时任务和向用户提问的能力。
+        let raw = include_str!("computer/AGENT.md");
+        let agent = load_builtin_agent("computer", raw, "").expect("load builtin computer");
+        for tool in [
+            "memory",
+            "session_search",
+            "session_read",
+            "cron_job",
+            "ask_user",
+        ] {
+            assert!(
+                agent
+                    .def
+                    .access_policy
+                    .allow_tools
+                    .contains(&tool.to_string()),
+                "computer allowTools must include {tool}"
+            );
+        }
+    }
+
+    #[test]
     fn computer_builtin_does_not_expose_locate_element() {
         // Grounding is internal: the pointing tools locate their own target, so
         // the model has no standalone locate tool to call first.

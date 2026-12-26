@@ -22,12 +22,15 @@ pub fn install_channel_outbound_bridge(gateway: Arc<ChannelGateway>, tools: Arc<
     let gw = gateway.clone();
     pointer_core::tools::cron_job::set_deliver_validator(Some(Arc::new(
         move |conversation_id, user_id, deliver| {
-            let owner = im_delivery::owner_from_conversation_id(conversation_id)
-                .or_else(|| {
-                    let uid = user_id.trim();
-                    (!uid.is_empty()).then(|| OwnerId::new(uid))
-                })
-                .ok_or_else(|| "cron deliver: missing owner context".to_string())?;
+            let owner = match gw.desktop_owner() {
+                Some(owner) => owner,
+                None => im_delivery::owner_from_conversation_id(conversation_id)
+                    .or_else(|| {
+                        let uid = user_id.trim();
+                        (!uid.is_empty()).then(|| OwnerId::new(uid))
+                    })
+                    .ok_or_else(|| "cron deliver: missing owner context".to_string())?,
+            };
             let cfg = gw.config_for(&owner);
             im_delivery::validate_deliver_spec(deliver, &owner, &cfg)
         },

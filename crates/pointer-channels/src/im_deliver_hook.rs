@@ -43,6 +43,31 @@ impl ImDeliverHook {
     }
 }
 
+fn resolve_delivery_owner(
+    desktop_owner: Option<OwnerId>,
+    meta: &TriggerMeta,
+    conversation_id: &str,
+    session_user_id: Option<String>,
+) -> Option<OwnerId> {
+    if let Some(owner) = desktop_owner {
+        return Some(owner);
+    }
+    meta.extra
+        .as_ref()
+        .and_then(|v| v.get("ownerId").or_else(|| v.get("owner_id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(OwnerId::new)
+        .or_else(|| owner_from_conversation_id(conversation_id))
+        .or_else(|| {
+            session_user_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(OwnerId::new)
+        })
+}
+
 impl HookIdentity for ImDeliverHook {
     fn override_key(&self) -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed(OVERRIDE_KEY)
@@ -150,24 +175,15 @@ impl ImDeliverHook {
             visible
         };
 
-        let owner = meta
-            .extra
-            .as_ref()
-            .and_then(|v| v.get("ownerId").or_else(|| v.get("owner_id")))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(OwnerId::new)
-            .or_else(|| owner_from_conversation_id(&ctx.conversation_id))
-            .or_else(|| {
-                ctx.state
-                    .session_index
-                    .session_user_id(&ctx.conversation_id)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(OwnerId::new)
-            });
+        let owner = resolve_delivery_owner(
+            self.gateway.desktop_owner(),
+            &meta,
+            &ctx.conversation_id,
+            ctx.state
+                .session_index
+                .session_user_id(&ctx.conversation_id)
+                .ok(),
+        );
         let Some(owner) = owner else {
             let msg = "deliver owner could not be resolved".to_string();
             log::warn!("im_deliver_hook: run_id={} {msg}", ctx.run_id);
@@ -288,5 +304,45 @@ fn last_assistant_reply(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_owner_overrides_job_and_session_owner() {
+        let meta = TriggerMeta {
+            extra: Some(serde_json::json!({"ownerId": "ou_peer"})),
+            ..Default::default()
+        };
+        let owner = resolve_delivery_owner(
+            Some(OwnerId::new("0ceff437d7ba6420a5d7a38e24bf92a8")),
+            &meta,
+            "cron:cron-663b39d6378d:20261226",
+            Some("ou_peer".to_string()),
+        );
+        assert_eq!(
+            owner,
+            Some(OwnerId::new("0ceff437d7ba6420a5d7a38e24bf92a8"))
+        );
+    }
+
+    #[test]
+    fn non_desktop_keeps_existing_owner_resolution_order() {
+        let meta = TriggerMeta {
+            extra: Some(serde_json::json!({"ownerId": "ou_peer"})),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_delivery_owner(
+                None,
+                &meta,
+                "im:feishu:default:ou_peer",
+                Some("session-user".to_string())
+            ),
+            Some(OwnerId::new("ou_peer"))
+        );
     }
 }

@@ -6,7 +6,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::OwnerId;
@@ -277,6 +277,17 @@ impl PairingStore {
             }
         }
         Ok(())
+    }
+
+    /// Move owner-scoped pairing files to another owner namespace when the
+    /// target file does not exist yet. Used on desktop when the owner follows
+    /// the logged-in user id.
+    pub fn migrate_owner_to(&self, from: &OwnerId, to: &OwnerId) -> Result<()> {
+        if self.in_memory || from.is_empty() || to.is_empty() || from == to {
+            return Ok(());
+        }
+        let dir = Self::dir()?;
+        migrate_owner_to_at(&dir, from, to)
     }
 
     /// Move legacy root-level pairing files into a specific owner namespace.
@@ -621,6 +632,42 @@ fn parse_pairing_stem(stem: &str) -> Option<(String, String)> {
     None
 }
 
+fn migrate_owner_to_at(dir: &Path, from: &OwnerId, to: &OwnerId) -> Result<()> {
+    let from_dir = dir.join(from.path_segment());
+    if !from_dir.exists() {
+        return Ok(());
+    }
+    let to_dir = dir.join(to.path_segment());
+    let mut moved = 0usize;
+    for entry in fs::read_dir(&from_dir)? {
+        let entry = entry?;
+        if !entry.path().is_file() {
+            continue;
+        }
+        let target = to_dir.join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        fs::create_dir_all(&to_dir)?;
+        match fs::rename(entry.path(), &target) {
+            Ok(()) => {}
+            Err(_) => {
+                fs::copy(entry.path(), &target)?;
+                fs::remove_file(entry.path())?;
+            }
+        }
+        moved += 1;
+    }
+    if moved > 0 {
+        log::info!(
+            "pairing migrated owner={} -> owner={} files={moved}",
+            from.as_str(),
+            to.as_str()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +814,29 @@ mod tests {
             store.is_allowed(&owner, "feishu", "default", "alice", "disabled", &[], false),
             PairingDecision::Deny
         );
+    }
+
+    #[test]
+    fn migrate_owner_to_moves_files_without_overwriting_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = OwnerId::local_admin();
+        let to = OwnerId::new("0ceff437d7ba6420a5d7a38e24bf92a8");
+        let from_dir = dir.path().join(from.path_segment());
+        let to_dir = dir.path().join(to.path_segment());
+        fs::create_dir_all(&from_dir).unwrap();
+        fs::create_dir_all(&to_dir).unwrap();
+        fs::write(from_dir.join("feishu_default.json"), "{}").unwrap();
+        fs::write(from_dir.join("dingtalk_default.json"), "source").unwrap();
+        fs::write(to_dir.join("dingtalk_default.json"), "target").unwrap();
+
+        migrate_owner_to_at(dir.path(), &from, &to).unwrap();
+
+        assert!(!from_dir.join("feishu_default.json").exists());
+        assert!(to_dir.join("feishu_default.json").exists());
+        assert_eq!(
+            fs::read_to_string(to_dir.join("dingtalk_default.json")).unwrap(),
+            "target"
+        );
+        assert!(from_dir.join("dingtalk_default.json").exists());
     }
 }

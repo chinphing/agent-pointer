@@ -10,6 +10,23 @@ pub fn get_platform_session(state: State<'_, Arc<AppState>>) -> PlatformSessionV
     state.platform_auth.session_view()
 }
 
+fn sync_desktop_channel_owner(
+    gateway: &Arc<pointer_channels::ChannelGateway>,
+    monitors: &Arc<crate::channel_monitor::ChannelMonitorHandle>,
+) {
+    match gateway.sync_desktop_owner() {
+        Ok(Some(owner)) => {
+            log::info!(
+                "channels: desktop owner synced after login owner={}",
+                owner.as_str()
+            );
+            monitors.supervisor().restart(gateway.clone());
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("channels: desktop owner sync failed: {e:#}"),
+    }
+}
+
 /// Mirror of the web server's `GET /api/auth/mode`: `standalone` when no control
 /// plane is bound, `platform` otherwise.
 #[tauri::command]
@@ -24,6 +41,8 @@ pub fn get_auth_mode() -> String {
 #[tauri::command]
 pub async fn open_platform_login(
     state: State<'_, Arc<AppState>>,
+    channel_gateway: State<'_, Arc<pointer_channels::ChannelGateway>>,
+    monitors: State<'_, Arc<crate::channel_monitor::ChannelMonitorHandle>>,
 ) -> Result<PlatformSessionView, String> {
     let auth = state.platform_auth.clone();
     let app = state.inner().clone();
@@ -31,6 +50,7 @@ pub async fn open_platform_login(
         .await
         .map_err(|e| e.to_string())?;
     app.apply_login_credentials(&creds);
+    sync_desktop_channel_owner(channel_gateway.inner(), monitors.inner());
     // 登录预热用户执行环境（**不阻塞登录**）：桌面端是 local 档位，这里建的是该用户
     // 的 home / data 树；服务端容器档位由 server 的登录出口预热沙箱容器。
     if let Some(uid) = app.platform_auth.platform_user_id() {
@@ -111,6 +131,8 @@ pub fn list_token_usage(
 #[tauri::command]
 pub async fn load_platform_session_persisted(
     state: State<'_, Arc<AppState>>,
+    channel_gateway: State<'_, Arc<pointer_channels::ChannelGateway>>,
+    monitors: State<'_, Arc<crate::channel_monitor::ChannelMonitorHandle>>,
 ) -> Result<bool, String> {
     let creds = state
         .platform_auth
@@ -119,6 +141,7 @@ pub async fn load_platform_session_persisted(
         .map_err(|e| e.to_string())?;
     if let Some(c) = creds {
         state.apply_login_credentials(&c);
+        sync_desktop_channel_owner(channel_gateway.inner(), monitors.inner());
         // 恢复登录态后装配已启用插件（工具 / 技能 / 钩子）：重启即就位。
         let owner =
             pointer_core::platform_auth::owner_user_id(&state.platform_auth).unwrap_or_default();
@@ -135,8 +158,10 @@ pub async fn load_platform_session_persisted(
 #[tauri::command]
 pub async fn load_platform_session_from_keyring(
     state: State<'_, Arc<AppState>>,
+    channel_gateway: State<'_, Arc<pointer_channels::ChannelGateway>>,
+    monitors: State<'_, Arc<crate::channel_monitor::ChannelMonitorHandle>>,
 ) -> Result<bool, String> {
-    load_platform_session_persisted(state).await
+    load_platform_session_persisted(state, channel_gateway, monitors).await
 }
 
 /// 当前生效的控制面地址（来自构建期注入或 `POINTER_API_BASE`）。

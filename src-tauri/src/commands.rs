@@ -2266,7 +2266,8 @@ pub fn create_cron_job(
         deliver.as_deref(),
         origin_conversation_id.as_deref(),
     );
-    let channel_owner = pointer_channels::config::OwnerId::local_admin();
+    let channel_owner =
+        pointer_channels::config::OwnerId::desktop(state.active_platform_auth().as_ref());
     let channel_cfg = channel_gateway.config_for(&channel_owner);
     pointer_channels::im_delivery::validate_deliver_spec(
         deliver.as_deref(),
@@ -2422,7 +2423,8 @@ pub fn update_cron_job(
             base_deliver.as_deref(),
             target_origin.as_deref(),
         );
-        let channel_owner = pointer_channels::config::OwnerId::local_admin();
+        let channel_owner =
+            pointer_channels::config::OwnerId::desktop(state.active_platform_auth().as_ref());
         let channel_cfg = channel_gateway.config_for(&channel_owner);
         pointer_channels::im_delivery::validate_deliver_spec(
             deliver.as_deref(),
@@ -2467,9 +2469,10 @@ pub fn update_cron_job(
 
 #[tauri::command]
 pub fn list_cron_delivery_targets(
+    state: State<'_, Arc<AppState>>,
     channel_gateway: State<'_, Arc<pointer_channels::ChannelGateway>>,
 ) -> Result<Vec<pointer_channels::im_delivery::DeliveryTargetInfo>, String> {
-    let owner = pointer_channels::config::OwnerId::local_admin();
+    let owner = pointer_channels::config::OwnerId::desktop(state.active_platform_auth().as_ref());
     let cfg = channel_gateway.config_for(&owner);
     Ok(pointer_channels::im_delivery::list_home_delivery_targets(
         &cfg,

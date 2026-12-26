@@ -416,37 +416,6 @@ pub fn run() {
                 log::warn!("skills workspace remap failed: {err:#}");
             }
             drop(_boot_operator);
-            let auth = app_state.platform_auth.clone();
-            let app_for_creds = app_state.clone();
-            tauri::async_runtime::spawn(async move {
-                app_for_creds.start_background_tasks();
-                match auth.load_persisted_session().await {
-                    Ok(Some(creds)) => app_for_creds.apply_login_credentials(&creds),
-                    Ok(None) => {}
-                    Err(e) => log::warn!("platform_auth: persisted session load failed: {e}"),
-                }
-                // 登录 / 会话环境就绪后装配已启用插件（工具 / 技能 / 钩子）：
-                // 进程重启后不必再点一次「启用」。失败只记 warn，原因随错误带出。
-                let owner =
-                    pointer_core::platform_auth::owner_user_id(&app_for_creds.platform_auth)
-                        .unwrap_or_default();
-                if let Err(e) = app_for_creds.apply_plugins_for_user(&owner) {
-                    log::warn!("plugins: assemble at startup failed user={owner}: {e:#}");
-                }
-                if let Err(e) = pointer_core::token_usage_store::finalize_all_stale_accum() {
-                    log::warn!("token_usage_store: startup finalize stale failed: {e}");
-                }
-                if let Err(e) = pointer_core::token_usage_store::flush_pending_reports(&auth).await {
-                    log::warn!("token_usage_store: startup flush failed: {e}");
-                }
-                match pointer_core::token_usage_store::count_unsent_reports() {
-                    Ok(n) if n > 0 => log::warn!(
-                        "token_usage_store: {n} pending usage report(s) still waiting to upload — restart after login or use flush when online"
-                    ),
-                    Ok(_) => {}
-                    Err(e) => log::warn!("token_usage_store: count pending failed: {e}"),
-                }
-            });
             app.manage(app_state.clone());
             app.manage(updater_commands::PendingUpdateState::default());
             // Build the channel gateway BEFORE the dispatcher so the dispatcher
@@ -515,6 +484,50 @@ pub fn run() {
             monitor_handle.start(channel_gateway.clone());
             app.manage(channel_gateway.clone());
             app.manage(Arc::new(monitor_handle));
+            let auth = app_state.platform_auth.clone();
+            let app_for_creds = app_state.clone();
+            let gateway_for_login = channel_gateway.clone();
+            let monitor_supervisor_for_login = monitor_supervisor.clone();
+            tauri::async_runtime::spawn(async move {
+                app_for_creds.start_background_tasks();
+                match auth.load_persisted_session().await {
+                    Ok(Some(creds)) => app_for_creds.apply_login_credentials(&creds),
+                    Ok(None) => {}
+                    Err(e) => log::warn!("platform_auth: persisted session load failed: {e}"),
+                }
+                match gateway_for_login.sync_desktop_owner() {
+                    Ok(Some(owner)) => {
+                        log::info!(
+                            "channels: desktop owner synced after session load owner={}",
+                            owner.as_str()
+                        );
+                        monitor_supervisor_for_login.restart(gateway_for_login.clone());
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::warn!("channels: desktop owner sync failed: {e:#}"),
+                }
+                // 登录 / 会话环境就绪后装配已启用插件（工具 / 技能 / 钩子）：
+                // 进程重启后不必再点一次「启用」。失败只记 warn，原因随错误带出。
+                let owner =
+                    pointer_core::platform_auth::owner_user_id(&app_for_creds.platform_auth)
+                        .unwrap_or_default();
+                if let Err(e) = app_for_creds.apply_plugins_for_user(&owner) {
+                    log::warn!("plugins: assemble at startup failed user={owner}: {e:#}");
+                }
+                if let Err(e) = pointer_core::token_usage_store::finalize_all_stale_accum() {
+                    log::warn!("token_usage_store: startup finalize stale failed: {e}");
+                }
+                if let Err(e) = pointer_core::token_usage_store::flush_pending_reports(&auth).await {
+                    log::warn!("token_usage_store: startup flush failed: {e}");
+                }
+                match pointer_core::token_usage_store::count_unsent_reports() {
+                    Ok(n) if n > 0 => log::warn!(
+                        "token_usage_store: {n} pending usage report(s) still waiting to upload — restart after login or use flush when online"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("token_usage_store: count pending failed: {e}"),
+                }
+            });
             app.manage(Arc::new(
                 pointer_channels::adapters::weixin::qr_login::QrLoginState::new(),
             ));

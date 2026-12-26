@@ -92,7 +92,10 @@ fn dispatch(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("im_send: `text` is required"))?;
 
-    let owner = owner_from_ctx(ctx)?;
+    let owner = match gateway.desktop_owner() {
+        Some(owner) => owner,
+        None => owner_from_ctx(ctx)?,
+    };
     let cfg = gateway.config_for(&owner);
     let targets = resolve_delivery_targets(to, &owner, &cfg);
     if targets.is_empty() {

@@ -15,6 +15,7 @@ import { useChatStore } from './stores/chat'
 import { usePlatformAuthStore } from './stores/platformAuth'
 import { useSettingsStore } from './stores/settings'
 import { useSkillsStore } from './stores/skills'
+import { usePluginsStore } from './stores/plugins'
 import { useChannelAccessStore } from './stores/channelAccess'
 import { isTauriRuntime } from './lib/runtime'
 import { initPlatformWebBase } from './lib/platformUrls'
@@ -80,6 +81,7 @@ const { terminalInputRequest } = storeToRefs(chat)
 const platformAuth = usePlatformAuthStore()
 const settings = useSettingsStore()
 const skills = useSkillsStore()
+const plugins = usePluginsStore()
 const channelAccess = useChannelAccessStore()
 
 const showSettings = ref(false)
@@ -146,7 +148,7 @@ onMounted(() => {
       // 启动时先刷新企业目录元数据（只拉元数据，不下载包），让技能页复用内存数据时目录仍是最新。
       // 失败不阻断启动；仅登录后执行一次。
       await refreshOrgCatalog().catch(() => {})
-      await skills.load()
+      await Promise.all([skills.load(), plugins.load()])
       await checkExternalSkillsOnBoot()
       await chat.init()
       // One-shot, failure-safe: fold the legacy localStorage turn-elapsed blob

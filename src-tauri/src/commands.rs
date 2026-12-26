@@ -930,6 +930,9 @@ pub struct OrgPluginView {
     /// 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。
     #[serde(rename = "avatarUrl")]
     pub avatar_url: String,
+    /// 目录随附的详情预览（标签 / 示例问题 / 自带技能）；旧缓存可能没有。
+    #[serde(default)]
+    pub preview: Option<pointer_core::skills::org_sync::OrgPluginPreview>,
 }
 
 /// 列出企业提供的插件（读上次同步下来的目录缓存，不联网）。
@@ -954,6 +957,7 @@ pub fn list_org_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<OrgPlugin
             size_bytes: item.size_bytes,
             activation: item.activation,
             avatar_url: item.avatar_url.trim().to_string(),
+            preview: item.preview,
         })
         .collect())
 }
@@ -986,6 +990,19 @@ pub async fn org_plugin_avatar(
         .await
         .map_err(|e| format!("{e:#}"))?;
     Ok(path.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不安装）。
+#[tauri::command]
+pub async fn preview_org_plugin(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<pointer_core::skills::org_sync::OrgPluginPreview, String> {
+    use pointer_core::skills::org_sync::{preview_package, PackageKind};
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    preview_package(state.platform_auth.as_ref(), PackageKind::Plugin, &slug)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// 按需安装一个企业插件（`optional` 的走这里；`default_on` 后台已自动下过）。

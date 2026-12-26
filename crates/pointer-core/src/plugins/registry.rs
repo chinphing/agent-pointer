@@ -748,7 +748,7 @@ pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 或非空 `expertType`。
 /// 解析专家包的领域标签：`metadata.tags` 可能是 JSON 字符串（TOML 转义）或数组，
 /// 元素可能是 `{zh, en}` 或纯字符串。只取前 3 个用于卡片展示。
-fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
+pub(crate) fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
     plugin_prompt_list(manifest, "tags", 3)
 }
 
@@ -763,7 +763,7 @@ pub(crate) fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<ser
 }
 
 /// 解析 metadata 中的本地化文本列表（`{zh, en}` 对象或纯字符串），最多 `limit` 条。
-fn plugin_prompt_list(
+pub(crate) fn plugin_prompt_list(
     manifest: &PluginManifest,
     key: &str,
     limit: usize,

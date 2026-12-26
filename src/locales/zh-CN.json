@@ -1222,6 +1222,8 @@
       "externalBanner": "检测到 {count} 个外部专家（Claude Code / Codex），可导入为 Pointer 原生专家",
       "ignore": "忽略",
       "importing": "导入中…",
+      "installFailed": "专家「{name}」加载失败，请重试",
+      "detailLoadFailed": "详情加载失败，可直接召唤下载后查看",
       "probing": "正在检测本机外部专家…",
       "importWebTitle": "导入专家（目录 / zip 路径或 zip 上传）",
       "pathPlaceholder": "例如 /path/to/my-plugin 或 /path/to/plugin.zip",

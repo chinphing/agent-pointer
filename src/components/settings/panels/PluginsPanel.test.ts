@@ -1,10 +1,9 @@
 // @vitest-environment node
 //
-// 插件面板的两个列表必须**并列**渲染：企业提供（按需安装）和本地已安装。
+// 已下载与未下载专家必须共用同一张卡片、同一个网格和同一个「召唤」动作。
 //
-// 曾经把它们串成 v-if / v-else-if / v-else 一条链，结果是：企业只要下发了一个
-// 还没安装的插件，员工本地已装的那几个就整段不渲染——看起来像「自带插件消失了」。
-// 挂载整个面板要拖进 Tauri invoke 与设置 store，这里在 SFC 层面钉住结构。
+// 曾经分成「企业提供」和「本地已安装」两段不同样式的卡片，员工看到同一个专家
+// 下载前后长得不一样；现在合并为 unifiedCards 一张列表。
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 
@@ -18,13 +17,13 @@ function around(marker: string, lines = 8): string {
 }
 
 describe('PluginsPanel 列表条件', () => {
-  it('企业提供区用独立的 v-if', () => {
-    expect(sfc).toContain('v-if="orgPlugins.length"')
+  it('已下载与未下载专家合并成一张列表渲染', () => {
+    expect(sfc).toContain('v-if="unifiedCards.length"')
+    expect(sfc).toContain('v-for="card in unifiedCards"')
+    expect(sfc).not.toContain('v-if="orgPlugins.length"')
   })
 
-  it('本地插件列表不能被串成 v-else', () => {
-    // 列表块必须有自己的 v-if，而不是承接上面那个 v-if 的 v-else。
-    expect(sfc).toContain('v-if="plugins.length" class="space-y-3"')
+  it('列表不能被串成 v-else 链', () => {
     expect(sfc).not.toContain('v-else class="space-y-3"')
     expect(sfc).not.toContain('v-else-if="plugins.length === 0"')
   })
@@ -34,10 +33,11 @@ describe('PluginsPanel 列表条件', () => {
     expect(empty).toContain('settings.plugins.empty')
   })
 
-  it('企业区排在本地列表之前（顺序不影响渲染，但影响可读性）', () => {
-    expect(sfc.indexOf('v-if="orgPlugins.length"')).toBeLessThan(
-      sfc.indexOf('v-if="plugins.length" class="space-y-3"')
-    )
+  it('已下载与未下载专家共用同一套卡片网格', () => {
+    expect(sfc).toContain('card.kind === \'installed\'')
+    expect(sfc).toContain('card.kind === \'org\'')
+    expect(sfc).toContain(':data-plugin-card="card.kind === \'installed\' ? card.plugin.pluginId : undefined"')
+    expect(sfc).toContain(':data-org-plugin-card="card.kind === \'org\' ? card.org.slug : undefined"')
   })
 })
 
@@ -68,13 +68,13 @@ describe('PluginsPanel 头像显示', () => {
     expect(sfc).toContain('orgPluginAvatarPath(slug)')
     expect(sfc).toContain('orgAvatars.value = { ...orgAvatars.value, [slug]: path }')
     expect(sfc).toContain('void resolveOrgAvatar(item.slug)')
-    expect(sfc).toContain(':src="orgAvatarFor(p)"')
-    // 企业「可启用」区不再固定首字占位。
+    expect(sfc).toContain(':src="orgAvatarFor(card.org)!"')
+    // 未下载专家不再固定首字占位，与已下载卡片一样用圆头像或 Sparkles。
     expect(sfc).not.toContain('<PanelGlyph :name="p.name" :seed="p.slug" size="md" />')
   })
 
   it('已安装插件继续用 expertAvatarSrc 读本地包内头像', () => {
-    expect(sfc).toContain('expertAvatarSrc(p.pluginId, p.avatar)')
+    expect(sfc).toContain('expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)')
     expect(sfc).toContain('expertAvatarSrc(detailPlugin.pluginId, detailPlugin.avatar)')
   })
 })
@@ -98,7 +98,7 @@ describe('PluginsPanel 导入菜单稳定性', () => {
   })
 })
 
-describe('PluginsPanel 打开时刷新企业目录元数据', () => {
+describe('PluginsPanel 加载刷新与技能页同口径', () => {
   it('头部不再有手动刷新按钮', () => {
     expect(sfc).not.toContain('RefreshCw')
     expect(sfc).not.toContain('settings.plugins.refreshTitle')
@@ -107,25 +107,56 @@ describe('PluginsPanel 打开时刷新企业目录元数据', () => {
     expect(header).not.toContain('@click="refresh"')
   })
 
-  it('onMounted 先 await refreshOrgCatalog 再刷新列表，probeExternal 并行', () => {
-    expect(sfc).toContain('refreshOrgCatalog')
+  it('打开面板时重新刷新企业目录，名称/预览不滞留启动快照', () => {
     const mountStart = sfc.indexOf('onMounted(')
     expect(mountStart).toBeGreaterThanOrEqual(0)
     const mount = sfc.slice(mountStart, sfc.indexOf('onUnmounted', mountStart))
     expect(mount).toContain('void loadPanel()')
+    expect(mount).not.toContain('if (!pluginsStore.loaded)')
     expect(mount).toContain('void probeExternal()')
+  })
 
-    const loadStart = sfc.indexOf('async function loadPanel()')
-    expect(loadStart).toBeGreaterThanOrEqual(0)
-    const loadBody = sfc.slice(loadStart, sfc.indexOf('async function refresh()', loadStart))
-    const orgIdx = loadBody.indexOf('await refreshOrgCatalog().catch(() => {})')
-    const refreshIdx = loadBody.indexOf('await refresh()')
-    expect(orgIdx, 'loadPanel 应先拉企业目录元数据').toBeGreaterThanOrEqual(0)
-    expect(refreshIdx, '元数据刷新后再刷新列表').toBeGreaterThan(orgIdx)
+  it('由 store 刷新目录并并行拉本地/企业列表', () => {
+    expect(sfc).toContain('await pluginsStore.load({ refreshCatalog: true })')
+    expect(sfc).not.toContain('refreshOrgCatalog')
+    expect(sfc).not.toContain('listOrgPlugins')
   })
 
   it('refresh() 保留给安装 / 启用 / 停用等操作后的列表刷新', () => {
     expect(sfc).toContain('async function refresh()')
-    expect(sfc).toContain('await refresh()')
+    expect(sfc).toContain('await pluginsStore.reload()')
+  })
+})
+
+describe('PluginsPanel 企业专家只给召唤动作', () => {
+  it('未下载专家卡片点击即召唤，自动下载安装，不再有单独导入按钮', () => {
+    expect(sfc).toContain('@click.stop="summonOrgExpert(card.org)"')
+    expect(sfc).toContain('pluginsStore.install(p.slug)')
+    expect(sfc).toContain("t('common.summon')")
+    expect(sfc).not.toContain('installOrgPluginFromCatalog')
+    expect(sfc).not.toContain("t('settings.plugins.import')\n")
+  })
+
+  it('加载中在按钮上反馈，卡片展示专家描述', () => {
+    expect(sfc).toContain("orgInstalling === card.org.slug ? t('common.loading') : t('common.summon')")
+    expect(sfc).toContain("card.org.description || t('settings.plugins.noDesc')")
+  })
+
+  it('未下载专家同样可点开详情，详情弹窗里也能直接召唤', () => {
+    expect(sfc).toContain('openOrgDetail(card.org)')
+    expect(sfc).toContain('v-if="detailOrg"')
+    expect(sfc).toContain('summonOrgExpert(detailOrg)')
+    expect(sfc).toContain("card.kind === 'org' && openMenuId === orgMenuKey(card.org)")
+  })
+
+  it('未下载专家详情优先用目录随附预览，旧目录才按需解析包内元数据', () => {
+    expect(sfc).toContain('detailOrg.value.preview')
+    expect(sfc).toContain('if (!org.preview) void ensureOrgPreview(org.slug)')
+    expect(sfc).toContain('previewOrgPlugin(slug)')
+    expect(sfc).toContain('detailOrgPreview')
+    expect(sfc).toContain('detailOrgSkills.length')
+    expect(sfc).toContain('detailOrgQuickPrompts.length')
+    expect(sfc).toContain('summonOrgExpert(detailOrg, prompt)')
+    expect(sfc).toContain('orgCardTags(card.org).length')
   })
 })

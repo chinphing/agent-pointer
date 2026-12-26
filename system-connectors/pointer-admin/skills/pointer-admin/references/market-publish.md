@@ -112,6 +112,8 @@ python3 {baseDir}/scripts/publish_package.py \
 
 控制面下发插件目录时用 `payload.pluginId` 定安装目录，缺了会被拒绝下发，所以这一步不能省。`--dry-run` 输出里的 `pluginId` 就是将要写入的值；正式发布的摘要里也会带 `pluginId`。
 
+控制面在发布插件时会从包内 `pointer-plugin.toml` 与 `skills/*/SKILL.md` 解析详情预览（`description` / `tags` / `quickPrompts` / `defaultInitPrompt` / `skills` / `isExpert`），存成侧车 JSON 并随 `/auth/partner/plugins` 目录条目下发；该字段不计入 `catalogHash`。历史版本可用 `pointer-admin backfill-previews` 回填，服务启动时也会自动幂等回填一次。
+
 ### 连接器发布与 `connector.json` 自动回填
 
 发布 `--kind connector` 时，如果没显式传 `--name` / `--description`，脚本会从打包后的 zip 根目录读取 `connector.json`（`convert_workbuddy.py --connectors` 生成，含 `name` / `description`）并回填到上传字段：
@@ -136,9 +138,19 @@ python3 {baseDir}/scripts/convert_workbuddy.py --all \
   --report /path/to/report.json
 ```
 
-产物：`pointer-plugin.toml`（`[plugin] id = "workbuddy.<slug>"`，按实际内容写 `[skills]` / `[agents]` / `[rules]` / `[hooks]` / `[[mcp_servers.server]]` / `[metadata]`）、`skills/<dir>/SKILL.md`（frontmatter 规范化，工具名映射到 Pointer 工具）、`agents/<id>/AGENT.md`（`role = "worker"`、`defaultSkillIds`）、`hooks/hooks.json`，其余文件原样拷贝；`.mcp.json` 转成 `[[mcp_servers.server]]`。脚本只依赖标准库。
+产物：`pointer-plugin.toml`（`[plugin] id = "workbuddy.<slug>"`，按实际内容写 `[skills]` / `[agents]`（含 `lead`） / `[rules]` / `[hooks]` / `[[mcp_servers.server]]` / `[metadata]`）、`skills/<dir>/SKILL.md`（frontmatter 规范化，工具名映射到 Pointer 工具）、`agents/<id>/AGENT.md`（`role = "worker"`、`baseAgent = "general"`、`defaultSkillIds`）、`hooks/hooks.json`、`settings.json`（`{"agent": "<lead>"}`），其余文件原样拷贝；`.mcp.json` 转成 `[[mcp_servers.server]]`。脚本只依赖标准库。
 
-转换完再按上面的 `publish_package.py --kind plugin --path <out>/workbuddy.<slug> --slug workbuddy.<slug>` 发布（插件 id 会自动写进 `payload.pluginId`）。
+转换规则：
+
+- **Lead**：`expertType = "team"` 时 lead 取 `teamInfo.leadAgent`（缺省 `agentName`），保留 lead 与 `teamInfo.memberAgents` / `agents` 列表中的成员；`expertType = "agent"` 时只转 `agentName` 指向的那个 agent，同目录本地化副本跳过并记进报告的 `skipped_agents`。lead 同时写入 `[agents] lead` 与 `settings.json`。
+- **base agent 继承**：每个 agent 写入 `baseAgent = "general"`，在 Pointer 里由会话召唤时继承 general 的工具 / 技能 / 提示词（无需再手写 `accessPolicy`）。
+- **头像**：`plugin.json.avatar` 声明的文件另存为 `avatars/000-avatar.<ext>`，保证 Pointer 按字典序取 `avatars/` 首张时命中；agent 头像优先 `members[].avatar`，否则用插件头像。
+- **展示名**：专家卡片标题与 WorkBuddy 一致，优先 `profession.zh/en`（职业名，如「独立创业教练」）；`profession` 缺失或与 `displayName` 写反时，用本机 WorkBuddy 元数据（`storage/*/global/expert.json`、`app/cache/experts/manifest.json`）补齐，再回退 `displayName.zh/en` → agent 标题（括号内职业名或中文 H1）→ `name`。agent 展示名（人格名）优先元数据 `name`，再回退 `displayName` / agent `displayName` → `members[].name` → 插件名 → `name`。
+- **重复包**：`--all` 按 `plugin.json.name` 去重，同一插件只保留一份（优先目录名与插件名一致的那个），跳过的目录记进报告 `skipped_duplicates`。
+- **技能默认值**：agent frontmatter 的 `skills` 映射到 `defaultSkillIds`；未写时回落到 `plugin.json.skills` 清单，清单也缺失则用包内全部已转换技能（报告里 `skills_source` 标 `agent` / `plugin` / `none`）。
+- **报告**：每个专家带 `lead` / `avatar` / `skipped_agents` / `warnings` / `agents[].skills_source`；`dependencies`（连接器 / MCP）未映射时保留在 `[metadata]` 并写 warning。
+
+转换完再按上面的 `publish_package.py --kind plugin --path <out>/workbuddy.<slug> --slug workbuddy.<slug>` 发布（插件 id 会自动写进 `payload.pluginId`）。新资源不传 `--name` / `--description` 时平台资源名会落到 slug、描述为空；需要平台卡片直接显示中文名 / 描述时，把转换产物 `pointer-plugin.toml` 里的 `[plugin].name` / `description` 一并传进去（已有资源不传则保留原名）。
 
 ### 从 WorkBuddy 连接器市场转换连接器包
 

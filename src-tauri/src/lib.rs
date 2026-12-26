@@ -601,6 +601,7 @@ pub fn run() {
             commands::list_plugins,
             commands::list_org_plugins,
             commands::org_plugin_avatar,
+            commands::preview_org_plugin,
             commands::install_org_plugin,
             commands::enable_plugin,
             commands::disable_plugin,

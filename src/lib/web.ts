@@ -1872,6 +1872,10 @@ export async function listOrgPlugins(): Promise<import('../types/plugin').OrgPlu
   return []
 }
 
+export async function previewOrgPlugin(): Promise<import('../types/plugin').OrgPluginPreview> {
+  throw new Error('企业专家详情仅在桌面端可用')
+}
+
 export async function installOrgPlugin(): Promise<void> {
   throw new Error('企业专家下发仅在桌面端可用')
 }

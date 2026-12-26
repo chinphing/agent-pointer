@@ -135,6 +135,20 @@ impl Boot {
             Err(err) => log::warn!("资源头像回填失败：{err:#}"),
         }
 
+        // 插件详情预览回填：历史插件版本没有 preview 侧车文件；启动时解析一次并落盘，
+        // 保证目录接口可直接下发标签/示例问题/自带技能，客户端详情不再下载整包。
+        match crate::versions::backfill_plugin_previews(&store, &self.config.data_dir).await {
+            Ok(report) if report.scanned > 0 => log::info!(
+                "插件详情预览回填：扫描 {} 个版本，写入 {}，跳过 {}，失败 {}",
+                report.scanned,
+                report.written,
+                report.skipped,
+                report.failed
+            ),
+            Ok(_) => {}
+            Err(err) => log::warn!("插件详情预览回填失败：{err:#}"),
+        }
+
         let app = crate::app::build_app(AppState::new(store, self.config.clone()));
         let listener = tokio::net::TcpListener::bind(addr)
             .await

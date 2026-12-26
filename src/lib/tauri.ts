@@ -1193,6 +1193,12 @@ export async function listOrgPlugins(): Promise<import('../types/plugin').OrgPlu
   return await invoke<import('../types/plugin').OrgPluginView[]>('list_org_plugins')
 }
 
+export async function previewOrgPlugin(
+  slug: string
+): Promise<import('../types/plugin').OrgPluginPreview> {
+  return await invoke<import('../types/plugin').OrgPluginPreview>('preview_org_plugin', { slug })
+}
+
 export async function installOrgPlugin(slug: string): Promise<void> {
   await invoke('install_org_plugin', { slug })
 }

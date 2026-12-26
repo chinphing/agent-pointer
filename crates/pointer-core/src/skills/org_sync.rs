@@ -14,12 +14,13 @@
 //! 用户树里的 org/user-dist 副本不受 curator 归档；cache 也不进 curator。
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::env::Environment;
 
@@ -617,6 +618,10 @@ pub struct RemoteSkill {
     /// 空串表示没有头像；不进目录哈希，旧缓存缺这个字段也能正常反序列化。
     #[serde(default, rename = "avatarUrl")]
     pub avatar_url: String,
+    /// 插件详情预览（控制面发布时解析好随目录下发）；旧缓存/旧控制面缺省为 None。
+    /// 不进目录哈希：补预览字段不触发客户端重同步。
+    #[serde(default)]
+    pub preview: Option<OrgPluginPreview>,
 }
 
 fn default_skill_library() -> String {
@@ -641,6 +646,44 @@ pub struct Catalog {
     pub skills: Vec<RemoteSkill>,
     #[serde(default, rename = "catalogHash")]
     pub catalog_hash: String,
+}
+
+/// 未下载企业插件详情里的中英标签 / 提示词。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OrgPluginPreviewTag {
+    #[serde(default)]
+    pub zh: String,
+    #[serde(default)]
+    pub en: String,
+}
+
+/// 未下载企业插件详情里的自带技能摘要。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OrgPluginPreviewSkill {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// 未下载企业插件的详情预览（从 zip 内 manifest / SKILL.md 解析，不落盘安装）。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgPluginPreview {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<OrgPluginPreviewTag>,
+    #[serde(default)]
+    pub quick_prompts: Vec<OrgPluginPreviewTag>,
+    #[serde(default)]
+    pub default_init_prompt: Option<OrgPluginPreviewTag>,
+    #[serde(default)]
+    pub skills: Vec<OrgPluginPreviewSkill>,
+    #[serde(default)]
+    pub is_expert: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1525,6 +1568,135 @@ pub async fn install_package(
     install_item(auth, kind, item, auth.platform_user_id().as_deref()).await
 }
 
+/// 未下载企业插件的详情预览：拉 zip 到内存，解析 manifest 与技能摘要，不落盘安装。
+pub async fn preview_package(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    slug: &str,
+) -> Result<OrgPluginPreview> {
+    if kind != PackageKind::Plugin {
+        return Err(anyhow!("仅插件支持详情预览"));
+    }
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return Err(anyhow!("缺少插件 slug"));
+    }
+    let cached = read_catalog_cache(kind)
+        .into_iter()
+        .find(|item| item.slug == slug);
+    let item = match cached {
+        Some(item) => item,
+        None => fetch_catalog(auth, kind)
+            .await?
+            .skills
+            .into_iter()
+            .find(|item| item.slug == slug)
+            .ok_or_else(|| anyhow!("企业未提供该包：{slug}"))?,
+    };
+    let bytes = download_package(auth, &item.url).await?;
+    let mut preview = parse_plugin_preview(&bytes)?;
+    if preview.description.trim().is_empty() {
+        preview.description = item.description.clone();
+    }
+    Ok(preview)
+}
+
+fn parse_plugin_preview(bytes: &[u8]) -> Result<OrgPluginPreview> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).context("无法读取插件 zip 文件")?;
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(Result::ok)
+        .map(|name| name.to_string())
+        .collect();
+    let manifest_path = names
+        .iter()
+        .filter(|name| name.rsplit('/').next() == Some("pointer-plugin.toml"))
+        .min_by_key(|name| (name.matches('/').count(), name.len()))
+        .cloned()
+        .ok_or_else(|| anyhow!("插件包缺少 pointer-plugin.toml"))?;
+    let mut manifest_text = String::new();
+    archive
+        .by_name(&manifest_path)
+        .context("读取 pointer-plugin.toml 失败")?
+        .read_to_string(&mut manifest_text)
+        .context("读取 pointer-plugin.toml 失败")?;
+    let manifest = crate::plugins::manifest::parse(&manifest_text)?;
+    let is_expert = crate::plugins::registry::is_expert_manifest(&manifest);
+    let to_preview_tag = |tag: crate::plugins::registry::PluginTagView| OrgPluginPreviewTag {
+        zh: tag.zh,
+        en: tag.en,
+    };
+    let tags = crate::plugins::registry::plugin_tags(&manifest)
+        .into_iter()
+        .map(to_preview_tag)
+        .collect();
+    let quick_prompts = crate::plugins::registry::plugin_prompt_list(&manifest, "quickPrompts", 6)
+        .into_iter()
+        .map(to_preview_tag)
+        .collect();
+    let default_init_prompt =
+        crate::plugins::registry::plugin_prompt_list(&manifest, "defaultInitPrompt", 1)
+            .into_iter()
+            .next()
+            .map(to_preview_tag);
+
+    let mut skills = Vec::new();
+    if is_expert {
+        if let Some(dir_ref) = &manifest.skills {
+            let rel = dir_ref.path.trim().trim_matches('/');
+            if !rel.is_empty() {
+                let root_prefix = manifest_path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| format!("{dir}/"))
+                    .unwrap_or_default();
+                let prefix = format!("{root_prefix}{rel}/");
+                for name in &names {
+                    let Some(rest) = name.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    let mut parts = rest.split('/');
+                    let (Some(_skill_dir), Some(file), None) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    if !file.eq_ignore_ascii_case("SKILL.md") {
+                        continue;
+                    }
+                    let Ok(mut entry) = archive.by_name(name) else {
+                        continue;
+                    };
+                    let mut text = String::new();
+                    if entry.read_to_string(&mut text).is_err() {
+                        continue;
+                    }
+                    if let Ok((id, name, description)) =
+                        external::skill_summary_from_md(&text)
+                    {
+                        skills.push(OrgPluginPreviewSkill {
+                            id,
+                            name,
+                            description,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    skills.dedup_by(|a, b| a.id == b.id);
+
+    Ok(OrgPluginPreview {
+        description: manifest.plugin.description.clone(),
+        tags,
+        quick_prompts,
+        default_init_prompt,
+        skills,
+        is_expert,
+    })
+}
+
 /// 启用一个企业包：从**目录缓存**取元数据 → 下载 → 落到共享缓存 → 物化到该用户树。
 ///
 /// 与 [`install_package`] 共用同一段下载/落盘/物化逻辑，区别只在元数据来源：
@@ -1845,6 +2017,7 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
         library: "org".to_string(),
         url: format!("/auth/partner/skills/{slug}/1.0.0/download"),
         avatar_url: String::new(),
+        preview: None,
     }
 }
 
@@ -1860,6 +2033,47 @@ mod tests {
             skills,
             catalog_hash: "c".into(),
         }
+    }
+
+    fn demo_plugin_zip() -> Vec<u8> {
+        use std::io::Write;
+
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("workbuddy.demo/pointer-plugin.toml", opts)
+                .unwrap();
+            zw.write_all(
+                r#"[plugin]
+id = "workbuddy.demo"
+name = "演示专家"
+version = "1.0.0"
+api_version = "v1"
+description = "演示专家简介"
+
+[skills]
+path = "skills/"
+
+[metadata]
+source = "workbuddy-expert"
+tags = '[{"zh":"演示","en":"Demo"}]'
+quickPrompts = '[{"zh":"帮我看看","en":"Help me"}]'
+defaultInitPrompt = '{"zh":"开始演示","en":"Start demo"}'
+expertType = "agent"
+"#
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("workbuddy.demo/skills/demo-kb/SKILL.md", opts)
+                .unwrap();
+            zw.write_all(
+                "---\nname: demo-kb\ndescription: 演示技能\n---\n# body\n".as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        buf
     }
 
     /// 「全部启用」集合（install key 口径），绝大多数用例只关心这条路径。
@@ -3216,6 +3430,133 @@ mod tests {
             .await
             .expect("bad slug")
             .is_none());
+
+        crate::storage::clear_test_app_data_dir();
+        drop(_guard);
+    }
+
+    #[test]
+    fn parse_plugin_preview_reads_tags_prompts_and_skills() {
+        let buf = demo_plugin_zip();
+        let preview = parse_plugin_preview(&buf).expect("parse preview");
+        assert_eq!(preview.description, "演示专家简介");
+        assert_eq!(
+            preview.tags,
+            vec![OrgPluginPreviewTag {
+                zh: "演示".into(),
+                en: "Demo".into(),
+            }]
+        );
+        assert_eq!(preview.quick_prompts.len(), 1);
+        assert_eq!(preview.quick_prompts[0].zh, "帮我看看");
+        assert_eq!(
+            preview.default_init_prompt.as_ref().map(|t| t.zh.as_str()),
+            Some("开始演示")
+        );
+        assert!(preview.is_expert);
+        assert_eq!(
+            preview.skills,
+            vec![OrgPluginPreviewSkill {
+                id: "demo-kb".into(),
+                name: "demo-kb".into(),
+                description: "演示技能".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn catalog_item_deserializes_shipped_plugin_preview() {
+        let raw = r#"{
+            "plugins": [{
+                "slug": "workbuddy.demo",
+                "name": "演示专家",
+                "version": "1.0.0",
+                "hash": "h1",
+                "url": "/auth/partner/plugins/workbuddy.demo/1.0.0/download",
+                "preview": {
+                    "description": "演示专家简介",
+                    "tags": [{"zh": "演示", "en": "Demo"}],
+                    "quickPrompts": [{"zh": "帮我看看", "en": "Take a look"}],
+                    "defaultInitPrompt": {"zh": "开始演示", "en": "Start"},
+                    "skills": [{"id": "demo-kb", "name": "demo-kb", "description": "演示技能"}],
+                    "isExpert": true
+                }
+            }],
+            "catalogHash": "c1"
+        }"#;
+        let catalog: Catalog = serde_json::from_str(raw).expect("catalog json");
+        let preview = catalog.skills[0]
+            .preview
+            .as_ref()
+            .expect("目录应带 preview");
+        assert_eq!(preview.description, "演示专家简介");
+        assert_eq!(preview.tags[0].zh, "演示");
+        assert_eq!(preview.quick_prompts[0].zh, "帮我看看");
+        assert_eq!(
+            preview.default_init_prompt.as_ref().map(|t| t.zh.as_str()),
+            Some("开始演示")
+        );
+        assert!(preview.is_expert);
+        assert_eq!(preview.skills[0].id, "demo-kb");
+
+        // 旧目录缓存没有 preview 字段也能正常解析。
+        let legacy: Catalog = serde_json::from_str(
+            r#"{"plugins":[{"slug":"old","version":"1.0.0","hash":"h","url":"/x"}],"catalogHash":"c"}"#,
+        )
+        .expect("legacy catalog");
+        assert!(legacy.skills[0].preview.is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_package_downloads_and_parses_without_installing() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let zip = demo_plugin_zip();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/plugins/workbuddy.demo/1.0.0/download"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut item = remote("workbuddy.demo", "h1");
+        item.url = "/auth/partner/plugins/workbuddy.demo/1.0.0/download".into();
+        let plugin_cache = org_plugins_cache_dir().expect("plugin cache");
+        write_catalog_cache(&plugin_cache, &catalog_with(vec![item])).expect("write catalog");
+
+        let auth = PlatformAuthManager::new();
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "tester".into(),
+                nickname: Some("tester".into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        auth.set_request_base_for_test(&server.uri());
+
+        let preview = preview_package(&auth, PackageKind::Plugin, "workbuddy.demo")
+            .await
+            .expect("preview");
+        assert_eq!(preview.description, "演示专家简介");
+        assert_eq!(preview.tags.len(), 1);
+        assert_eq!(preview.skills.len(), 1);
+        // 预览只下载解析，不落到已安装缓存目录。
+        assert!(!plugin_cache.join("workbuddy.demo").exists());
 
         crate::storage::clear_test_app_data_dir();
         drop(_guard);

@@ -1222,6 +1222,8 @@
       "externalBanner": "Found {count} external experts (Claude Code / Codex); import as native Pointer experts",
       "ignore": "Dismiss",
       "importing": "Importing…",
+      "installFailed": "Failed to load expert “{name}”. Please try again.",
+      "detailLoadFailed": "Failed to load details. Summon the expert to download and view.",
       "probing": "Scanning local external experts…",
       "importWebTitle": "Import experts (folder / zip path or zip upload)",
       "pathPlaceholder": "e.g. /path/to/my-plugin or /path/to/plugin.zip",

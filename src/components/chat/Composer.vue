@@ -8,6 +8,7 @@ import { useChatStore } from '../../stores/chat'
 import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { useSettingsStore } from '../../stores/settings'
 import { useSkillsStore } from '../../stores/skills'
+import { usePluginsStore } from '../../stores/plugins'
 import PlatformLoginActions from '../auth/PlatformLoginActions.vue'
 import { resolveAgentUi, resolveLeadAgentUi, composerAgentLabel } from '../../lib/agentUi'
 import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
@@ -15,7 +16,7 @@ import { hasAnyProviderKey } from '../../lib/providerKeys'
 import { sessionSummonsRevision } from '../../lib/sessionSummonsSync'
 import { ensureAgentsCatalog, refreshAgentsCatalog, useAgentsCatalog } from '../../composables/useAgentUi'
 import type { AgentDef, AvailableOrgSkill, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
-import type { OrgPluginView, PluginView } from '../../types/plugin'
+import type { OrgPluginView } from '../../types/plugin'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
 import {
   authorizeConnector,
@@ -30,9 +31,6 @@ import {
   listConnectorMarket,
   listConnectors,
   installConnectorFromMarket,
-  listPlugins,
-  listOrgPlugins,
-  installOrgPlugin,
   orgPluginAvatarPath,
   skillOrgAvatarPath,
   saveChatAttachment,
@@ -165,6 +163,7 @@ const chat = useChatStore()
 const platformAuth = usePlatformAuthStore()
 const settings = useSettingsStore()
 const skillsStore = useSkillsStore()
+const pluginsStore = usePluginsStore()
 const { composerPrefill, composerText, composerAttachments, generating, currentOutboundQueue } = storeToRefs(chat)
 
 const tokenQuotaBlocked = computed(() => platformAuth.tokenQuotaExhausted)
@@ -477,18 +476,18 @@ function applySlashSkill(skill: SlashMenuSkill) {
 const showAddMenu = ref(false)
 const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
 const addMenuUsage = ref<SummonUsage>(readSummonUsage())
-const expertPlugins = ref<PluginView[]>([])
-/** 平台目录里还没安装的企业专家插件。 */
-const orgExpertPlugins = ref<OrgPluginView[]>([])
+const {
+  plugins: expertPlugins,
+  availableOrgPlugins: orgExpertPlugins,
+  installing: orgExpertInstallingSlug,
+  loaded: expertsLoaded
+} = storeToRefs(pluginsStore)
 /** 企业专家插件头像本地缓存（slug → 本地路径）。 */
 const orgExpertAvatars = ref<Record<string, string>>({})
 const orgExpertAvatarPending = new Set<string>()
-/** 正在安装的企业专家 slug（加号菜单显示 loading）。 */
-const orgExpertInstallingSlug = ref<string | null>(null)
 /** 平台未启用技能头像本地缓存（slug → 本地路径）。 */
 const orgSkillAvatars = ref<Record<string, string>>({})
 const orgSkillAvatarPending = new Set<string>()
-const expertsLoaded = ref(false)
 const connectors = ref<ConnectorView[]>([])
 /** 本地已安装连接器（合并市场目录前的原始列表）。 */
 const localConnectors = ref<ConnectorView[]>([])
@@ -688,22 +687,9 @@ function ensureExpertsLoaded(): Promise<void> {
   if (expertsLoaded.value) return Promise.resolve()
   // 预热与打开菜单可能同时触发：复用在途请求，避免重复打 /api/plugins。
   if (expertsLoadPromise) return expertsLoadPromise
-  expertsLoadPromise = (async () => {
-    try {
-      const [local, org] = await Promise.all([
-        listPlugins(),
-        listOrgPlugins().catch(() => [] as OrgPluginView[])
-      ])
-      expertPlugins.value = local
-      orgExpertPlugins.value = org.filter(p => !p.installed)
-      // 只在成功时置位：失败（如登录前的 401）后下次仍可重试。
-      expertsLoaded.value = true
-    } catch (e) {
-      console.error('[composer] load expert plugins failed', e)
-    } finally {
-      expertsLoadPromise = null
-    }
-  })()
+  expertsLoadPromise = pluginsStore.load().finally(() => {
+    expertsLoadPromise = null
+  })
   return expertsLoadPromise
 }
 
@@ -987,20 +973,8 @@ async function selectSummonExpert(id: string) {
   )
   if (org) {
     if (orgExpertInstallingSlug.value) return
-    orgExpertInstallingSlug.value = org.slug
     try {
-      const before = new Set(expertPlugins.value.map(plugin => plugin.pluginId))
-      await installOrgPlugin(org.slug)
-      const [local, orgList] = await Promise.all([
-        listPlugins(),
-        listOrgPlugins().catch(() => [] as OrgPluginView[])
-      ])
-      expertPlugins.value = local
-      orgExpertPlugins.value = orgList.filter(plugin => !plugin.installed)
-      const installed =
-        local.find(plugin => plugin.pluginId === id) ||
-        local.find(plugin => plugin.isExpert && !before.has(plugin.pluginId)) ||
-        local.find(plugin => plugin.name === org.name)
+      const installed = await pluginsStore.install(org.slug)
       if (!installed) {
         console.error('[composer] installed org expert not found', org.slug)
         return
@@ -1008,8 +982,6 @@ async function selectSummonExpert(id: string) {
       void applySummonExpert(installed.pluginId)
     } catch (e) {
       console.error('[composer] install org expert failed', org.slug, e)
-    } finally {
-      orgExpertInstallingSlug.value = null
     }
     return
   }

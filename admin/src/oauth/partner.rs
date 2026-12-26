@@ -514,6 +514,24 @@ async fn list_packages(
                 segment, resource.slug, version.version
             ));
         }
+        // 插件详情预览：发布/上传时已从包内 manifest 与 SKILL.md 解析并落盘。
+        // 目录直接下发后，客户端打开未下载专家详情无需再下载整包。
+        // 与 description 同理，不进 catalogHash（老版本没有 preview 也能正常解析）。
+        if kind == KIND_PLUGIN {
+            match versions::read_preview(&state.config.data_dir, &resource.id, &version.version) {
+                Ok(Some(preview)) => {
+                    item["preview"] = serde_json::to_value(&preview).map_err(ApiError::internal)?;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!(
+                        "读取插件详情预览失败（{}/{}）：{err:#}",
+                        resource.slug,
+                        version.version
+                    );
+                }
+            }
+        }
         items.push(item);
     }
     items.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
@@ -1034,6 +1052,98 @@ mod tests {
         .await
         .expect("download");
         assert_eq!(response.status(), 200);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn plugins_listing_ships_preview_without_touching_catalog_hash() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-plugin-preview");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let plugin = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_PLUGIN,
+            "demo-expert",
+            "示例专家",
+            "目录简介",
+            None,
+            r#"{"pluginId":"com.example.expert"}"#,
+            None,
+        )
+        .await
+        .expect("plugin");
+        let manifest = r#"[plugin]
+id = "com.example.expert"
+name = "示例专家"
+version = "1.0.0"
+description = "包内简介"
+
+[skills]
+path = "skills/"
+
+[metadata]
+source = "workbuddy-expert"
+tags = "[{\"zh\":\"标签\",\"en\":\"Tag\"}]"
+quickPrompts = "[{\"zh\":\"示例问题\",\"en\":\"Example\"}]"
+"#;
+        let zip = versions::build_zip_with_entries(&[
+            ("pointer-plugin.toml", manifest),
+            (
+                "skills/mvp/SKILL.md",
+                "---\nname: mvp\ndescription: 最小可行产品\n---\n",
+            ),
+        ]);
+        let version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &plugin.id,
+            "1.0.0",
+            &zip,
+            Some(&uid),
+        )
+        .await
+        .expect("version");
+        grants::replace_grants(&state.store, &plugin.id, &[Principal::All])
+            .await
+            .expect("grant");
+        versions::publish(&state.store, &plugin.id, &version.id)
+            .await
+            .expect("publish");
+
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+        let list = plugins(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        let arr = list.0["plugins"].as_array().expect("arr");
+        assert_eq!(arr.len(), 1);
+        let preview = &arr[0]["preview"];
+        assert_eq!(preview["description"], "包内简介");
+        assert_eq!(preview["tags"][0]["zh"], "标签");
+        assert_eq!(preview["quickPrompts"][0]["zh"], "示例问题");
+        assert_eq!(preview["isExpert"], true);
+        assert_eq!(preview["skills"][0]["id"], "mvp");
+        let hash_with_preview = list.0["catalogHash"].as_str().expect("hash").to_string();
+
+        // 去掉预览文件：目录仍能列出，但不再带 preview；catalogHash 不变。
+        std::fs::remove_file(versions::preview_path(&data_dir, &plugin.id, "1.0.0"))
+            .expect("remove preview");
+        let without = plugins(State(state.clone()), headers)
+            .await
+            .expect("list without preview");
+        assert_eq!(
+            without.0["catalogHash"].as_str(),
+            Some(hash_with_preview.as_str()),
+            "预览字段不能计入 catalogHash"
+        );
+        assert!(without.0["plugins"][0]["preview"].is_null());
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

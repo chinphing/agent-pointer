@@ -21,11 +21,26 @@
 每个专家包输出到 `<out>/workbuddy.<slug>/`：
 
 - `pointer-plugin.toml`（`[plugin] id = "workbuddy.<slug>"`，按实际内容写 `[skills]` /
-  `[agents]` / `[rules]` / `[hooks]` / `[[mcp_servers.server]]` / `[metadata]`）
+  `[agents]`（含 `lead`） / `[rules]` / `[hooks]` / `[[mcp_servers.server]]` / `[metadata]`）
 - `skills/<dir>/SKILL.md`（frontmatter 规范化为 Pointer 口径，`allowed-tools` 工具名映射）
-- `agents/<id>/AGENT.md`（`role = "worker"`，`skills` 映射到 `defaultSkillIds`）
+- `agents/<id>/AGENT.md`（`role = "worker"`、`baseAgent = "general"`，`skills` 映射到
+  `defaultSkillIds`；agent 未声明技能时回落到 `plugin.json.skills` / 包内全部技能）
 - `hooks/hooks.json`（复杂命令包一层 `hooks/hook_*.sh`）
+- `settings.json`（`{"agent": "<lead>"}`，Pointer 读取口径）
 - 其余文件原样拷贝（`.mcp.json` 会转成 `[[mcp_servers.server]]`）
+
+Lead / 头像 / 展示名规则：
+
+- `expertType = "team"`：lead 取 `teamInfo.leadAgent`（缺省 `agentName`），保留 lead +
+  `teamInfo.memberAgents` / `agents` 列表中的成员；`expertType = "agent"`：只转
+  `agentName` 指向的那个 agent（同目录本地化副本跳过并记进报告的 `skipped_agents`）。
+- 头像取 `plugin.json.avatar` 声明的文件，另存为 `avatars/000-avatar.<ext>` 保证
+  Pointer 字典序取首张时命中；agent 头像优先 `members[].avatar`，否则用插件头像。
+- 专家卡片展示名与 WorkBuddy 一致，优先 `profession.zh/en`（职业名，如「独立创业教练」）；
+  `profession` 缺失或与 `displayName` 写反时，用本机 WorkBuddy 元数据补齐，再回退
+  `displayName.zh/en` → agent 标题（括号内职业名或中文 H1）→ `name`。
+- agent 展示名（人格名）优先本机 WorkBuddy 元数据 `name`（如「创迪」），否则
+  `displayName`；再依次回退 agent `displayName` → `members[].name` → 插件名 → `name`。
 
 每个连接器包（`--connectors`）输出到 `<out>/<id>/`：
 
@@ -44,6 +59,7 @@ import json
 import re
 import shutil
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -54,6 +70,7 @@ except Exception:  # pragma: no cover
 
 FRONT_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?", re.S)
 SLUG_RE = re.compile(r"[^a-z0-9-]+")
+COPY_IGNORE = shutil.ignore_patterns(".DS_Store", "Thumbs.db")
 
 
 def slugify(value: str, fallback: str = "expert") -> str:
@@ -72,6 +89,161 @@ def split_frontmatter(text: str) -> tuple[str | None, str]:
     if not m:
         return None, text
     return m.group(1), text[m.end() :]
+
+
+def localized(value: Any) -> str:
+    """把 WorkBuddy 的 `{zh, en}` 或普通字符串统一成展示文本（优先中文）。"""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        for key in ("zh", "en"):
+            item = value.get(key)
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+        return ""
+    return str(value).strip()
+
+
+def has_cjk(value: str) -> bool:
+    return bool(re.search(r"[\u3400-\u9fff]", value or ""))
+
+
+@lru_cache(maxsize=1)
+def workbuddy_expert_meta_index() -> dict[str, dict[str, Any]]:
+    """读取本机 WorkBuddy 专家元数据（存在时），按 plugin/agent 名索引。
+
+    WorkBuddy 的专家中心元数据（storage/*/global/expert.json 与
+    app/cache/experts/manifest.json）里有比安装包 `plugin.json` 更完整的
+    `profession` / `name`。包内缺失或字段写反时用它补齐；找不到文件时
+    返回空表，转换仍可离线完成。
+    """
+    index: dict[str, dict[str, Any]] = {}
+    home = Path.home() / ".workbuddy"
+
+    def add(entry: dict[str, Any]) -> None:
+        if not isinstance(entry, dict):
+            return
+        for key in (entry.get("pluginName"), entry.get("plugin"), entry.get("agentName")):
+            if isinstance(key, str) and key.strip():
+                existing = index.setdefault(key.strip(), {})
+                for field, value in entry.items():
+                    if value and not existing.get(field):
+                        existing[field] = value
+
+    # 最近使用记录来自服务端，通常比本地 manifest 新，先放。
+    storage = home / "storage"
+    if storage.is_dir():
+        for path in sorted(storage.glob("*/global/expert.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for entry in data.get("recents") or []:
+                add(entry)
+
+    manifest_path = home / "app" / "cache" / "experts" / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        for entry in data.get("experts") or []:
+            add(entry)
+    return index
+
+
+def workbuddy_meta_for(plugin_json: dict[str, Any]) -> dict[str, Any]:
+    index = workbuddy_expert_meta_index()
+    for key in (plugin_json.get("name"), plugin_json.get("agentName")):
+        if isinstance(key, str) and key in index:
+            return index[key]
+    return {}
+
+
+def derive_title_from_agents(source: Path, lead_id: str | None) -> str:
+    """从 agent markdown 标题兜底取专家职业名。
+
+    旧版专家包没有 `profession` / `displayName`：
+    `# 记账账（财务会计专家）` 取括号里的职业名；没有括号时取中文 H1
+    （如本地化副本的 `# 腾讯安全专家`）。
+    """
+    agents_dir = source / "agents"
+    if not agents_dir.is_dir():
+        return ""
+    files = sorted(
+        agents_dir.glob("*.md"),
+        key=lambda p: (0 if lead_id and p.stem == lead_id else 1, p.name),
+    )
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        h1 = ""
+        for line in text.splitlines():
+            if line.startswith("# "):
+                h1 = line[2:].strip()
+                break
+        if not h1:
+            continue
+        m = re.match(r"^.+?[（(]([^（）()]+)[）)]\s*$", h1)
+        if m and has_cjk(m.group(1)):
+            return m.group(1).strip()
+        if has_cjk(h1) and len(h1) <= 40:
+            return h1
+    return ""
+
+
+def resolve_expert_identity(
+    plugin_json: dict[str, Any], source: Path, lead_id: str | None
+) -> tuple[str, str]:
+    """返回 (专家展示名, 来源)。
+
+    与 WorkBuddy 专家卡片一致：优先 `profession`（职业名，如「独立创业教练」），
+    而不是 `displayName`（人格名，如「创迪」）。包内字段缺失或写反时用本机
+    WorkBuddy 元数据补齐，最后才从 agent 标题兜底。
+    """
+    profession = localized(plugin_json.get("profession"))
+    display = localized(plugin_json.get("displayName"))
+    # profession 是纯英文而 displayName 是中文，说明两个字段写反了
+    # （如 well-arch-expert: profession=ArchQ / displayName=卓越架构专家）。
+    if profession and (has_cjk(profession) or not has_cjk(display)):
+        return profession, "profession"
+
+    meta = workbuddy_meta_for(plugin_json)
+    meta_profession = localized(meta.get("profession")) or localized(
+        meta.get("assistantProfession")
+    )
+    if meta_profession:
+        return meta_profession, "workbuddy-catalog"
+    if display:
+        return display, "displayName"
+    derived = derive_title_from_agents(source, lead_id)
+    if derived:
+        return derived, "agent-title"
+    return str(plugin_json.get("name") or "expert"), "name"
+
+
+def path_basename(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/").rstrip("/")
+    return text.rsplit("/", 1)[-1] if text else ""
+
+
+def relative_asset(path: str, out_dir: Path) -> str | None:
+    """校验源包里声明的相对资源路径（如 `avatars/team.png`）确实存在。"""
+    rel = path.strip()
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel:
+        return None
+    cand = (out_dir / rel).resolve()
+    try:
+        cand.relative_to(out_dir.resolve())
+    except ValueError:
+        return None
+    if not cand.is_file():
+        return None
+    return cand.relative_to(out_dir.resolve()).as_posix()
 
 
 def _unquote_scalar(raw: str) -> Any:
@@ -263,7 +435,7 @@ def normalize_skill(skill_dir: Path, out_dir: Path, report: dict[str, Any]) -> s
 
     name = fm.get("name") or skill_dir.name
     name = str(name).strip().replace("/", "-").replace("\\", "-")
-    description = fm.get("description") or fm.get("summary") or fm.get("title")
+    description = localized(fm.get("description")) or localized(fm.get("summary")) or localized(fm.get("title"))
     if not description:
         description = first_paragraph(body)
     if not description:
@@ -289,7 +461,7 @@ def normalize_skill(skill_dir: Path, out_dir: Path, report: dict[str, Any]) -> s
     dst = out_dir / "skills" / skill_dir.name
     if dst.exists():
         shutil.rmtree(dst)
-    shutil.copytree(skill_dir, dst)
+    shutil.copytree(skill_dir, dst, ignore=COPY_IGNORE)
     (dst / "SKILL.md").write_text(
         "---\n" + emit_yaml(out_fm) + "---\n" + body.lstrip("\r\n"),
         encoding="utf-8",
@@ -307,21 +479,71 @@ def normalize_skill(skill_dir: Path, out_dir: Path, report: dict[str, Any]) -> s
     return name
 
 
-def normalize_agent(agent_file: Path, out_dir: Path, plugin_meta: dict[str, Any], skill_map: dict[str, str], report: dict[str, Any]) -> None:
+AVATAR_EXTS = ("png", "jpg", "jpeg", "webp", "svg")
+
+
+def image_files(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    return sorted(
+        p
+        for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower().lstrip(".") in AVATAR_EXTS
+    )
+
+
+def resolve_plugin_avatar(plugin_json: dict[str, Any], out_dir: Path) -> str | None:
+    """返回插件头像相对路径。
+
+    Pointer 的插件头像取 `avatars/` 下字典序第一张图；源包 `plugin.json.avatar`
+    声明了正确头像时，复制一份为 `avatars/000-avatar.<ext>` 保证排第一（保留原文件）。
+    """
+    declared = plugin_json.get("avatar")
+    if isinstance(declared, str):
+        rel = relative_asset(declared, out_dir)
+        if rel:
+            src = out_dir / rel
+            avatars = out_dir / "avatars"
+            avatars.mkdir(parents=True, exist_ok=True)
+            target = avatars / f"000-avatar{src.suffix.lower()}"
+            if src.resolve() != target.resolve():
+                shutil.copy2(src, target)
+            return target.relative_to(out_dir).as_posix()
+    images = image_files(out_dir / "avatars")
+    if images:
+        return images[0].relative_to(out_dir).as_posix()
+    return None
+
+
+def normalize_agent(
+    agent_file: Path,
+    out_dir: Path,
+    plugin_meta: dict[str, Any],
+    skill_map: dict[str, str],
+    report: dict[str, Any],
+    *,
+    plugin_avatar: str | None = None,
+    fallback_name: str | None = None,
+    fallback_skills: list[str] | None = None,
+    member: dict[str, Any] | None = None,
+) -> None:
     text = agent_file.read_text(encoding="utf-8", errors="replace")
     raw_fm, body = split_frontmatter(text)
     fm = parse_frontmatter_lenient(raw_fm)
     raw_name = str(fm.get("name") or agent_file.stem)
     agent_id = slugify(raw_name, agent_file.stem)
 
-    display = fm.get("displayName")
-    if isinstance(display, dict):
-        display_name = display.get("zh") or display.get("en")
-    else:
-        display_name = display or fm.get("display_name")
+    display_name = localized(fm.get("displayName")) or localized(fm.get("display_name"))
+    if not display_name and isinstance(member, dict):
+        display_name = localized(member.get("name"))
     if not display_name:
-        display_name = raw_name
-    description = fm.get("description") or plugin_meta.get("description") or display_name
+        display_name = fallback_name or raw_name
+    description = (
+        localized(fm.get("description"))
+        or localized(plugin_meta.get("displayDescription"))
+        or localized(plugin_meta.get("description"))
+        or display_name
+    )
 
     skills_raw = fm.get("skills") or []
     if isinstance(skills_raw, str):
@@ -331,20 +553,29 @@ def normalize_agent(agent_file: Path, out_dir: Path, plugin_meta: dict[str, Any]
         mapped = skill_map.get(str(s), str(s))
         if mapped not in skill_ids:
             skill_ids.append(mapped)
+    skills_source = "agent"
+    if not skill_ids and fallback_skills:
+        skill_ids = list(fallback_skills)
+        skills_source = "plugin"
+    if not skill_ids:
+        skills_source = "none"
 
     out_fm: dict[str, Any] = {
         "id": agent_id,
         "name": str(display_name),
         "description": truncate(str(description), 1024),
         "role": "worker",
+        "baseAgent": "general",
     }
     if skill_ids:
         out_fm["defaultSkillIds"] = skill_ids
+    avatar = None
+    if isinstance(member, dict) and isinstance(member.get("avatar"), str):
+        avatar = relative_asset(member["avatar"], out_dir)
+    avatar = avatar or plugin_avatar
     out_fm["ui"] = {"userSelectable": True, "composerLabel": str(display_name)}
-    if (out_dir / "avatars").is_dir():
-        avatars = sorted((out_dir / "avatars").glob("*.png"))
-        if avatars:
-            out_fm["ui"]["avatar"] = str(Path("avatars") / avatars[0].name)
+    if avatar:
+        out_fm["ui"]["avatar"] = avatar
 
     dst = out_dir / "agents" / agent_id / "AGENT.md"
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -355,6 +586,9 @@ def normalize_agent(agent_file: Path, out_dir: Path, plugin_meta: dict[str, Any]
             "source": agent_file.name,
             "display_name": str(display_name),
             "skills": skill_ids,
+            "skills_source": skills_source,
+            "base_agent": "general",
+            "avatar": avatar,
             "body_len": len(body.strip()),
         }
     )
@@ -467,13 +701,30 @@ def toml_string(value: Any) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def build_manifest(plugin_json: dict[str, Any], plugin_id: str, out_dir: Path, mcp_servers: list[dict[str, Any]], report: dict[str, Any]) -> str:
-    display = plugin_json.get("displayName")
-    if isinstance(display, dict):
-        name = display.get("zh") or display.get("en") or plugin_json.get("name")
-    else:
-        name = display or plugin_json.get("name") or plugin_id
-    desc = plugin_json.get("description") or plugin_json.get("displayDescription") or ""
+def build_manifest(
+    plugin_json: dict[str, Any],
+    plugin_id: str,
+    out_dir: Path,
+    mcp_servers: list[dict[str, Any]],
+    report: dict[str, Any],
+    *,
+    lead_id: str | None = None,
+) -> str:
+    source = Path(report.get("source") or ".")
+    name, name_source = resolve_expert_identity(plugin_json, source, lead_id)
+    report["name"] = name
+    report["name_source"] = name_source
+    desc = (
+        localized(plugin_json.get("displayDescription"))
+        or localized(plugin_json.get("description_zh"))
+        or localized(plugin_json.get("description"))
+        or ""
+    )
+    meta = workbuddy_meta_for(plugin_json)
+    if not has_cjk(desc):
+        meta_desc = localized(meta.get("description"))
+        if has_cjk(meta_desc):
+            desc = meta_desc
     author = plugin_json.get("author")
     if isinstance(author, dict):
         author = author.get("name") or author.get("zh") or author.get("en")
@@ -498,7 +749,10 @@ def build_manifest(plugin_json: dict[str, Any], plugin_id: str, out_dir: Path, m
     if (out_dir / "skills").is_dir() and any((out_dir / "skills").glob("*/SKILL.md")):
         lines += ["[skills]", 'path = "skills/"', ""]
     if (out_dir / "agents").is_dir() and any((out_dir / "agents").glob("*/AGENT.md")):
-        lines += ["[agents]", 'path = "agents/"', ""]
+        lines += ["[agents]", 'path = "agents/"']
+        if lead_id:
+            lines.append(f"lead = {toml_string(lead_id)}")
+        lines.append("")
     if (out_dir / "rules").is_dir() and any((out_dir / "rules").glob("*.md")):
         lines += ["[rules]", 'path = "rules/"', ""]
     if report.get("hooks"):
@@ -532,7 +786,11 @@ def build_manifest(plugin_json: dict[str, Any], plugin_id: str, out_dir: Path, m
         "defaultInitPrompt": plugin_json.get("defaultInitPrompt"),
         "quickPrompts": plugin_json.get("quickPrompts"),
         "expertType": plugin_json.get("expertType"),
+        "agentName": plugin_json.get("agentName"),
+        "teamInfo": plugin_json.get("teamInfo"),
     }
+    if name_source == "name":
+        report["warnings"].append("缺少 profession/displayName，插件名回退为 name")
     deps = plugin_json.get("dependencies")
     if deps:
         meta["dependencies"] = deps
@@ -571,6 +829,9 @@ def convert_one(source: Path, out_root: Path, slug: str | None = None) -> dict[s
         "source": str(source),
         "plugin_id": plugin_id,
         "out": str(out_dir),
+        "lead": None,
+        "avatar": None,
+        "skipped_agents": [],
         "skills": [],
         "agents": [],
         "warnings": [],
@@ -580,13 +841,13 @@ def convert_one(source: Path, out_root: Path, slug: str | None = None) -> dict[s
     }
 
     # Copy everything except manifest and the capability dirs we normalize.
-    skip_top = {".codebuddy-plugin", ".downloaded_at", ".mcp.json", "agents", "skills"}
+    skip_top = {".codebuddy-plugin", ".downloaded_at", ".mcp.json", "agents", "skills", ".DS_Store"}
     for child in source.iterdir():
         if child.name in skip_top:
             continue
         dst = out_dir / child.name
         if child.is_dir():
-            shutil.copytree(child, dst)
+            shutil.copytree(child, dst, ignore=COPY_IGNORE)
             report["copied"].append(child.name + "/")
         elif child.is_file():
             shutil.copy2(child, dst)
@@ -600,14 +861,137 @@ def convert_one(source: Path, out_root: Path, slug: str | None = None) -> dict[s
             skill_map[skill_dir.name] = skill_id
             skill_map[skill_id] = skill_id
 
+    # 专家 agent 未写 `skills` 时：先用 plugin.json.skills（插件级技能清单），
+    # 清单也缺失（部分包靠 skills/ 目录）则回落到本包全部已转换技能。
+    all_skill_ids = [s["id"] for s in report["skills"]]
+    plugin_skills_raw = plugin_json.get("skills")
+    if isinstance(plugin_skills_raw, str):
+        plugin_skills_raw = [plugin_skills_raw]
+    fallback_skills: list[str] = []
+    if isinstance(plugin_skills_raw, list):
+        for item in plugin_skills_raw:
+            mapped = skill_map.get(path_basename(item))
+            if mapped and mapped not in fallback_skills:
+                fallback_skills.append(mapped)
+    if not fallback_skills:
+        fallback_skills = list(all_skill_ids)
+
+    # 识别 agents/*.md 与声明的 lead。WorkBuddy 单专家 expertType=agent 只认
+    # agentName（同目录里可能还有本地化副本，如 TencentSecurityExpert_zh.md）；
+    # 专家团 expertType=team 保留 lead + teamInfo.memberAgents / agents 列表。
     agents_root = source / "agents"
-    if agents_root.is_dir():
-        for agent_file in sorted(agents_root.glob("*.md")):
-            normalize_agent(agent_file, out_dir, plugin_json, skill_map, report)
+    agent_files = sorted(agents_root.glob("*.md")) if agents_root.is_dir() else []
+    parsed_agents: list[tuple[Path, str]] = []
+    for agent_file in agent_files:
+        text = agent_file.read_text(encoding="utf-8", errors="replace")
+        raw_fm, _ = split_frontmatter(text)
+        fm = parse_frontmatter_lenient(raw_fm)
+        raw_name = str(fm.get("name") or agent_file.stem)
+        parsed_agents.append((agent_file, slugify(raw_name, agent_file.stem)))
+
+    lead_raw = ""
+    team = plugin_json.get("teamInfo")
+    if isinstance(team, dict):
+        lead_raw = localized(team.get("leadAgent"))
+    if not lead_raw:
+        lead_raw = localized(plugin_json.get("agentName"))
+    if not lead_raw:
+        for settings_name in ("settings.json", "setting.json"):
+            path = source / settings_name
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(data, dict) and isinstance(data.get("agent"), str):
+                lead_raw = data["agent"].strip()
+                if lead_raw:
+                    break
+
+    lead_id: str | None = None
+    if lead_raw:
+        wanted = slugify(lead_raw)
+        for _, aid in parsed_agents:
+            if aid == wanted or aid == lead_raw:
+                lead_id = aid
+                break
+        if not lead_id:
+            report["warnings"].append(f"声明的 lead `{lead_raw}` 不在 agents/*.md 中")
+
+    expert_type = str(plugin_json.get("expertType") or "agent").strip().lower()
+    selected = list(parsed_agents)
+    skipped: list[str] = []
+    if expert_type == "team":
+        if lead_id:
+            allowed_ids: set[str] = {lead_id}
+            if isinstance(team, dict) and isinstance(team.get("memberAgents"), list):
+                allowed_ids.update(
+                    slugify(str(x)) for x in team["memberAgents"] if str(x).strip()
+                )
+            declared_agents = plugin_json.get("agents")
+            if isinstance(declared_agents, list):
+                for item in declared_agents:
+                    base = path_basename(item)
+                    if base.lower().endswith(".md"):
+                        base = base[:-3]
+                    if base:
+                        allowed_ids.add(slugify(base))
+            selected = [(f, aid) for f, aid in parsed_agents if aid in allowed_ids]
+            skipped = [f.name for f, aid in parsed_agents if aid not in allowed_ids]
+    elif lead_id:
+        selected = [(f, aid) for f, aid in parsed_agents if aid == lead_id]
+        skipped = [f.name for f, aid in parsed_agents if aid != lead_id]
+    elif len(parsed_agents) == 1:
+        lead_id = parsed_agents[0][1]
+    elif parsed_agents:
+        report["warnings"].append(
+            f"未声明可用 lead，{len(parsed_agents)} 个 agent 全部保留，由 Pointer 按唯一 worker 推断"
+        )
+    if not lead_id and len(selected) == 1:
+        lead_id = selected[0][1]
+    report["lead"] = lead_id
+    report["skipped_agents"] = skipped
+
+    plugin_avatar = resolve_plugin_avatar(plugin_json, out_dir)
+    report["avatar"] = plugin_avatar
+
+    members_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(plugin_json.get("members"), list):
+        for member in plugin_json["members"]:
+            if isinstance(member, dict) and member.get("id"):
+                members_by_id[slugify(str(member["id"]))] = member
+
+    meta = workbuddy_meta_for(plugin_json)
+    plugin_display = (
+        localized(meta.get("name"))
+        or localized(plugin_json.get("displayName"))
+    )
+    for agent_file, aid in selected:
+        normalize_agent(
+            agent_file,
+            out_dir,
+            plugin_json,
+            skill_map,
+            report,
+            plugin_avatar=plugin_avatar,
+            fallback_name=plugin_display if len(selected) == 1 else None,
+            fallback_skills=fallback_skills,
+            member=members_by_id.get(aid),
+        )
+
+    if lead_id:
+        # Pointer 读 settings.json（WorkBuddy 源包是 setting.json）；[agents].lead 已是主路径。
+        settings_path = out_dir / "settings.json"
+        if not settings_path.exists():
+            settings_path.write_text(
+                json.dumps({"agent": lead_id}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
     normalize_hooks(plugin_json, out_dir, report)
     mcp_servers = normalize_mcp(source, out_dir, report)
-    manifest = build_manifest(plugin_json, plugin_id, out_dir, mcp_servers, report)
+    manifest = build_manifest(plugin_json, plugin_id, out_dir, mcp_servers, report, lead_id=lead_id)
     (out_dir / "pointer-plugin.toml").write_text(manifest, encoding="utf-8")
     return report
 
@@ -702,7 +1086,7 @@ def convert_connector(
     out_dir = out_root / connector_id
     if out_dir.exists():
         shutil.rmtree(out_dir)
-    shutil.copytree(source, out_dir)
+    shutil.copytree(source, out_dir, ignore=COPY_IGNORE)
 
     report: dict[str, Any] = {
         "source": str(source),
@@ -762,6 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     reports: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
+    skipped_duplicates: list[dict[str, str]] = []
     run_one: Callable[[Path], dict[str, Any]]
     if args.connectors:
         meta_roots: list[Path] = []
@@ -801,6 +1186,36 @@ def main(argv: list[str] | None = None) -> int:
             if not args.source_root:
                 ap.error("--all 需要 --source-root")
             sources = sorted(x for x in args.source_root.iterdir() if x.is_dir() and (x / ".codebuddy-plugin" / "plugin.json").is_file())
+            # WorkBuddy 本地缓存里会残留同一插件的多份安装目录（如带随机后缀的
+            # 临时目录）。按 plugin.json.name 去重，优先保留目录名与插件名一致的。
+            kept: dict[str, Path] = {}
+            deduped: list[Path] = []
+            for source in sources:
+                try:
+                    plugin_name = str(
+                        json.loads(
+                            (source / ".codebuddy-plugin" / "plugin.json").read_text(encoding="utf-8")
+                        ).get("name")
+                        or source.name
+                    )
+                except Exception:
+                    plugin_name = source.name
+                if plugin_name in kept:
+                    prev = kept[plugin_name]
+                    if source.name == plugin_name and prev.name != plugin_name:
+                        skipped_duplicates.append(
+                            {"source": str(prev), "kept": str(source), "plugin_name": plugin_name}
+                        )
+                        deduped[deduped.index(prev)] = source
+                        kept[plugin_name] = source
+                    else:
+                        skipped_duplicates.append(
+                            {"source": str(source), "kept": str(prev), "plugin_name": plugin_name}
+                        )
+                    continue
+                kept[plugin_name] = source
+                deduped.append(source)
+            sources = deduped
         else:
             if not args.source:
                 ap.error("需要 --source 或 --all")
@@ -818,7 +1233,13 @@ def main(argv: list[str] | None = None) -> int:
             failures.append({"source": str(source), "error": str(exc)})
             print(f"FAILED {source.name}: {exc}", file=sys.stderr)
 
-    payload = {"converted": len(reports), "failed": len(failures), "reports": reports, "failures": failures}
+    payload = {
+        "converted": len(reports),
+        "failed": len(failures),
+        "reports": reports,
+        "failures": failures,
+        "skipped_duplicates": skipped_duplicates,
+    }
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

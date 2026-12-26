@@ -325,6 +325,8 @@ export interface RuntimeApi {
   listPlugins(): Promise<import('../types/plugin').PluginView[]>
   /** 企业下发的插件目录（含未安装的）。 */
   listOrgPlugins(): Promise<import('../types/plugin').OrgPluginView[]>
+  /** 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不安装）。 */
+  previewOrgPlugin(slug: string): Promise<import('../types/plugin').OrgPluginPreview>
   /** 按需安装一个企业插件（`optional` 的走这里）。 */
   installOrgPlugin(slug: string): Promise<void>
   enablePlugin(pluginId: string): Promise<import('../types/plugin').PluginView>
@@ -521,6 +523,7 @@ export const importExternalSkills = api.importExternalSkills
 export const dismissExternalSkillsPrompt = api.dismissExternalSkillsPrompt
 export const listPlugins = api.listPlugins
 export const listOrgPlugins = api.listOrgPlugins
+export const previewOrgPlugin = api.previewOrgPlugin
 export const installOrgPlugin = api.installOrgPlugin
 export const enablePlugin = api.enablePlugin
 export const disablePlugin = api.disablePlugin

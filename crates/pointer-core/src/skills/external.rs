@@ -1262,6 +1262,18 @@ fn extract_skill_dir<R: Read + std::io::Seek>(
     Ok(())
 }
 
+/// 从 SKILL.md 原文提取插件详情预览所需的 `(id, name, description)`。
+///
+/// 与 `load_skill_from_dir` 的口径一致：`id` / `name` 都取 frontmatter 的 `name`。
+pub(crate) fn skill_summary_from_md(raw: &str) -> Result<(String, String, String)> {
+    let manifest = parse_skill_md(raw)?;
+    let name = manifest.name.trim().to_string();
+    if name.is_empty() {
+        return Err(anyhow!("SKILL.md frontmatter 缺少 name"));
+    }
+    Ok((name.clone(), name, manifest.description.trim().to_string()))
+}
+
 fn parse_skill_md(raw: &str) -> Result<SkillManifest> {
     let text = raw.trim_start_matches('\u{feff}');
     let mut lines = text.lines();

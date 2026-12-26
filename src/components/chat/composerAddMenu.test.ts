@@ -243,9 +243,8 @@ describe('composer add menu', () => {
   it('lists uninstalled platform skills and experts in the add menu and enables them on click', () => {
     expect(composer).toContain('summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)')
     expect(composer).toContain('summonExpertsFromOrgPlugins(orgExpertPlugins.value')
-    expect(composer).toContain('listOrgPlugins()')
+    expect(composer).toContain('pluginsStore.install(org.slug)')
     expect(composer).toContain('enableAvailableAndWait(selectedWorkerId.value')
-    expect(composer).toContain('installOrgPlugin(org.slug)')
     expect(composer).toContain('orgPluginAvatarPath(item.slug)')
     expect(composer).toContain('skillOrgAvatarPath(item.slug)')
     expect(menu).toContain('skillOrgAvatarSrc(entry.orgSlug, entry.avatar)')
@@ -256,19 +255,18 @@ describe('composer add menu', () => {
     expect(menu).toContain(':disabled="entry.pending"')
   })
 
-  it('preheats the expert catalog once login is ready and dedupes concurrent loads', () => {
+  it('preheats the expert catalog once login is ready and reuses the shared store', () => {
     // 预热：登录态就绪即开始加载专家目录，首次打开加号菜单即可显示专家最近记录
     expect(composer).toContain('watch(\n  needsPlatformLogin,')
     expect(composer).toContain('if (!needsLogin) void ensureExpertsLoaded()')
     // 并发去重：预热与打开菜单同时触发时复用在途 promise
     expect(composer).toContain('if (expertsLoadPromise) return expertsLoadPromise')
-    // 失败（如登录前的 401）不置 expertsLoaded，后续仍可重试
+    // 复用共享 store：加载失败时 loaded 不置位，后续仍可重试
     const start = composer.indexOf('function ensureExpertsLoaded')
     const body = composer.slice(start, composer.indexOf('async function ensureConnectorsLoaded', start))
-    const catchAt = body.indexOf('} catch')
-    expect(catchAt).toBeGreaterThan(0)
-    expect(body.slice(0, catchAt)).toContain('expertsLoaded.value = true')
-    expect(body.slice(catchAt)).not.toContain('expertsLoaded.value = true')
+    expect(body).toContain('pluginsStore.load()')
+    expect(body).not.toContain('listPlugins()')
+    expect(body).not.toContain('listOrgPlugins()')
   })
 
   it('merges uninstalled market connectors into the menu and installs them on click', () => {

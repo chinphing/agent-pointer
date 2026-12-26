@@ -6,7 +6,8 @@ const { t, locale } = useI18n()
 const emit = defineEmits<{ (e: 'summoned'): void }>()
 
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal } from 'lucide-vue-next'
+import { storeToRefs } from 'pinia'
+import { Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal, Loader2 } from 'lucide-vue-next'
 import PanelHeader from '../PanelHeader.vue'
 import PanelGlyph from '../PanelGlyph.vue'
 import PanelSearch from '../PanelSearch.vue'
@@ -16,13 +17,11 @@ import { expertAvatarSrc, orgPluginAvatarSrc } from '../../../lib/summonAvatars'
 import { localizedPrompt } from '../../../lib/summonCatalog'
 import { showScrollbarWhileScrolling } from '../../../lib/autoHideScrollbar'
 import { useSkillsStore } from '../../../stores/skills'
+import { usePluginsStore } from '../../../stores/plugins'
 import { useChatStore } from '../../../stores/chat'
 import {
-  listPlugins,
-  listOrgPlugins,
   orgPluginAvatarPath,
-  refreshOrgCatalog,
-  installOrgPlugin,
+  previewOrgPlugin,
   enablePlugin,
   disablePlugin,
   uninstallPlugin,
@@ -32,9 +31,15 @@ import {
   importExternalPlugin,
   setConversationSummons
 } from '../../../lib/api'
-import type { PluginView, PluginTag, OrgPluginView, ExternalPluginsProbeResult, ImportReport } from '../../../types/plugin'
+import type { PluginView, PluginTag, OrgPluginView, OrgPluginPreview, ExternalPluginsProbeResult, ImportReport } from '../../../types/plugin'
 
-const plugins = ref<PluginView[]>([])
+const pluginsStore = usePluginsStore()
+const {
+  plugins,
+  orgPlugins: orgCatalogPlugins,
+  availableOrgPlugins: orgPlugins,
+  installing: orgInstalling
+} = storeToRefs(pluginsStore)
 const loading = ref(false)
 const busyId = ref('')
 const message = ref('')
@@ -48,17 +53,55 @@ const chat = useChatStore()
 const zipInput = ref<HTMLInputElement | null>(null)
 /** 当前展开详情的插件 id（空 = 全部收起）。 */
 const expandedId = ref('')
+/** 当前展开详情的未下载企业专家 slug（与已安装详情共用同一套弹窗样式）。 */
+const expandedOrgSlug = ref('')
+/** 未下载企业专家的详情预览缓存（slug → 从包内 manifest / SKILL.md 解析的元数据）。 */
+const orgPreviews = ref<Record<string, OrgPluginPreview>>({})
+const orgPreviewLoading = ref('')
+const orgPreviewErrors = ref<Record<string, string>>({})
 const openMenuId = ref('')
 const q = ref('')
 const statusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 
 function toggleDetails(id: string) {
   openMenuId.value = ''
+  expandedOrgSlug.value = ''
   expandedId.value = id
+}
+
+function openOrgDetail(org: OrgPluginView) {
+  openMenuId.value = ''
+  expandedId.value = ''
+  expandedOrgSlug.value = org.slug
+  // 目录已带 preview 时直接展示；只有旧目录缓存（没有 preview）才按需下载整包解析。
+  if (!org.preview) void ensureOrgPreview(org.slug)
+}
+
+/** 按需拉取未下载企业插件的详情预览（带缓存；失败不阻断基础信息展示）。 */
+async function ensureOrgPreview(slug: string) {
+  const fromCatalog = orgCatalogPlugins.value.find(p => p.slug === slug)?.preview
+  if (orgPreviews.value[slug] || fromCatalog || orgPreviewLoading.value === slug) return
+  orgPreviewLoading.value = slug
+  orgPreviewErrors.value = { ...orgPreviewErrors.value, [slug]: '' }
+  try {
+    const preview = await previewOrgPlugin(slug)
+    orgPreviews.value = { ...orgPreviews.value, [slug]: preview }
+  } catch (err: unknown) {
+    orgPreviewErrors.value = {
+      ...orgPreviewErrors.value,
+      [slug]: err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (orgPreviewLoading.value === slug) orgPreviewLoading.value = ''
+  }
 }
 
 function toggleCardMenu(id: string) {
   openMenuId.value = openMenuId.value === id ? '' : id
+}
+
+function orgMenuKey(org: OrgPluginView) {
+  return `org:${org.slug}`
 }
 
 /** 会话级召唤：新建会话、写入 expertId，并关闭设置回到对话。 */
@@ -73,6 +116,7 @@ async function summonExpert(p: PluginView, promptOverride?: string) {
     if (!prompt) prompt = localizedPrompt(p.quickPrompts?.[0], locale.value)
     if (prompt) chat.composerPrefill = prompt
     expandedId.value = ''
+    expandedOrgSlug.value = ''
     openMenuId.value = ''
     emit('summoned')
   } catch (err: unknown) {
@@ -84,6 +128,32 @@ async function summonExpert(p: PluginView, promptOverride?: string) {
 
 const detailPlugin = computed(
   () => plugins.value.find(p => p.pluginId === expandedId.value) ?? null
+)
+const detailPluginOrg = computed(() => {
+  const p = detailPlugin.value
+  if (!p) return undefined
+  return orgCatalogPlugins.value.find(o => o.slug === p.pluginId || o.pluginId === p.pluginId)
+})
+const detailOrg = computed(() => {
+  if (!expandedOrgSlug.value) return null
+  return (
+    orgCatalogPlugins.value.find(p => p.slug === expandedOrgSlug.value) ??
+    orgPlugins.value.find(p => p.slug === expandedOrgSlug.value) ??
+    null
+  )
+})
+const detailOrgPreview = computed(() =>
+  detailOrg.value
+    ? detailOrg.value.preview ?? orgPreviews.value[detailOrg.value.slug] ?? null
+    : null
+)
+const detailOrgQuickPrompts = computed(() =>
+  (detailOrgPreview.value?.quickPrompts ?? [])
+    .map(item => localizedPrompt(item, locale.value))
+    .filter(Boolean)
+)
+const detailOrgSkills = computed(() =>
+  detailOrgPreview.value?.isExpert ? detailOrgPreview.value.skills ?? [] : []
 )
 const detailQuickPrompts = computed(() => {
   const p = detailPlugin.value
@@ -127,6 +197,40 @@ const filteredPlugins = computed(() => {
   })
 })
 
+type PluginCard =
+  | { kind: 'installed'; key: string; plugin: PluginView; org?: OrgPluginView }
+  | { kind: 'org'; key: string; org: OrgPluginView }
+
+/** 已安装专家与企业未下载专家共用一张列表、同一套卡片样式，只按名称排序混排。 */
+const unifiedCards = computed<PluginCard[]>(() => {
+  const keyword = q.value.trim().toLowerCase()
+  const installed: PluginCard[] = filteredPlugins.value.map(p => ({
+    kind: 'installed',
+    key: p.pluginId,
+    plugin: p,
+    // 已下载的包可能还是旧版本；目录里有同一条目时，名称/简介与未下载卡片保持同一口径。
+    org: orgCatalogPlugins.value.find(o => o.slug === p.pluginId || o.pluginId === p.pluginId)
+  }))
+  // 未安装项不属于「已启用 / 已停用」任一状态，只在「全部」页签下展示。
+  const org: PluginCard[] =
+    statusFilter.value === 'all'
+      ? orgPlugins.value
+          .filter(p => {
+            if (!keyword) return true
+            return `${p.name} ${p.description ?? ''} ${p.slug}`.toLowerCase().includes(keyword)
+          })
+          .map(p => ({ kind: 'org' as const, key: `org:${p.slug}`, org: p }))
+      : []
+  const nameOf = (card: PluginCard) =>
+    card.kind === 'installed' ? card.plugin.name : card.org.name
+  return [...installed, ...org].sort((a, b) => nameOf(a).localeCompare(nameOf(b), 'zh-CN'))
+})
+
+function onPluginCardClick(card: PluginCard) {
+  if (card.kind === 'installed') toggleDetails(card.plugin.pluginId)
+  else openOrgDetail(card.org)
+}
+
 function pluginSource(p: PluginView): string {
   if (p.isUserLevel) return t('settings.plugins.sourceUser')
   if (p.scope === 'server') return t('settings.plugins.sourceServer')
@@ -168,6 +272,12 @@ function cardTags(p: PluginView): string[] {
   const tags = (p.tags ?? []).map(expertTagLabel).filter(Boolean)
   if (tags.length) return tags
   return p.capabilities.map(capabilityLabel)
+}
+
+/** 未下载企业专家：目录预览或按需拉回的预览里同样优先展示领域标签。 */
+function orgCardTags(org: OrgPluginView): string[] {
+  const tags = org.preview?.tags ?? orgPreviews.value[org.slug]?.tags ?? []
+  return tags.map(expertTagLabel).filter(Boolean)
 }
 
 const isDesktop = isTauriRuntime()
@@ -242,31 +352,25 @@ const importMenuStyle = computed(() => {
     : { bottom: `${viewH - rect.top + gap}px`, left: `${left}px` }
 })
 
-/** 打开面板：先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。 */
+/** 打开面板：每次重新拉一次企业目录（名称/版本/详情预览可能已更新），再并行刷新列表。 */
 async function loadPanel() {
-  await refreshOrgCatalog().catch(() => {})
-  await refresh()
-}
-
-async function refresh() {
   loading.value = true
   try {
-    plugins.value = await listPlugins()
-    // 企业目录里还没安装的（optional）：只列出来，员工点了才下载。
-    try {
-      orgPlugins.value = (await listOrgPlugins()).filter(p => !p.installed)
-    } catch {
-      orgPlugins.value = []
-    }
-  } catch (err: unknown) {
-    message.value = err instanceof Error ? err.message : String(err)
+    await pluginsStore.load({ refreshCatalog: true })
   } finally {
     loading.value = false
   }
 }
 
-const orgPlugins = ref<OrgPluginView[]>([])
-const orgInstalling = ref('')
+async function refresh() {
+  loading.value = true
+  try {
+    await pluginsStore.reload()
+  } finally {
+    loading.value = false
+  }
+}
+
 /** 企业未安装插件头像的本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
 const orgAvatars = ref<Record<string, string>>({})
 /** 正在解析头像的 slug（避免重复请求）。 */
@@ -311,15 +415,19 @@ watch(
   { immediate: true }
 )
 
-async function installOrgPluginFromCatalog(slug: string) {
-  orgInstalling.value = slug
+/** 企业目录专家：点击即召唤；未安装时自动下载安装（按钮显示加载中），完成后直接发起召唤。 */
+async function summonOrgExpert(p: OrgPluginView, promptOverride?: string) {
+  if (orgInstalling.value) return
+  message.value = ''
   try {
-    await installOrgPlugin(slug)
-    await refresh()
+    const installed = await pluginsStore.install(p.slug)
+    if (!installed) {
+      message.value = t('settings.plugins.installFailed', { name: p.name })
+      return
+    }
+    await summonExpert(installed, promptOverride)
   } catch (err: unknown) {
     message.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    orgInstalling.value = ''
   }
 }
 
@@ -653,38 +761,6 @@ async function dismissExternal() {
 
     <div v-if="loading" class="py-8 text-center text-sm text-muted">{{ t('settings.automation.loading') }}</div>
 
-    <!-- 企业提供但还没安装的插件：点了才下载，避免几十个包占满磁盘。
-         注意：这一段与下面的本地插件列表是**并列**的，不能串成 v-if/v-else 链——
-         否则企业只要下发了一个还没安装的插件，员工本地已装的插件就整段不渲染了。 -->
-    <div v-if="orgPlugins.length" class="space-y-3">
-      <p class="text-[13px] font-medium text-muted">企业提供（按需安装）</p>
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <div
-          v-for="p in orgPlugins"
-          :key="p.slug"
-          class="flex items-center justify-between gap-3 rounded-[14px] border border-border bg-card p-4"
-        >
-          <div class="flex min-w-0 items-center gap-3">
-            <PanelGlyph :name="p.name" :seed="p.slug" size="md" :src="orgAvatarFor(p)" />
-            <div class="min-w-0">
-              <div class="truncate text-[15px] font-semibold text-foreground">{{ p.name }}</div>
-              <div class="mt-0.5 text-[11.5px] text-muted">
-                v{{ p.version }} · {{ (p.sizeBytes / 1024 / 1024).toFixed(1) }} MB
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            class="inline-flex h-[26px] shrink-0 items-center rounded-full border border-border bg-card px-3 text-[11.5px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-            :disabled="orgInstalling === p.slug"
-            @click="installOrgPluginFromCatalog(p.slug)"
-          >
-            {{ orgInstalling === p.slug ? t('settings.plugins.importing') : t('settings.plugins.import') }}
-          </button>
-        </div>
-      </div>
-    </div>
-
     <div
       v-if="plugins.length === 0 && !orgPlugins.length"
       class="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted"
@@ -692,20 +768,27 @@ async function dismissExternal() {
       {{ t('settings.plugins.empty') }} <code class="rounded bg-[hsl(var(--code-bg))] px-1.5 py-0.5 text-xs">~/.pointer/plugins</code>。
     </div>
 
-    <div v-if="plugins.length" class="space-y-3">
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <div
-          v-for="p in filteredPlugins"
-          :key="p.pluginId"
-          :data-plugin-card="p.pluginId"
-          class="group relative flex cursor-pointer flex-col rounded-2xl border bg-card p-4 transition-colors hover:bg-hover/20"
-          :class="expandedId === p.pluginId ? 'border-primary/40' : 'border-border'"
-          @click="toggleDetails(p.pluginId)"
-        >
-          <div class="flex items-center gap-3">
+    <!-- 已下载与未下载专家共用同一张卡片、同一套网格和同一个「召唤」动作：
+         未下载卡片点击召唤后自动下载安装，完成后直接进入对话。 -->
+    <div v-if="unifiedCards.length" class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <div
+        v-for="card in unifiedCards"
+        :key="card.key"
+        :data-plugin-card="card.kind === 'installed' ? card.plugin.pluginId : undefined"
+        :data-org-plugin-card="card.kind === 'org' ? card.org.slug : undefined"
+        class="group relative flex cursor-pointer flex-col rounded-2xl border bg-card p-4 transition-colors hover:bg-hover/20"
+        :class="
+          (card.kind === 'installed' ? expandedId === card.plugin.pluginId : expandedOrgSlug === card.org.slug)
+            ? 'border-primary/40'
+            : 'border-border'
+        "
+        @click="onPluginCardClick(card)"
+      >
+        <div class="flex items-center gap-3">
+          <template v-if="card.kind === 'installed'">
             <img
-              v-if="expertAvatarSrc(p.pluginId, p.avatar)"
-              :src="expertAvatarSrc(p.pluginId, p.avatar)!"
+              v-if="expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)"
+              :src="expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)!"
               alt=""
               class="h-9 w-9 shrink-0 rounded-full object-cover"
               draggable="false"
@@ -718,90 +801,181 @@ async function dismissExternal() {
             >
               <Sparkles class="h-4 w-4" />
             </span>
-            <div class="min-w-0 flex-1">
-              <h4 class="truncate text-[15px] font-semibold leading-5 text-foreground">{{ p.name }}</h4>
+          </template>
+          <template v-else>
+            <img
+              v-if="orgAvatarFor(card.org)"
+              :src="orgAvatarFor(card.org)!"
+              alt=""
+              class="h-9 w-9 shrink-0 rounded-full object-cover"
+              draggable="false"
+              aria-hidden="true"
+            />
+            <span
+              v-else
+              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <Sparkles class="h-4 w-4" />
+            </span>
+          </template>
+          <div class="min-w-0 flex-1">
+            <h4 class="truncate text-[15px] font-semibold leading-5 text-foreground">
+              {{ card.kind === 'installed' ? card.org?.name || card.plugin.name : card.org.name }}
+            </h4>
+            <template v-if="card.kind === 'installed'">
               <span
-                v-if="!p.isUserLevel"
+                v-if="!card.plugin.isUserLevel"
                 class="mt-1 inline-flex rounded px-1 py-0.5 text-[10px] font-medium"
-                :class="pluginSourceClass(p)"
+                :class="pluginSourceClass(card.plugin)"
               >
-                {{ pluginSource(p) }}
+                {{ pluginSource(card.plugin) }}
               </span>
-            </div>
-            <div class="flex shrink-0 items-center gap-1">
+            </template>
+          </div>
+          <div class="flex shrink-0 items-center gap-1">
+            <template v-if="card.kind === 'installed'">
               <button
-                v-if="p.isExpert"
+                v-if="card.plugin.isExpert"
                 type="button"
-                class="inline-flex h-7 items-center rounded-lg bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary opacity-0 pointer-events-none transition-[opacity,background-color] hover:bg-primary/15 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-                :disabled="busyId === p.pluginId || p.status === 'rejected' || p.scope === 'server'"
-                @click.stop="summonExpert(p)"
+                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary opacity-0 pointer-events-none transition-[opacity,background-color] hover:bg-primary/15 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                :disabled="busyId === card.plugin.pluginId || card.plugin.status === 'rejected' || card.plugin.scope === 'server'"
+                @click.stop="summonExpert(card.plugin)"
               >
                 {{ t('common.summon') }}
               </button>
               <button
                 type="button"
                 class="plugin-card-menu-trigger inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
-                :aria-expanded="openMenuId === p.pluginId"
+                :aria-expanded="openMenuId === card.plugin.pluginId"
                 :aria-label="t('common.more')"
                 :title="t('common.more')"
-                @click.stop="toggleCardMenu(p.pluginId)"
+                @click.stop="toggleCardMenu(card.plugin.pluginId)"
               >
                 <MoreHorizontal class="h-4 w-4" aria-hidden="true" />
               </button>
-            </div>
+            </template>
+            <template v-else>
+              <button
+                type="button"
+                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary opacity-0 pointer-events-none transition-[opacity,background-color] hover:bg-primary/15 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                :class="orgInstalling === card.org.slug ? 'opacity-100 pointer-events-auto' : ''"
+                :disabled="!!orgInstalling"
+                @click.stop="summonOrgExpert(card.org)"
+              >
+                <Loader2
+                  v-if="orgInstalling === card.org.slug"
+                  class="h-3 w-3 animate-spin"
+                  aria-hidden="true"
+                />
+                {{ orgInstalling === card.org.slug ? t('common.loading') : t('common.summon') }}
+              </button>
+              <button
+                type="button"
+                class="plugin-card-menu-trigger inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
+                :aria-expanded="openMenuId === orgMenuKey(card.org)"
+                :aria-label="t('common.more')"
+                :title="t('common.more')"
+                @click.stop="toggleCardMenu(orgMenuKey(card.org))"
+              >
+                <MoreHorizontal class="h-4 w-4" aria-hidden="true" />
+              </button>
+            </template>
           </div>
+        </div>
 
-          <div
-            v-if="openMenuId === p.pluginId"
-            class="plugin-card-menu-panel absolute right-3 top-11 z-30 w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
-            @click.stop
+        <div
+          v-if="card.kind === 'installed' && openMenuId === card.plugin.pluginId"
+          class="plugin-card-menu-panel absolute right-3 top-11 z-30 w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
+          @click.stop
+        >
+          <button
+            type="button"
+            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
+            @click="toggleDetails(card.plugin.pluginId)"
           >
-            <button
-              type="button"
-              class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-              @click="toggleDetails(p.pluginId)"
-            >
-              {{ t('settings.plugins.details') }}
-            </button>
-            <button
-              v-if="!p.isExpert"
-              type="button"
-              class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-              @click="toggle(p); openMenuId = ''"
-            >
-              {{ p.isEnabled ? t('common.disable') : t('common.enable') }}
-            </button>
-            <button
-              type="button"
-              class="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs text-danger transition-colors hover:bg-danger/10 cursor-pointer disabled:opacity-50"
-              :disabled="busyId === p.pluginId || p.scope === 'server'"
-              @click="onUninstall(p); openMenuId = ''"
-            >
-              {{ t('settings.plugins.uninstall') }}
-            </button>
-          </div>
+            {{ t('settings.plugins.details') }}
+          </button>
+          <button
+            v-if="!card.plugin.isExpert"
+            type="button"
+            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
+            @click="toggle(card.plugin); openMenuId = ''"
+          >
+            {{ card.plugin.isEnabled ? t('common.disable') : t('common.enable') }}
+          </button>
+          <button
+            type="button"
+            class="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs text-danger transition-colors hover:bg-danger/10 cursor-pointer disabled:opacity-50"
+            :disabled="busyId === card.plugin.pluginId || card.plugin.scope === 'server'"
+            @click="onUninstall(card.plugin); openMenuId = ''"
+          >
+            {{ t('settings.plugins.uninstall') }}
+          </button>
+        </div>
 
-          <p class="mt-2.5 line-clamp-2 min-h-[36px] text-[12.5px] leading-[18px] text-muted">
-            {{ p.description || t('settings.plugins.noDesc') }}
-          </p>
-          <div class="mt-2 flex flex-wrap gap-1.5">
+        <div
+          v-if="card.kind === 'org' && openMenuId === orgMenuKey(card.org)"
+          class="plugin-card-menu-panel absolute right-3 top-11 z-30 w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
+          @click.stop
+        >
+          <button
+            type="button"
+            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
+            @click="openOrgDetail(card.org)"
+          >
+            {{ t('settings.plugins.details') }}
+          </button>
+        </div>
+
+        <p class="mt-2.5 line-clamp-2 min-h-[36px] text-[12.5px] leading-[18px] text-muted">
+          {{
+            card.kind === 'installed'
+              ? card.org?.description || card.plugin.description || t('settings.plugins.noDesc')
+              : card.org.description || t('settings.plugins.noDesc')
+          }}
+        </p>
+        <div class="mt-2 flex min-h-[22px] flex-wrap gap-1.5">
+          <template v-if="card.kind === 'installed'">
             <span
-              v-for="tag in cardTags(p)"
+              v-for="tag in cardTags(card.plugin)"
               :key="tag"
               class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
             >
               {{ tag }}
             </span>
-            <span v-if="!cardTags(p).length" class="text-[10.5px] text-muted">
+            <span v-if="!cardTags(card.plugin).length" class="text-[10.5px] text-muted">
               {{ t('settings.plugins.noCapabilities') }}
             </span>
-          </div>
-
+          </template>
+          <template v-else>
+            <template v-if="orgCardTags(card.org).length">
+              <span
+                v-for="tag in orgCardTags(card.org)"
+                :key="tag"
+                class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
+              >
+                {{ tag }}
+              </span>
+            </template>
+            <template v-else>
+              <span class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted">
+                v{{ card.org.version }}
+              </span>
+              <span class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted">
+                {{ (card.org.sizeBytes / 1024 / 1024).toFixed(1) }} MB
+              </span>
+            </template>
+          </template>
         </div>
       </div>
-      <div v-if="!filteredPlugins.length" class="py-10 text-center text-sm text-muted">
-        {{ t('settings.plugins.noMatch') }}
-      </div>
+    </div>
+
+    <div
+      v-if="!unifiedCards.length && (plugins.length || orgPlugins.length)"
+      class="py-10 text-center text-sm text-muted"
+    >
+      {{ t('settings.plugins.noMatch') }}
     </div>
 
     <Teleport to="body">
@@ -828,7 +1002,7 @@ async function dismissExternal() {
               <Sparkles class="h-6 w-6" />
             </span>
             <div class="min-w-0 flex-1">
-              <h3 class="truncate text-[18px] font-semibold leading-6 text-foreground">{{ detailPlugin.name }}</h3>
+              <h3 class="truncate text-[18px] font-semibold leading-6 text-foreground">{{ detailPluginOrg?.name || detailPlugin.name }}</h3>
               <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
                 <span
                   v-if="!detailPlugin.isUserLevel"
@@ -859,7 +1033,7 @@ async function dismissExternal() {
 
           <div class="px-6">
             <p class="text-[13px] leading-5 text-muted">
-              {{ detailPlugin.description || t('settings.plugins.noDesc') }}
+              {{ detailPluginOrg?.description || detailPlugin.description || t('settings.plugins.noDesc') }}
             </p>
             <div class="mt-3 flex flex-wrap gap-1.5">
               <span
@@ -949,6 +1123,138 @@ async function dismissExternal() {
                       : t('common.summon'))
                   : (detailPlugin.isEnabled ? t('common.disable') : t('common.enable'))
               }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="detailOrg"
+        class="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4"
+        @click.self="expandedOrgSlug = ''"
+      >
+        <div class="max-h-[82vh] w-full max-w-[520px] overflow-y-auto rounded-2xl border border-border bg-card shadow-2xl">
+          <div class="flex items-start gap-4 p-6 pb-4">
+            <img
+              v-if="orgAvatarFor(detailOrg)"
+              :src="orgAvatarFor(detailOrg)!"
+              alt=""
+              class="h-14 w-14 shrink-0 rounded-full object-cover"
+              draggable="false"
+              aria-hidden="true"
+            />
+            <span
+              v-else
+              class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <Sparkles class="h-6 w-6" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <h3 class="truncate text-[18px] font-semibold leading-6 text-foreground">{{ detailOrg.name }}</h3>
+              <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
+                <span class="tabular-nums">v{{ detailOrg.version }}</span>
+                <span>{{ (detailOrg.sizeBytes / 1024 / 1024).toFixed(1) }} MB</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
+              :aria-label="t('common.close')"
+              @click="expandedOrgSlug = ''"
+            >
+              <X class="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="px-6">
+            <p class="text-[13px] leading-5 text-muted">
+              {{ detailOrgPreview?.description || detailOrg.description || t('settings.plugins.noDesc') }}
+            </p>
+            <div v-if="(detailOrgPreview?.tags ?? []).length" class="mt-3 flex flex-wrap gap-1.5">
+              <span
+                v-for="tag in (detailOrgPreview?.tags ?? []).map(expertTagLabel).filter(Boolean)"
+                :key="tag"
+                class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
+              >
+                {{ tag }}
+              </span>
+            </div>
+            <div
+              v-if="orgPreviewLoading === detailOrg.slug"
+              class="mt-4 flex items-center gap-2 text-[12px] text-muted"
+            >
+              <Loader2 class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span>{{ t('common.loading') }}</span>
+            </div>
+            <p
+              v-else-if="orgPreviewErrors[detailOrg.slug]"
+              class="mt-4 text-[12px] text-danger"
+            >
+              {{ t('settings.plugins.detailLoadFailed') }}
+            </p>
+
+            <div v-if="detailOrgSkills.length" class="mt-4">
+              <div class="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                <span>{{ t('settings.plugins.includedSkills') }}</span>
+                <span class="text-[11px] font-normal tabular-nums text-muted">{{ detailOrgSkills.length }}</span>
+              </div>
+              <div class="auto-hide-scrollbar mt-2 max-h-[220px] space-y-1.5 overflow-y-auto pr-1" @scroll.passive="showScrollbarWhileScrolling">
+                <div
+                  v-for="skill in detailOrgSkills"
+                  :key="skill.id"
+                  class="flex items-center gap-2.5 rounded-xl bg-hover/50 px-3 py-2"
+                >
+                  <PanelGlyph :name="skill.name || skill.id" :seed="skill.id" size="sm" />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate text-[12.5px] font-medium leading-4 text-foreground">{{ skill.name || skill.id }}</div>
+                    <p v-if="skill.description" class="mt-0.5 truncate text-[11px] leading-4 text-muted">
+                      {{ skill.description }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="detailOrgQuickPrompts.length" class="mt-4">
+              <div class="text-[12px] font-medium text-foreground">{{ t('settings.plugins.tryAsking') }}</div>
+              <div class="mt-2 space-y-1.5">
+                <button
+                  v-for="(prompt, idx) in detailOrgQuickPrompts"
+                  :key="idx"
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-xl bg-hover/60 px-3 py-2 text-left text-[12.5px] leading-5 text-foreground transition-colors hover:bg-hover cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="!!orgInstalling"
+                  @click="summonOrgExpert(detailOrg, prompt)"
+                >
+                  <span class="min-w-0 flex-1">{{ prompt }}</span>
+                  <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <div class="mt-4 rounded-xl border border-border bg-[hsl(var(--code-bg))]/40 p-3 text-[11px] text-muted">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono">{{ detailOrg.slug }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-4 flex items-center justify-end gap-2 border-t border-border p-4">
+            <button
+              type="button"
+              class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-foreground px-4 text-[13px] font-medium text-background transition-opacity hover:opacity-90 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="!!orgInstalling"
+              @click="summonOrgExpert(detailOrg)"
+            >
+              <Loader2
+                v-if="orgInstalling === detailOrg.slug"
+                class="h-3.5 w-3.5 animate-spin"
+                aria-hidden="true"
+              />
+              {{ orgInstalling === detailOrg.slug ? t('common.loading') : t('common.summon') }}
             </button>
           </div>
         </div>

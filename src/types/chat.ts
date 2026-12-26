@@ -1011,7 +1011,8 @@ export interface ModelSettings {
 }
 
 /**
- * 会话级召唤状态（内存态，按 conversationId 存）。
+ * 会话级召唤状态（按 conversationId 存）。
+ * expertId 落库持久化（重启后恢复）；skillIds 是一次性回合引用（内存态）。
  * 空召唤（expertId 为空且 skillIds 为空）等价清除。
  */
 export interface SessionSummons {

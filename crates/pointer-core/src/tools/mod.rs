@@ -613,7 +613,7 @@ pub struct ToolEntry {
     /// Optional UI label/summary formatter for chat tool cards.
     pub display: Option<ToolDisplayFn>,
     /// When true, a lone successful invocation ends the agent run and the host delivers
-    /// the tool output as the final assistant message (e.g. `image_generate`, `video_generate`).
+    /// the tool output as the final assistant message (e.g. `video_generate`).
     pub final_reply: bool,
     /// When true, the tool may run concurrently with other eligible tools in the same batch.
     pub parallel_eligible: bool,
@@ -1405,6 +1405,46 @@ impl ToolRegistry {
         names
     }
 
+    /// 插件自己声明的工具名（sidecar `[[tools.tool]]` + MCP 工具）。
+    ///
+    /// 专家插件会话召唤时，插件可能未全局启用；其 agent 的工具解析按 plugin_id
+    /// 追加这些工具，保证专家在会话里能用到自带能力。
+    pub fn plugin_tool_names(&self, plugin_id: &str) -> Vec<String> {
+        let pid = plugin_id.trim();
+        if pid.is_empty() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .inner
+            .read()
+            .values()
+            .filter(|e| e.plugin_id.as_deref() == Some(pid))
+            .map(|e| e.def.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// 插件 MCP 工具名（`doc_source` 含 `:mcp:` 的那部分）。
+    pub fn plugin_mcp_tool_names(&self, plugin_id: &str) -> Vec<String> {
+        let pid = plugin_id.trim();
+        if pid.is_empty() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .inner
+            .read()
+            .values()
+            .filter(|e| e.plugin_id.as_deref() == Some(pid))
+            .filter(|e| e.doc_source.as_ref().contains(":mcp:"))
+            .map(|e| e.def.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     pub fn is_inheritable_to_subagent(&self, name: &str) -> bool {
         let key = self.resolve_lookup_name(name);
         self.inner
@@ -1935,8 +1975,8 @@ mod openai_tools_schema_tests {
         let reg = ToolRegistry::new();
         reg.register(
             ToolEntry::new(
-                "image_generate",
-                "test:image",
+                "video_generate",
+                "test:video",
                 "medium",
                 true,
                 "doc",
@@ -1946,7 +1986,7 @@ mod openai_tools_schema_tests {
         );
         let one = vec![crate::models::ToolCall {
             id: "tc1".into(),
-            name: "image_generate".into(),
+            name: "video_generate".into(),
             arguments: "{}".into(),
             status: "pending".into(),
             result: None,
@@ -1957,9 +1997,9 @@ mod openai_tools_schema_tests {
             resolved_arguments: None,
             display_summary: None,
         }];
-        assert!(reg.should_finalize_after_success(&one, "image_generate", true));
-        assert!(!reg.should_finalize_after_success(&one, "image_generate", false));
-        assert!(!reg.should_finalize_after_success(&[], "image_generate", true));
+        assert!(reg.should_finalize_after_success(&one, "video_generate", true));
+        assert!(!reg.should_finalize_after_success(&one, "video_generate", false));
+        assert!(!reg.should_finalize_after_success(&[], "video_generate", true));
         assert!(!reg.is_final_reply_tool("file_read"));
     }
 

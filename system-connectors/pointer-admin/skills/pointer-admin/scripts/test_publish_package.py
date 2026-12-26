@@ -106,6 +106,63 @@ class PackDirectoryTest(unittest.TestCase):
                 ["my-plugin/bin/tool.txt", "my-plugin/pointer-plugin.toml"],
             )
 
+    def test_plugin_directory_copies_avatar_to_zip_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_plugin_dir(Path(tmp))
+            write(directory / "avatars" / "expert.png", "png-bytes")
+            data, entries = pub.pack_package("plugin", directory, "my-plugin")
+            # 原结构保留，同时在 zip 根多一份 avatars/expert.png。
+            self.assertEqual(entries, 4)
+            self.assertEqual(
+                zip_names(data),
+                [
+                    "avatars/expert.png",
+                    "my-plugin/avatars/expert.png",
+                    "my-plugin/bin/tool.txt",
+                    "my-plugin/pointer-plugin.toml",
+                ],
+            )
+
+    def test_skill_directory_copies_avatar_fallback_to_zip_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_skill_dir(Path(tmp))
+            write(directory / "assets" / "avatar.png", "png-bytes")
+            data, entries = pub.pack_package("skill", directory, "my-skill")
+            self.assertEqual(entries, 4)
+            self.assertEqual(
+                zip_names(data),
+                [
+                    "assets/avatar.png",
+                    "my-skill/SKILL.md",
+                    "my-skill/assets/avatar.png",
+                    "my-skill/scripts/run.py",
+                ],
+            )
+
+    def test_avatar_copy_ignores_non_image_and_nested_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_plugin_dir(Path(tmp))
+            write(directory / "avatars" / "readme.txt", "not an image")
+            write(directory / "avatars" / "nested" / "deep.png", "nested")
+            data, entries = pub.pack_package("plugin", directory, "my-plugin")
+            self.assertEqual(entries, 4)
+            names = zip_names(data)
+            self.assertNotIn("avatars/readme.txt", names)
+            self.assertNotIn("avatars/nested/deep.png", names)
+            self.assertIn("my-plugin/avatars/readme.txt", names)
+
+    def test_connector_directory_does_not_duplicate_avatar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp))
+            write(directory / "avatars" / "icon.png", "png-bytes")
+            data, entries = pub.pack_package("connector", directory, "my-connector")
+            self.assertEqual(entries, 3)
+            names = zip_names(data)
+            self.assertEqual(names.count("avatars/icon.png"), 1)
+            self.assertEqual(
+                names, ["avatars/icon.png", "mcp.json", "skills/helper/SKILL.md"]
+            )
+
     def test_connector_directory_keeps_root_layout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = make_connector_dir(Path(tmp))

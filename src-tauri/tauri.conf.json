@@ -34,7 +34,8 @@
           "$APPDATA/**",
           "$APPLOCALDATA/**",
           "$DATA/**",
-          "$HOME/**"
+          "$HOME/**",
+          "$HOME/.pointer/**"
         ]
       }
     }

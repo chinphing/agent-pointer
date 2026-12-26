@@ -3979,7 +3979,7 @@ struct ConversationMetasQuery {
     limit: Option<i64>,
 }
 
-/// `GET /api/conversations/:id/summons` — 会话级召唤状态（专家插件 + 技能，内存态）。
+/// `GET /api/conversations/:id/summons` — 会话级召唤状态（专家插件已落库，技能为内存态一次性引用）。
 async fn get_conversation_summons(
     State(state): State<ServerState>,
     Path(conversation_id): Path<String>,
@@ -4714,7 +4714,7 @@ async fn delete_conversation_handler(
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("conversation delete task failed: {e}")))?
         .map_err(ApiError)?;
-    // 会话删了，内存态的召唤状态一并清掉（不留孤儿）。
+    // 会话删了，内存态召唤状态与 skill/agent overlay 一并清掉（不留孤儿）。
     state.core.clear_session_summons(&conversation_id);
     log::info!("server: deleted conversation id={conversation_id}");
     Ok(StatusCode::NO_CONTENT)

@@ -1250,6 +1250,33 @@ impl ConversationStore {
         })
     }
 
+    /// 读会话级召唤的专家插件 id（空串 / 空白归一为 `None`）。
+    pub fn session_summons_expert_id(&self, conversation_id: &str) -> Result<Option<String>> {
+        let conn = self.db.conn.lock();
+        let expert_id: Option<String> = conn
+            .query_row(
+                "SELECT summon_expert_id FROM conversations WHERE id = ?1",
+                rusqlite::params![conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(expert_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()))
+    }
+
+    /// 写会话级召唤的专家插件 id（`None` → NULL = 未召唤专家）。
+    pub fn patch_session_summons_expert_id(
+        &self,
+        conversation_id: &str,
+        expert_id: Option<&str>,
+    ) -> Result<()> {
+        self.db.execute_write(|conn| {
+            write::patch_session_summons_in_conn(conn, conversation_id, expert_id)
+        })
+    }
+
     /// Set IM sidebar title when the row is new or still uses the default placeholder.
     pub fn load_im_session(&self, base_conv_id: &str) -> Result<im_session::ImSessionState> {
         self.db
@@ -1948,6 +1975,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     add_column_if_missing(conn, "conversations", "lead_agent_instance_id", "TEXT")?;
+    // 会话级召唤的专家插件 id（NULL = 未召唤专家）。只持久化专家选择；
+    // 技能引用（skill_ids）仍是一次性回合输入，不落库。
+    add_column_if_missing(conn, "conversations", "summon_expert_id", "TEXT")?;
     // v21 messages anchor flag — same always-run guard for DBs that somehow
     // reached the version without the column (schema_version was pre-written).
     add_column_if_missing(
@@ -2512,6 +2542,8 @@ fn migrate_schema_columns(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "conversations", "performance_mode", "TEXT")?;
     // v24: lead agent thread id. One id per conversation; not rotated on agent switch.
     add_column_if_missing(conn, "conversations", "lead_agent_instance_id", "TEXT")?;
+    // 会话级召唤的专家插件 id（NULL = 未召唤专家）；重启后由 AppState 懒加载恢复。
+    add_column_if_missing(conn, "conversations", "summon_expert_id", "TEXT")?;
     // v21: materialized turn-anchor flag on messages. Backfill only touches
     // user rows that should be flagged (idempotent + store_meta gated);
     // afterwards writes compute it at insert time.

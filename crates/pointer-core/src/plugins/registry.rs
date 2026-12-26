@@ -372,6 +372,29 @@ impl PluginRegistry {
         v
     }
 
+    /// 该插件是否在**任意** scope（含服务端作用域表）处于 `Enabled`。
+    ///
+    /// 用于跨线程判断「这个插件的运行时是否由全局启用拥有」：server 请求线程可能
+    /// 没有绑定 scope，`get(&current_scope, id)` 会返回 `None`，不能据此断定未启用。
+    pub fn is_enabled_any_scope(&self, id: &str) -> bool {
+        let pid = id.trim();
+        if pid.is_empty() {
+            return false;
+        }
+        if self
+            .inner
+            .read()
+            .values()
+            .any(|bucket| bucket.get(pid).is_some_and(|r| r.status == PluginStatus::Enabled))
+        {
+            return true;
+        }
+        self.server
+            .read()
+            .get(pid)
+            .is_some_and(|r| r.status == PluginStatus::Enabled)
+    }
+
     /// Scan once per settings/session scope; no-op when that bucket already exists.
     pub fn ensure_scanned(
         &self,
@@ -729,7 +752,7 @@ fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
     plugin_prompt_list(manifest, "tags", 3)
 }
 
-fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Value> {
+pub(crate) fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Value> {
     let raw = manifest.metadata.as_ref()?.get(key)?;
     Some(match raw {
         serde_json::Value::String(s) => {
@@ -788,7 +811,7 @@ fn plugin_prompt_list(
         .collect()
 }
 
-fn is_expert_manifest(manifest: &PluginManifest) -> bool {
+pub(crate) fn is_expert_manifest(manifest: &PluginManifest) -> bool {
     let Some(serde_json::Value::Object(meta)) = manifest.metadata.as_ref() else {
         return false;
     };
@@ -1642,5 +1665,54 @@ source = "workbuddy-expert"
         let migrated = reg.load_auth(crate::env::process_io().as_ref());
         assert_eq!(migrated.plugins.len(), 1);
         assert!(migrated.plugins.contains_key("user:com.example.demo"));
+    }
+
+    #[test]
+    fn is_enabled_any_scope_reads_across_scopes_and_server_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical_tmp(&tmp);
+        let dir = write_plugin(&base, VALID);
+        let _scope = bind_scope(&base);
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let io = crate::env::process_io();
+        let current_scope = scope();
+        reg.scan_roots(&current_scope, &[(dir.clone(), PluginScope::User)])
+            .unwrap();
+
+        // 未启用 / 未知 id / 空 id → false
+        assert!(!reg.is_enabled_any_scope("com.example.demo"));
+        assert!(!reg.is_enabled_any_scope("com.example.unknown"));
+        assert!(!reg.is_enabled_any_scope("   "));
+
+        // 启用后：即使查询方 scope 没有任何记录（如 server 请求线程），仍返回 true。
+        reg.authorize(io.as_ref(), &current_scope, "com.example.demo")
+            .unwrap();
+        reg.enable(io.as_ref(), &current_scope, "com.example.demo")
+            .unwrap();
+        reg.scan_roots(&current_scope, &[(dir.clone(), PluginScope::User)])
+            .unwrap();
+        assert!(reg.is_enabled_any_scope("com.example.demo"));
+        assert!(
+            reg.get("some-other-scope", "com.example.demo").is_none(),
+            "前提：另一个 scope 查不到记录"
+        );
+        assert!(reg.get("", "com.example.demo").is_none());
+
+        // 禁用后 → false
+        reg.disable(io.as_ref(), &current_scope, "com.example.demo")
+            .unwrap();
+        assert!(!reg.is_enabled_any_scope("com.example.demo"));
+
+        // server 表中的 Enabled 插件也算全局启用。
+        let server_root = base.join("server-plugins");
+        let server_dir = server_root.join("com.example.srv");
+        fs::create_dir_all(server_dir.join("skills")).unwrap();
+        fs::write(
+            server_dir.join("pointer-plugin.toml"),
+            VALID.replace("com.example.demo", "com.example.srv"),
+        )
+        .unwrap();
+        reg.scan_server_plugins_in(&server_root).unwrap();
+        assert!(reg.is_enabled_any_scope("com.example.srv"));
     }
 }

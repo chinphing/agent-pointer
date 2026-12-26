@@ -1,3 +1,4 @@
+use anyhow::Context;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -374,12 +375,15 @@ fn apply_plugins(
 
 /// 按 PluginRegistry 当前状态对齐 MCP 会话：`Enabled` 插件建立会话并注册其工具
 /// （已有会话则跳过，避免重复启动子进程）；其余状态关闭会话（工具由
-/// `deactivate_plugin` 注销）。在启动扫描 / 导入后全量对齐时调用。
+/// `deactivate_plugin` 注销）。
+///
+/// `keep`：即使插件未全局启用也要保留 MCP 会话的插件 id（当前被会话召唤的专家）。
 fn sync_mcp_sessions(
     tools: &crate::tools::ToolRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
     sessions: &crate::plugins::mcp::McpSessionManager,
     scope: &str,
+    keep: &HashSet<String>,
 ) {
     for record in plugins.list(scope) {
         if record.status == crate::plugins::registry::PluginStatus::Enabled {
@@ -390,6 +394,9 @@ fn sync_mcp_sessions(
                 Ok(clients) => sessions.register(&record.id, clients),
                 Err(e) => log::warn!("plugin {}: MCP 装配失败: {e:#}", record.id),
             }
+        } else if keep.contains(&record.id) {
+            // 未全局启用但正被会话召唤：保留运行时（召唤会话自己负责装配）。
+            continue;
         } else {
             let n = sessions.shutdown_plugin(&record.id);
             if n > 0 {
@@ -709,7 +716,11 @@ fn connector_cli_action_key(session_user_id: &str, connector_id: &str) -> String
     format!("{}:{connector_id}", crate::user_key::user_key(session_user_id))
 }
 
-/// 会话级召唤：按会话生效的专家插件 + 技能选择（内存态，不落库，不改全局插件启用状态）。
+/// 会话级召唤：按会话生效的专家插件 + 技能选择（不改全局插件启用状态）。
+///
+/// `expert_id` 是会话级状态，会落库到 `conversations.summon_expert_id`（重启后
+/// 由 [`AppState::session_summons`] 懒加载恢复）；`skill_ids` 是一次性引用，
+/// 只在内存，回合开始取出即清。
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummons {
@@ -784,7 +795,10 @@ pub struct AppState {
     pub skill_store: Arc<crate::skills::SkillRegistryStore>,
     /// Per-user agent catalogs (builtins seeded per bucket).
     pub agent_store: Arc<crate::agents::AgentRegistryStore>,
-    /// 会话级召唤（conversation_id → 专家插件 + 技能选择）；内存态，不落库。
+    /// 会话级召唤（conversation_id → 专家插件 + 技能选择）。
+    ///
+    /// 专家选择落库到 `conversations.summon_expert_id`，内存未命中时懒加载；
+    /// 技能引用只在内存（一次性）。
     pub session_summons: Mutex<HashMap<String, SessionSummons>>,
     pub computer_state: Arc<crate::agents::computer::ComputerState>,
     pub platform_auth: SharedPlatformAuth,
@@ -843,7 +857,7 @@ pub struct AppState {
     pub global_mcp: Arc<RwLock<GlobalMcpConfig>>,
     /// 连接器注册表（连接器包扫描结果；启用状态按用户落盘在 `connector-states.json`）。
     pub connectors: Arc<crate::connectors::registry::ConnectorRegistry>,
-    /// 连接器 CLI 登录后台状态（连接器 id → 运行时状态；CLI 是宿主本机进程）。
+    /// 连接器 CLI 登录后台状态（连接器 id → 运行时状态；CLI 在用户会话环境内执行）。
     /// 已完成连接器会话装配的用户（进程内去重；重启后为空，首个入口补装）。
     connectors_synced_users: RwLock<HashSet<String>>,
     /// 串行化首次补装，避免并发首回合重复注销/重连 MCP。
@@ -966,7 +980,7 @@ impl AppState {
             None,
         );
         let mcp_sessions = Arc::new(crate::plugins::mcp::McpSessionManager::new());
-        sync_mcp_sessions(&tools, &plugins, &mcp_sessions, &boot_scope);
+        sync_mcp_sessions(&tools, &plugins, &mcp_sessions, &boot_scope, &HashSet::new());
         // P2b：全局（非插件）MCP——pointer-server.toml 装配；不绑定插件状态。
         let global_mcp = Arc::new(RwLock::new(GlobalMcpConfig::from_server_config()));
         sync_global_mcp_sessions(&tools, &global_mcp, &mcp_sessions);
@@ -1076,19 +1090,74 @@ impl AppState {
     }
 
     /// 读一个会话的召唤状态（没有记录 → 空）。
+    ///
+    /// 内存未命中时从会话库懒加载**专家选择**（重启后恢复）；技能引用不落库，
+    /// 始终是当前回合的一次性输入。
     pub fn session_summons(&self, conversation_id: &str) -> SessionSummons {
         let cid = conversation_id.trim();
         if cid.is_empty() {
             return SessionSummons::default();
         }
-        self.session_summons
-            .lock()
-            .get(cid)
-            .cloned()
-            .unwrap_or_default()
+        if let Some(existing) = self.session_summons.lock().get(cid).cloned() {
+            return existing;
+        }
+        let Some(expert_id) = self.load_persisted_summon_expert_id(cid) else {
+            return SessionSummons::default();
+        };
+        let loaded = SessionSummons {
+            expert_id: Some(expert_id),
+            skill_ids: Vec::new(),
+        }
+        .normalized();
+        let mut g = self.session_summons.lock();
+        g.entry(cid.to_string())
+            .or_insert_with(|| loaded.clone())
+            .clone()
+    }
+
+    /// 从会话库读持久化的召唤专家 id；库不可用 / 读失败时降级为 `None`（不 panic）。
+    fn load_persisted_summon_expert_id(&self, conversation_id: &str) -> Option<String> {
+        match crate::conversation_store::global_store() {
+            Ok(store) => match store.session_summons_expert_id(conversation_id) {
+                Ok(id) => id,
+                Err(err) => {
+                    log::warn!(
+                        "session summons: load expert id failed conversation_id={conversation_id}: {err:#}"
+                    );
+                    None
+                }
+            },
+            Err(err) => {
+                log::debug!(
+                    "session summons: conversation store unavailable, skip lazy load conversation_id={conversation_id}: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// 把召唤专家 id 落库；库不可用 / 写失败只告警，不影响内存态。
+    fn persist_summon_expert_id(&self, conversation_id: &str, expert_id: Option<&str>) {
+        match crate::conversation_store::global_store() {
+            Ok(store) => {
+                if let Err(err) = store.patch_session_summons_expert_id(conversation_id, expert_id) {
+                    log::warn!(
+                        "session summons: persist expert id failed conversation_id={conversation_id}: {err:#}"
+                    );
+                }
+            }
+            Err(err) => {
+                log::debug!(
+                    "session summons: conversation store unavailable, skip persist conversation_id={conversation_id}: {err:#}"
+                );
+            }
+        }
     }
 
     /// 写一个会话的召唤状态；规范化后为空等价清除。返回落库后的值。
+    ///
+    /// 专家选择会写进会话库（重启后仍能恢复），技能引用只在内存。
+    /// 专家发生变化时释放旧专家的运行时（工具 / MCP 会话）如果已无人使用。
     pub fn set_session_summons(
         &self,
         conversation_id: &str,
@@ -1099,22 +1168,38 @@ impl AppState {
         if cid.is_empty() {
             return normalized;
         }
-        let mut g = self.session_summons.lock();
-        if normalized.is_empty() {
-            g.remove(cid);
-        } else {
-            g.insert(cid.to_string(), normalized.clone());
+        let previous_expert = {
+            let mut g = self.session_summons.lock();
+            let previous = g.get(cid).and_then(|entry| entry.expert_id.clone());
+            if normalized.is_empty() {
+                g.remove(cid);
+            } else {
+                g.insert(cid.to_string(), normalized.clone());
+            }
+            previous
+        };
+        self.persist_summon_expert_id(cid, normalized.expert_id.as_deref());
+        if let Some(old_expert) = previous_expert {
+            if normalized.expert_id.as_deref() != Some(old_expert.as_str()) {
+                self.release_summon_plugin_runtime_if_unused(&old_expert);
+            }
         }
         normalized
     }
 
-    /// 清除一个会话的召唤状态。
+    /// 清除一个会话的召唤状态（内存 + 会话库 + skill/agent overlay + 释放运行时）。
     pub fn clear_session_summons(&self, conversation_id: &str) {
         let cid = conversation_id.trim();
         if cid.is_empty() {
             return;
         }
-        self.session_summons.lock().remove(cid);
+        let removed = self.session_summons.lock().remove(cid);
+        self.persist_summon_expert_id(cid, None);
+        self.skill_store.clear_conversation_overlay(cid);
+        self.agent_store.clear_conversation_overlay(cid);
+        if let Some(expert_id) = removed.and_then(|entry| entry.expert_id) {
+            self.release_summon_plugin_runtime_if_unused(&expert_id);
+        }
     }
 
     /// 取出并清空会话里选中的技能引用（一次性消费，下一轮不再携带）。
@@ -1137,14 +1222,16 @@ impl AppState {
 
     /// 按会话召唤构造**本回合专用**的 skills / agents 注册表。
     ///
-    /// - 没有召唤专家 → 原样返回基表，并清掉该会话的 skill overlay；
+    /// - 没有召唤专家 → 原样返回基表，并清掉该会话的 skill / agent overlay；
     /// - 命中专家插件 → fork 基表后只加载该插件的 skills / agents（不改全局注册表、
-    ///   不改插件启用状态），并把该快照登记为会话 overlay 供 `skill_read` 读取。
-    /// - 插件只有一个可用 worker agent 时，把它作为本回合 lead。
+    ///   不改插件启用状态），并把该快照登记为会话 overlay 供 `skill_read` / 子代理读取。
+    /// - lead 由专家插件的显式 lead 解析结果决定（见 `activation::apply_expert_policy`）。
+    /// - 召唤时确保该插件的 sidecar / MCP 工具已注册可用（即使插件未全局启用）。
     /// - 注入技能 = 插件技能 + 本回合引用的 `skill_ids`（取出即清，下一轮恢复默认）。
     pub fn apply_session_summons(
         &self,
         conversation_id: &str,
+        session_user_id: &str,
         base_skills: Arc<SkillRegistry>,
         base_agents: Arc<crate::agents::AgentRegistry>,
         env: &Arc<dyn crate::env::Environment>,
@@ -1153,6 +1240,7 @@ impl AppState {
         let turn_skill_ids = self.take_session_skill_ids(conversation_id);
         let fallback = |skills: Arc<SkillRegistry>, agents: Arc<crate::agents::AgentRegistry>| {
             self.skill_store.clear_conversation_overlay(conversation_id);
+            self.agent_store.clear_conversation_overlay(conversation_id);
             TurnSummons {
                 skills,
                 agents,
@@ -1173,37 +1261,31 @@ impl AppState {
         };
         let skills = Arc::new(base_skills.fork());
         let agents = Arc::new(base_agents.fork());
-        if let Err(err) =
-            crate::plugins::activation::activate_plugin_catalog(&skills, &agents, &record, env)
-        {
-            log::warn!("session summons: load expert plugin {expert_id} failed: {err:#}");
-        }
+        let lead_agent_id =
+            match crate::plugins::activation::activate_plugin_catalog(
+                &skills, &agents, &record, env,
+            ) {
+                Ok(lead) => lead,
+                Err(err) => {
+                    log::warn!("session summons: load expert plugin {expert_id} failed: {err:#}");
+                    None
+                }
+            };
         let mut skill_ids: Vec<String> = skills
             .list()
             .into_iter()
             .filter(|skill| skill.plugin_id.as_deref() == Some(expert_id.as_str()))
             .map(|skill| skill.id)
             .collect();
-        let plugin_agent_ids: Vec<String> = agents
-            .list()
-            .into_iter()
-            .filter(|agent| {
-                agent.plugin_id.as_deref() == Some(expert_id.as_str())
-                    && agent.enabled
-                    && agent.role == "worker"
-            })
-            .map(|agent| agent.id)
-            .collect();
-        let lead_agent_id = if plugin_agent_ids.len() == 1 {
-            plugin_agent_ids.into_iter().next()
-        } else {
-            None
-        };
         // 用户显式引用的技能不进 `skill_ids`（不写 lead 的 On 开关、不进技能索引），
         // 由本回合的 `<skill>` 正文注入 + 工具启用路径处理。
         skill_ids.retain(|id| !turn_skill_ids.iter().any(|explicit| explicit == id));
         self.skill_store
             .set_conversation_overlay(conversation_id, skills.clone());
+        self.agent_store
+            .set_conversation_overlay(conversation_id, agents.clone());
+        // 召唤即加载该插件的 sidecar / MCP 工具（插件未全局启用时也可用）。
+        self.ensure_summon_plugin_runtime(&record, env, session_user_id);
         TurnSummons {
             skills,
             agents,
@@ -1211,6 +1293,97 @@ impl AppState {
             skill_ids,
             explicit_skill_ids: turn_skill_ids,
         }
+    }
+
+    /// 一个会话的 agent 注册表：会话 overlay 优先，否则回落用户基表。
+    pub fn agents_for_conversation(&self, conversation_id: &str) -> Arc<crate::agents::AgentRegistry> {
+        match self.runtime_settings_user_id() {
+            Some(uid) => self.agent_store.for_conversation(&uid, conversation_id),
+            None => self.agent_store.for_conversation("", conversation_id),
+        }
+    }
+
+    /// 一个会话的 skill 注册表：会话 overlay 优先，否则回落用户基表。
+    pub fn skills_for_conversation(&self, conversation_id: &str) -> Arc<SkillRegistry> {
+        match self.runtime_settings_user_id() {
+            Some(uid) => self.skill_store.for_conversation(&uid, conversation_id),
+            None => self.skill_store.for_conversation("", conversation_id),
+        }
+    }
+
+    /// 内存中当前被召唤的专家插件 id 集合（多个会话可能召唤同一插件）。
+    pub fn summoned_expert_ids(&self) -> HashSet<String> {
+        self.session_summons
+            .lock()
+            .values()
+            .filter_map(|entry| entry.expert_id.clone())
+            .collect()
+    }
+
+    /// 会话召唤专家时，确保该插件的 sidecar / MCP 工具运行时可用。
+    ///
+    /// 插件未全局启用时全局装配不会注册它的工具；召唤的会话里必须能用自带能力：
+    /// - sidecar `[[tools.tool]]`：直接注册（幂等覆盖）；
+    /// - `[[mcp_servers.server]]`：已有存活会话且工具齐全则跳过，否则重建。
+    ///
+    /// 失败只告警，不 panic、不影响本回合其它能力。
+    fn ensure_summon_plugin_runtime(
+        &self,
+        record: &crate::plugins::registry::PluginRecord,
+        env: &Arc<dyn crate::env::Environment>,
+        session_user_id: &str,
+    ) {
+        let plugin_id = record.id.as_str();
+        if !record.manifest.tools.tool.is_empty() {
+            if let Err(err) =
+                crate::plugins::activation::activate_plugin_tools(&self.tools, record, env)
+            {
+                log::warn!(
+                    "session summons: register sidecar tools for {plugin_id} failed: {err:#}"
+                );
+            }
+        }
+        if record.manifest.mcp_servers.server.is_empty() {
+            return;
+        }
+        let ready = self.mcp_sessions.has_session(plugin_id)
+            && self.mcp_sessions.any_alive(plugin_id)
+            && !self.tools.plugin_mcp_tool_names(plugin_id).is_empty();
+        if ready {
+            return;
+        }
+        self.mcp_sessions.shutdown_plugin(plugin_id);
+        self.tools.unregister_mcp_by_plugin(plugin_id);
+        match crate::plugins::mcp::activate_mcp_servers_in(&self.tools, record, env, session_user_id)
+        {
+            Ok(clients) => self.mcp_sessions.register(plugin_id, clients),
+            Err(err) => log::warn!(
+                "session summons: start MCP servers for {plugin_id} failed: {err:#}"
+            ),
+        }
+    }
+
+    /// 释放专家插件的召唤运行时（工具 / MCP 会话）。
+    ///
+    /// 仍被其它会话召唤、或插件处于全局启用状态（全局拥有运行时）时保留。
+    fn release_summon_plugin_runtime_if_unused(&self, plugin_id: &str) {
+        let pid = plugin_id.trim();
+        if pid.is_empty() {
+            return;
+        }
+        if self.summoned_expert_ids().contains(pid) {
+            return;
+        }
+        // 不能按当前线程 scope 判断：server 请求线程可能没有绑定 scope，`get` 返回
+        // `None` 会把全局启用插件的工具误注销。查所有 scope（含 server 表）。
+        if self.plugins.is_enabled_any_scope(pid) {
+            return;
+        }
+        let tools = self.tools.unregister_by_plugin(pid);
+        let sessions = self.mcp_sessions.shutdown_plugin(pid);
+        log::info!(
+            "session summons: released expert runtime {pid} (tools={tools} mcp_sessions={sessions})"
+        );
     }
 
     /// 设置页 / UI 需要的「这个 agent 最终会用哪些技能」。
@@ -1412,7 +1585,20 @@ impl AppState {
         if uid.is_empty() {
             anyhow::bail!("连接器操作需要用户身份：当前没有登录用户");
         }
-        Ok(crate::user_ctx::get_or_create(uid)?.io_arc())
+        let env = crate::user_ctx::get_or_create(uid)?.io_arc();
+        // 平台多用户 Web 部署里，local 档位多个账号会共用宿主 ~/.pointer；
+        // 首个访问连接器的账号占用目录，后续不同账号直接拒绝，避免状态 / 凭据串写。
+        // 桌面单用户与容器档位（每用户独立 home）不走这个守卫。
+        let guard_shared_local = crate::process_entry::current()
+            == crate::process_entry::ProcessEntry::Server
+            && crate::deployment_mode::try_deployment_mode()
+                == Some(crate::deployment_mode::DeploymentMode::Platform);
+        crate::connectors::registry::ensure_local_connector_owner(
+            env.as_ref(),
+            uid,
+            guard_shared_local,
+        )?;
+        Ok(env)
     }
 
     /// 连接器状态存储（走当前用户环境）。
@@ -1611,7 +1797,13 @@ impl AppState {
             &record,
             &env,
         )?;
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
+        sync_mcp_sessions(
+            &self.tools,
+            &self.plugins,
+            &self.mcp_sessions,
+            &scope,
+            &self.summoned_expert_ids(),
+        );
         self.auto_enable_plugin_skills(id, record.is_expert())?;
         Ok(record)
     }
@@ -1696,7 +1888,13 @@ impl AppState {
             &self.hooks,
             id,
         );
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
+        sync_mcp_sessions(
+            &self.tools,
+            &self.plugins,
+            &self.mcp_sessions,
+            &scope,
+            &self.summoned_expert_ids(),
+        );
         if !expert_skill_ids.is_empty() {
             self.remove_plugin_skills_from_overrides(id, &expert_skill_ids)?;
         }
@@ -2525,24 +2723,6 @@ impl AppState {
         )
     }
 
-    /// 连接器运行环境（宿主侧执行，如 CLI auth）：路径经 `PathMap::to_host` 映射为宿主路径。
-    fn connector_host_runtime_env(
-        &self,
-        env: &dyn crate::env::Environment,
-        pkg: &crate::connectors::manifest::ConnectorPackage,
-    ) -> std::collections::BTreeMap<String, String> {
-        let api_base = self.active_platform_auth().request_base();
-        let pkg_dir = env
-            .path_map()
-            .to_host(&pkg.dir)
-            .unwrap_or_else(|_| pkg.dir.clone());
-        let home = env
-            .path_map()
-            .to_host(env.home_root())
-            .unwrap_or_else(|_| env.home_root().to_path_buf());
-        crate::connectors::runtime::connector_env_map(&pkg.id, &pkg_dir, &home, &api_base)
-    }
-
     fn cli_action_snapshot(
         map: &ConnectorCliActionMap,
         connector_id: &str,
@@ -2675,8 +2855,9 @@ impl AppState {
             ));
         }
         let env = self.connector_user_env(session_user_id)?;
-        // init 在宿主执行：路径先经 PathMap 映射为宿主路径（与 auth 一致）。
-        let host_extra_env = self.connector_host_runtime_env(env.as_ref(), &pkg);
+        // init 在用户会话环境内执行：容器档位落在该用户 home，local 档位 env 即宿主。
+        let extra_env = self.connector_runtime_env(env.as_ref(), &pkg);
+        let env_task = env.clone();
         let Some(runtime) = Self::start_cli_action(&self.connector_cli_install, &action_key)
         else {
             return Ok(crate::connectors::cli::CliActionStarted { started: false });
@@ -2689,11 +2870,12 @@ impl AppState {
                 let rt_cb = runtime.clone();
                 let mut on_output = |chunk: &str| rt_cb.lock().append_output(chunk);
                 crate::connectors::cli::run_init_streaming(
+                    env_task.as_ref(),
                     &cli,
                     platform,
                     std::time::Duration::from_secs(TIMEOUT_SECS),
                     &cancel,
-                    &host_extra_env,
+                    &extra_env,
                     &mut on_output,
                 )
             };
@@ -2766,9 +2948,9 @@ impl AppState {
             ));
         }
         let env = self.connector_user_env(session_user_id)?;
-        // auth 在宿主执行：路径先经 PathMap 映射为宿主路径。
-        let host_extra_env = self.connector_host_runtime_env(env.as_ref(), &pkg);
+        // auth 在用户会话环境内执行：容器档位落在该用户 home，local 档位 env 即宿主。
         let env_extra_env = self.connector_runtime_env(env.as_ref(), &pkg);
+        let env_task = env.clone();
         let action_key = connector_cli_action_key(session_user_id, connector_id);
         let Some(runtime) = Self::start_cli_action(&self.connector_cli_auth, &action_key) else {
             return Ok(crate::connectors::cli::CliActionStarted { started: false });
@@ -2786,7 +2968,6 @@ impl AppState {
         tokio::spawn(async move {
             const TIMEOUT_SECS: u64 = 300;
             let cli_task = cli.clone();
-            let host_extra_env_task = host_extra_env.clone();
             let env_extra_env_task = env_extra_env.clone();
             let rt_for_task = runtime.clone();
             let cid_task = cid.clone();
@@ -2807,11 +2988,12 @@ impl AppState {
                     }
                 };
                 let res = crate::connectors::cli::run_auth_steps_streaming(
+                    env_task.as_ref(),
                     &cli_task,
                     platform,
                     std::time::Duration::from_secs(TIMEOUT_SECS),
                     &cancel_task,
-                    &host_extra_env_task,
+                    &env_extra_env_task,
                     &mut on_output,
                 );
                 // 状态在阻塞线程里直接落定：取消时即使 tokio 调度线程正被同步等待占用，
@@ -3022,6 +3204,26 @@ impl AppState {
         );
         plugin_skill_ids.sort();
         plugin_skill_ids.dedup();
+        // 组织插件：用户树 `plugins/org/<id>` 是 `org-plugins` 缓存的拷贝。
+        // 卸载时必须连共享缓存和 `.org_manifest` 一起清掉，否则下一次物化会把包拷回来。
+        let org_bucket = crate::plugins::org_plugins_dir(env.as_ref()).ok();
+        let is_org_plugin = self.plugins.get(&scope, id).is_some_and(|rec| {
+            let dir = crate::plugins::env_view_path(env.as_ref(), &rec.dir);
+            org_bucket
+                .as_ref()
+                .is_some_and(|bucket| dir.starts_with(bucket))
+        });
+        if is_org_plugin {
+            let uid = crate::platform_auth::owner_user_id(&self.active_platform_auth())
+                .or_else(crate::session_user_env::current_identity)
+                .unwrap_or_default();
+            crate::skills::org_sync::disable_package(
+                crate::skills::org_sync::PackageKind::Plugin,
+                id,
+                &uid,
+            )
+            .with_context(|| format!("清理企业插件缓存失败: {id}"))?;
+        }
         self.plugins.uninstall(env.as_ref(), &scope, id)?;
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
@@ -3032,7 +3234,15 @@ impl AppState {
             &self.hooks,
             id,
         );
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
+        sync_mcp_sessions(
+            &self.tools,
+            &self.plugins,
+            &self.mcp_sessions,
+            &scope,
+            &self.summoned_expert_ids(),
+        );
+        // 记录已从 registry 删除，sync_mcp_sessions 遍历不到它 → 显式关会话。
+        self.mcp_sessions.shutdown_plugin(id);
         self.remove_plugin_skills_from_overrides(id, &plugin_skill_ids)?;
         Ok(())
     }
@@ -5064,8 +5274,17 @@ mod active_main_task_board_tests {
             .environment();
         let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
         let plugin_id = "com.example.session-expert";
-        crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+        let dir = crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
             .expect("write example plugin");
+        // 标成专家插件：lead 解析只在专家插件上生效（非专家不猜 lead）。
+        let manifest_path = dir.join("pointer-plugin.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .expect("read manifest")
+            .replace(
+                "description = \"P1 验收示例插件\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+            );
+        std::fs::write(&manifest_path, manifest).expect("write expert manifest");
         state.plugins.scan_bound().expect("scan");
         // 未启用：全局注册表里没有该插件的技能 / agent。
         assert!(state.skills().get("demo-skill").is_none());
@@ -5082,6 +5301,7 @@ mod active_main_task_board_tests {
         let base_agents = state.agents();
         let applied = state.apply_session_summons(
             "conv-expert",
+            crate::platform_auth::LOCAL_USER_ID,
             base_skills.clone(),
             base_agents.clone(),
             &env,
@@ -5141,11 +5361,24 @@ mod active_main_task_board_tests {
             "resolved={:?}",
             plan.resolved_skill_ids
         );
+        // 召唤即加载插件 sidecar 工具，且专家 lead 的 plan 同时含默认基线工具与自带工具。
+        assert!(
+            state.tools.get_def("demo_hello").is_some(),
+            "召唤专家应注册其 sidecar 工具"
+        );
+        for expected in ["file_read", "terminal", "run_subagent", "demo_hello"] {
+            assert!(
+                plan.allowed_tool_names.contains(&expected.to_string()),
+                "plan 缺 {expected}: {:?}",
+                plan.allowed_tool_names
+            );
+        }
 
         // 下一回合不再召唤 → overlay 清掉，注册表回到基表。
         state.clear_session_summons("conv-expert");
         let applied = state.apply_session_summons(
             "conv-expert",
+            crate::platform_auth::LOCAL_USER_ID,
             base_skills.clone(),
             base_agents.clone(),
             &env,
@@ -5157,6 +5390,101 @@ mod active_main_task_board_tests {
             .for_conversation(uid, "conv-expert")
             .get("demo-skill")
             .is_none());
+        // 插件未全局启用且无人召唤 → 召唤时注册的工具被注销。
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "无人召唤且未全局启用时应注销 sidecar 工具"
+        );
+    }
+
+    /// 专家召唤的持久化：新 AppState 实例（模拟重启）从会话库懒加载回专家 id。
+    #[test]
+    fn session_summons_expert_id_persists_across_app_state_instances() {
+        let _guard = isolate_app_data_dir();
+        let conv = "conv-summon-persist";
+        {
+            let state = AppState::new();
+            state.set_session_summons(
+                conv,
+                crate::chat_service::app_state::SessionSummons {
+                    expert_id: Some("workbuddy.persist".into()),
+                    skill_ids: vec![],
+                },
+            );
+        }
+        // 新实例：内存里没有该会话，必须从会话库读回专家 id。
+        let restored = AppState::new();
+        assert_eq!(
+            restored.session_summons(conv).expert_id.as_deref(),
+            Some("workbuddy.persist")
+        );
+
+        restored.clear_session_summons(conv);
+        let after_clear = AppState::new();
+        assert!(
+            after_clear.session_summons(conv).expert_id.is_none(),
+            "清除后重启不应恢复专家选择"
+        );
+    }
+
+    /// 会话库不可用时：内存读写不 panic，也不影响其它会话。
+    #[test]
+    fn session_summons_memory_fallback_when_store_unavailable() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        let _unavailable = crate::conversation_store::TestStoreUnavailable::set();
+        state.set_session_summons(
+            "conv-mem",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some("workbuddy.mem".into()),
+                skill_ids: vec![],
+            },
+        );
+        assert_eq!(
+            state.session_summons("conv-mem").expert_id.as_deref(),
+            Some("workbuddy.mem")
+        );
+        state.clear_session_summons("conv-mem");
+        assert!(state.session_summons("conv-mem").is_empty());
+    }
+
+    /// 插件全局启用时：清掉会话召唤不应注销它的工具（全局拥有运行时）。
+    #[test]
+    fn clear_session_summons_keeps_tools_when_plugin_globally_enabled() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
+        let plugin_id = "com.example.expert-global";
+        let dir = crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+            .expect("write example plugin");
+        let manifest_path = dir.join("pointer-plugin.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .expect("read manifest")
+            .replace(
+                "description = \"P1 验收示例插件\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+            );
+        std::fs::write(&manifest_path, manifest).expect("write expert manifest");
+        state.plugins.scan_bound().expect("scan");
+        state.plugin_enable(plugin_id).expect("enable");
+        assert!(state.tools.get_def("demo_hello").is_some());
+
+        state.set_session_summons(
+            "conv-expert-global",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec![],
+            },
+        );
+        state.clear_session_summons("conv-expert-global");
+        assert!(
+            state.tools.get_def("demo_hello").is_some(),
+            "全局启用插件的工具不应被召唤清理注销"
+        );
     }
 
     #[test]
@@ -5211,6 +5539,7 @@ mod active_main_task_board_tests {
         );
         let applied = state.apply_session_summons(
             "conv-expert-enable",
+            crate::platform_auth::LOCAL_USER_ID,
             state.skills(),
             state.agents(),
             &env,
@@ -5324,6 +5653,45 @@ mod active_main_task_board_tests {
 
     /// 卸载插件后：其技能从所有 agent 的 agentSkillState 移除（落盘），
     /// 技能 registry 注销；重新安装启用可再次自动加入。
+    #[test]
+    fn plugin_uninstall_org_plugin_clears_download_cache() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let plugin_id = "com.example.org-expert";
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let org_root = crate::plugins::org_plugins_dir(env.as_ref()).expect("org bucket");
+        let user_dir =
+            crate::plugins::activation::write_example_plugin(&org_root, plugin_id)
+                .expect("write org plugin");
+        let cache_root =
+            crate::skills::org_sync::org_plugins_cache_dir().expect("org plugin cache root");
+        let cache_dir =
+            crate::plugins::activation::write_example_plugin(&cache_root, plugin_id)
+                .expect("write cached org plugin");
+
+        state.plugins.scan_bound().expect("scan");
+        assert!(
+            state.plugins.get(&state.plugin_scope(), plugin_id).is_some(),
+            "org 桶插件应被扫描到"
+        );
+
+        state.plugin_uninstall(plugin_id).expect("uninstall");
+        assert!(!user_dir.exists(), "用户树里的 org 插件副本应被删除");
+        assert!(!cache_dir.exists(), "org-plugins 下载缓存应一起删除");
+
+        let copied = crate::skills::org_sync::materialize_org_for_user(
+            env.as_ref(),
+            crate::platform_auth::LOCAL_USER_ID,
+            crate::skills::org_sync::PackageKind::Plugin,
+        )
+        .expect("materialize");
+        assert_eq!(copied, 0, "缓存清掉后不应再拷回任何插件");
+        assert!(!user_dir.exists(), "卸载后刷新设置页不应把插件拷回来");
+    }
+
     #[test]
     fn plugin_uninstall_removes_plugin_skills_from_overrides() {
         let _guard = isolate_app_data_dir();
@@ -8716,7 +9084,7 @@ mod connector_tests {
     }
 
     /// CLI/MCP 运行环境：注入 `CONNECTOR_DIR`、`POINTER_API_BASE`；`pointer-admin`
-    /// 额外注入 `POINTER_ADMIN_TOKEN_FILE`（环境内用环境路径，宿主侧用宿主映射路径），
+    /// 额外注入 `POINTER_ADMIN_TOKEN_FILE`（统一用当前会话环境路径），
     /// 其它连接器不注入该变量。
     #[test]
     fn pointer_admin_runtime_env_injects_dir_base_and_token_file() {
@@ -8753,10 +9121,6 @@ mod connector_tests {
             map.get("POINTER_ADMIN_TOKEN_FILE").map(String::as_str),
             Some(expected_token.to_string_lossy().as_ref())
         );
-
-        // local 档位宿主映射是恒等映射：宿主侧环境与 env 侧一致。
-        let host_map = state.connector_host_runtime_env(env.as_ref(), &admin);
-        assert_eq!(host_map, map);
 
         // 非 pointer-admin 连接器不注入 admin token 文件。
         let other = state.connectors.get("other-cli").unwrap();

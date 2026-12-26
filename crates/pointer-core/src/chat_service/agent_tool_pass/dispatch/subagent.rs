@@ -81,6 +81,7 @@ pub(in crate::chat_service::agent_tool_pass) fn prepare_owned_subagent_invocatio
     workspace_root: &str,
     args_value: &serde_json::Value,
     tool_call_id: &str,
+    conversation_id: &str,
 ) -> Result<PreparedOwnedSubagentInvocation, String> {
     let (task, explicit_workspace_root, performance_mode) =
         prepare_owned_parallel_task(args_value, tool_call_id)?;
@@ -109,7 +110,7 @@ pub(in crate::chat_service::agent_tool_pass) fn prepare_owned_subagent_invocatio
     let child_spawn_depth =
         crate::tools::run_subagent::validate_spawn_depth(parent_spawn_depth, max_spawn_depth)?;
     let target = crate::tools::run_subagent::validate_run_subagent_target(
-        &state.agents(),
+        &state.agents_for_conversation(conversation_id),
         allow_agents,
         &active.def.id,
         &task.agent_id,
@@ -314,6 +315,7 @@ mod self_fork_preparation_tests {
                 "/coder/workspace",
                 &serde_json::json!({"agentId": "self", "goal": goal}),
                 call_id,
+                "test-conv",
             )
             .expect("delegated coder self call should prepare");
 
@@ -361,6 +363,7 @@ mod self_fork_preparation_tests {
             "/coder/workspace",
             &serde_json::json!({"agentId": "self", "goal": "leaf work"}),
             "call-at-limit",
+            "test-conv",
         ) {
             Ok(_) => panic!("self fork at max depth must be rejected"),
             Err(error) => error,
@@ -422,6 +425,7 @@ mod self_fork_preparation_tests {
             "/parent/workspace",
             &args,
             "call-self-named",
+            "test-conv",
         )
         .expect("rewritten self call belongs in the owned wave");
 
@@ -464,6 +468,7 @@ mod self_fork_preparation_tests {
                 "goal": "Scenario: spec_map\nWhat: map auth\nDone when: report"
             }),
             "call-explore",
+            "test-conv",
         )
         .expect("explore belongs in parallel wave");
         assert_eq!(explore.task.agent_id, "explore");
@@ -488,6 +493,7 @@ mod self_fork_preparation_tests {
                 "workspaceRoot": "/tmp/project"
             }),
             "call-coder",
+            "test-conv",
         );
         assert!(coder_err.is_err());
     }

@@ -10,9 +10,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Process-wide map: `user_key(uid)` → that user's agent catalog (builtins seeded).
+///
+/// `conversation_overlays` holds per-conversation snapshots built at turn start for
+/// session-level summoning (an expert plugin's agents loaded into a fork of the base
+/// catalog). A conversation with no overlay falls back to the user's base catalog.
 #[derive(Default)]
 pub struct AgentRegistryStore {
     inner: RwLock<HashMap<String, Arc<AgentRegistry>>>,
+    conversation_overlays: RwLock<HashMap<String, Arc<AgentRegistry>>>,
 }
 
 impl AgentRegistryStore {
@@ -34,6 +39,43 @@ impl AgentRegistryStore {
                 reg
             })
             .clone()
+    }
+
+    /// Registry for one conversation: the conversation overlay when present, else
+    /// the user's base catalog. Sub-agent / member resolution goes through here so a
+    /// summoned expert's agents are visible only inside that conversation.
+    pub fn for_conversation(
+        &self,
+        session_user_id: &str,
+        conversation_id: &str,
+    ) -> Arc<AgentRegistry> {
+        let cid = conversation_id.trim();
+        if !cid.is_empty() {
+            if let Some(overlay) = self.conversation_overlays.read().get(cid).cloned() {
+                return overlay;
+            }
+        }
+        self.for_user(session_user_id)
+    }
+
+    /// Install / replace the overlay for `conversation_id` (turn start rebuilds it).
+    pub fn set_conversation_overlay(&self, conversation_id: &str, registry: Arc<AgentRegistry>) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.conversation_overlays
+            .write()
+            .insert(cid.to_string(), registry);
+    }
+
+    /// Drop the overlay for `conversation_id` (no expert summoned this turn).
+    pub fn clear_conversation_overlay(&self, conversation_id: &str) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.conversation_overlays.write().remove(cid);
     }
 }
 

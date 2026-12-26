@@ -4648,4 +4648,51 @@ mod tests {
             "只取原文"
         );
     }
+
+    #[test]
+    fn session_summons_expert_id_roundtrips_and_survives_reopen() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let conv = sample_conv("conv-summon", "Summon", "hello");
+        store.sync_conversations(&[conv]).unwrap();
+
+        // 默认无专家。
+        assert_eq!(store.session_summons_expert_id("conv-summon").unwrap(), None);
+
+        store
+            .patch_session_summons_expert_id("conv-summon", Some("com.example.expert"))
+            .unwrap();
+        assert_eq!(
+            store.session_summons_expert_id("conv-summon").unwrap(),
+            Some("com.example.expert".to_string())
+        );
+
+        // 重开库（模拟重启）后仍能读回。
+        let reopened = ConversationStore::open_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            reopened.session_summons_expert_id("conv-summon").unwrap(),
+            Some("com.example.expert".to_string())
+        );
+
+        // 空白 / 空串归一为 None。
+        reopened
+            .patch_session_summons_expert_id("conv-summon", Some("   "))
+            .unwrap();
+        assert_eq!(reopened.session_summons_expert_id("conv-summon").unwrap(), None);
+
+        // 清除后重开仍为 None。
+        reopened
+            .patch_session_summons_expert_id("conv-summon", Some("com.example.expert"))
+            .unwrap();
+        reopened
+            .patch_session_summons_expert_id("conv-summon", None)
+            .unwrap();
+        let reopened_again = ConversationStore::open_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            reopened_again
+                .session_summons_expert_id("conv-summon")
+                .unwrap(),
+            None
+        );
+    }
 }

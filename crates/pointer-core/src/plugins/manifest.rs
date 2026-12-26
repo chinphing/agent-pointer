@@ -52,6 +52,10 @@ pub struct PluginPermissions {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginDirRef {
     pub path: String,
+    /// 可选显式 lead（`[agents] lead = "<agent-id>"`）。专家插件里声明本插件的
+    /// lead agent id；未声明时由 activation 从 metadata / settings.json 推断。
+    #[serde(default)]
+    pub lead: Option<String>,
 }
 
 /// hooks 声明 `[hooks]`（P3 执行器；P1 仅解析保留）。

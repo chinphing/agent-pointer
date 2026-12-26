@@ -393,10 +393,22 @@ describe('ConnectorsPanel wiring', () => {
       "if (isConnected(c) && cliStatuses[c.connectorId]?.versionOk !== false) return false"
     )
     expect(body).toContain('return true')
-    // 卡片与详情弹窗的状态行都改走 showCliStatus。
-    expect(panel).toContain('<p v-if="showCliStatus(c)"')
+    // 卡片不再有独立状态行：状态文案只挂在状态点的 title 上；详情弹窗保留状态行。
+    expect(panel).toContain(':title="showCliStatus(c) ? cliStatusText(c) : undefined"')
     expect(panel).toContain('v-if="showCliStatus(detailConnector)"')
+    expect(panel).not.toContain('<p v-if="showCliStatus(c)"')
     expect(panel).not.toContain('<p v-if="isCli(c)"')
+    // 卡片高度一致：类型标签挪到标题行名称右侧，描述固定两行最小高度。
+    expect(panel).toContain('class="mt-1 line-clamp-2 min-h-[40px] text-[12.5px] leading-5 text-muted"')
+    const cardStart = panel.indexOf(':data-connector-card="c.connectorId"')
+    expect(cardStart).toBeGreaterThanOrEqual(0)
+    const cardBody = panel.slice(cardStart, panel.indexOf('v-if="showAddCard"', cardStart))
+    const titleRowStart = cardBody.indexOf('statusDotClass(c)')
+    const descStart = cardBody.indexOf('line-clamp-2')
+    const typeLabelIdx = cardBody.indexOf('connectorTypeLabel(c)')
+    expect(typeLabelIdx).toBeGreaterThan(titleRowStart)
+    expect(typeLabelIdx).toBeLessThan(descStart)
+    expect(cardBody).not.toContain('cliStatusClass(c)')
     // 版本过旧文案保留在 cliStatusText 中。
     expect(panel).toContain("if (st.versionOk === false) return t('settings.connectors.cliVersionOutdated')")
   })

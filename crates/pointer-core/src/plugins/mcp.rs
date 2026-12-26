@@ -1611,6 +1611,27 @@ pub fn activate_mcp_servers(
         &record.id,
         &record.dir,
         &record.manifest.mcp_servers.server,
+        None,
+    )
+}
+
+/// 在给定执行环境 / 会话身份下启动插件声明的 MCP server 并注册工具。
+///
+/// 会话召唤专家时用：插件可能未全局启用，但召唤会话里必须能用它的 MCP 工具。
+/// stdio 走 `connect_stdio_in(..., Some(session_user_id))`（用户作用域）；http 在
+/// `SessionUserIdGuard` 作用域内连接，让 `${secrets.*}` 按该用户解析。
+pub fn activate_mcp_servers_in(
+    tools: &crate::tools::ToolRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+    session_user_id: &str,
+) -> Result<Vec<Arc<McpClient>>> {
+    activate_mcp_servers_with(
+        tools,
+        &record.id,
+        &record.dir,
+        &record.manifest.mcp_servers.server,
+        Some((env, session_user_id)),
     )
 }
 
@@ -1621,7 +1642,7 @@ pub fn activate_global_mcp_servers(
     decls: &[McpServerDecl],
     base_dir: &Path,
 ) -> Result<Vec<Arc<McpClient>>> {
-    activate_mcp_servers_with(tools, GLOBAL_MCP_KEY, base_dir, decls)
+    activate_mcp_servers_with(tools, GLOBAL_MCP_KEY, base_dir, decls, None)
 }
 
 fn activate_mcp_servers_with(
@@ -1629,11 +1650,21 @@ fn activate_mcp_servers_with(
     plugin_id: &str,
     base_dir: &Path,
     decls: &[McpServerDecl],
+    session_ctx: Option<(&Arc<dyn crate::env::Environment>, &str)>,
 ) -> Result<Vec<Arc<McpClient>>> {
     let mut clients = Vec::new();
     for decl in decls {
         let client = if decl.transport == "http" {
-            McpClient::connect_http(plugin_id, decl)
+            if let Some((_env, uid)) = session_ctx {
+                // 同步函数：guard 不跨 await，仅在连接 / 密钥解析期间生效。
+                let _guard =
+                    crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+                McpClient::connect_http(plugin_id, decl)
+            } else {
+                McpClient::connect_http(plugin_id, decl)
+            }
+        } else if let Some((env, uid)) = session_ctx {
+            McpClient::connect_stdio_in(plugin_id, base_dir, decl, env, Some(uid))
         } else if plugin_id == GLOBAL_MCP_KEY {
             log::info!("mcp: spawn global stdio server {}", decl.name);
             // 全局 MCP 是进程级配置：没有用户可归属，显式传 None。
@@ -2542,6 +2573,7 @@ done
             GLOBAL_MCP_KEY,
             std::path::Path::new("."),
             std::slice::from_ref(&decl),
+            None,
         )
         .expect("activate");
         assert_eq!(clients.len(), 1);

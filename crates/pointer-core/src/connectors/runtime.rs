@@ -52,8 +52,8 @@ pub fn pointer_admin_token_file(home_root: &Path) -> PathBuf {
 /// 连接器 CLI / MCP 子进程的公共环境变量：
 /// `CONNECTOR_DIR`、`POINTER_API_BASE`，以及 `pointer-admin` 的 `POINTER_ADMIN_TOKEN_FILE`。
 ///
-/// `pkg_dir` / `home_root` 用哪套路径由调用方决定：环境内执行传 guest/local 路径，
-/// 宿主侧执行（CLI auth）先经 `PathMap::to_host` 映射成宿主路径。
+/// `pkg_dir` / `home_root` 统一用当前用户会话环境的路径（CLI status / auth / logout /
+/// install 都在会话环境内执行；local 档位下该环境即宿主）。
 pub fn connector_env_map(
     connector_id: &str,
     pkg_dir: &Path,

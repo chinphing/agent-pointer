@@ -299,7 +299,7 @@ export interface RuntimeApi {
   setApiKey(key: string): Promise<void>
   clearApiKey(): Promise<void>
   testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }>
-  /** 会话级召唤状态（专家插件 + 技能选择，内存态）。 */
+  /** 会话级召唤状态（专家插件已落库，技能选择为内存态一次性引用）。 */
   getConversationSummons(conversationId: string): Promise<import('../types/chat').SessionSummons>
   /** 写入会话级召唤；空召唤等价清除。 */
   setConversationSummons(

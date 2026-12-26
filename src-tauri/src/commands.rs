@@ -2007,7 +2007,7 @@ pub fn load_conversation_meta(
     storage::load_conversation_meta(&scope, &conversation_id).map_err(|e| e.to_string())
 }
 
-/// 会话级召唤状态（专家插件 + 技能，内存态）。
+/// 会话级召唤状态（专家插件已落库，技能为内存态一次性引用）。
 #[tauri::command]
 pub fn get_conversation_summons(
     state: State<'_, Arc<AppState>>,
@@ -2027,8 +2027,14 @@ pub fn set_conversation_summons(
 }
 
 #[tauri::command]
-pub fn delete_conversation(conversation_id: String) -> Result<(), String> {
-    storage::delete_conversation(&conversation_id).map_err(|e| e.to_string())
+pub fn delete_conversation(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+) -> Result<(), String> {
+    storage::delete_conversation(&conversation_id).map_err(|e| e.to_string())?;
+    // 会话删了，内存态召唤状态与 skill/agent overlay 一并清掉（不留孤儿）。
+    state.clear_session_summons(&conversation_id);
+    Ok(())
 }
 
 #[tauri::command]

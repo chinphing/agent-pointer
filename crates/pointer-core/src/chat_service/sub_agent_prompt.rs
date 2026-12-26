@@ -218,13 +218,16 @@ pub(super) fn init_sub_agent_session(
     let (def, system_prompt, skill_ids, skill_prompts, allowed_tools, allow_agents, workspace_root) =
         match definition_source {
             SubAgentDefinitionSource::Registered(source_task) => {
-                let agent = state
-                    .agents()
+                // 成员解析走会话注册表（overlay 优先）：召唤专家时其专家团 agent
+                // 只在当前会话可见。
+                let conv_agents = state.agents_for_conversation(conversation_id);
+                let conv_skills = state.skills_for_conversation(conversation_id);
+                let agent = conv_agents
                     .get(&source_task.agent_id)
-                    .or_else(|| state.agents().get(DEFAULT_AGENT_ID))
+                    .or_else(|| conv_agents.get(DEFAULT_AGENT_ID))
                     .ok_or_else(|| anyhow!("未找到 Agent: {}", source_task.agent_id))?;
                 let def = agent.def().clone();
-                let default_enabled_ids = state.skills().default_enabled_ids();
+                let default_enabled_ids = conv_skills.default_enabled_ids();
                 let skill_ids = crate::agents::sub_agent_skill_ids(
                     &def,
                     enabled_skill_ids,
@@ -233,8 +236,7 @@ pub(super) fn init_sub_agent_session(
                 );
                 // 技能注入按会话显式查环境（给了 conversation_id，不是线程绑定）。
                 let skill_env = crate::env::session_env::env_for_conversation(conversation_id);
-                let (skill_prompts, session_tools, _missing_skills) = state
-                    .skills()
+                let (skill_prompts, session_tools, _missing_skills) = conv_skills
                     .progressive_context(skill_env.as_deref().unwrap_or(crate::env::process_io().as_ref()), &skill_ids);
                 let allowed_tools = resolve_agent_tools(&def, &session_tools, &state.tools);
                 let allow_agents = normalize_allow_agents(&crate::agents::effective_allow_agents(
@@ -315,7 +317,10 @@ pub(super) fn init_sub_agent_session(
         &instance_scope.agent_instance_id,
     ));
     if spawn_capability == SubAgentSpawnCapability::Registered {
-        if let Some(block) = delegatable_sub_agents_system_block(&state.agents(), &allow_agents) {
+        if let Some(block) = delegatable_sub_agents_system_block(
+            &state.agents_for_conversation(conversation_id),
+            &allow_agents,
+        ) {
             session_extras.push(block);
         }
         if let Some(block) = crate::agents::computer_delegation_block(

@@ -520,9 +520,10 @@ async fn run_chat_turn(
     }
     // 会话级召唤：按会话把专家插件的 skills / agents 加载到**本回合专用**的
     // registry（fork 基表，不改全局注册表与插件启用状态）；没召唤时清掉该会话
-    // 的 skill overlay，避免跨回合 / 跨会话泄漏。
+    // 的 skill / agent overlay，避免跨回合 / 跨会话泄漏。
     let turn_summons = state.apply_session_summons(
         conversation_id,
+        &session_user_id,
         session_skills.clone(),
         session_agents.clone(),
         &turn_env,

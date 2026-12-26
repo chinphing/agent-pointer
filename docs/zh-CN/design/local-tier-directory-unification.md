@@ -208,7 +208,7 @@ user layout: system skills symlink failed (… Permission denied (os error 13));
 | 1 | **Windows 建不了目录软链**（`symlink_dir` 需开发者模式或管理员） | 已有复制兜底：`system` 复制、`org` 空目录；失败打 warn，技能仍可发现。不用 junction（见 §5.1①） |
 | 2 | 共享缓存变更后软链未刷新 | 建桶与技能重载同一时刻；用例覆盖新增 / 删除 |
 | 3 | 软链目标被 PathMap 拒绝 | 保留 `allow_shared_skill_roots`；用例断言 `file_read` 能读到 `system/<名>/SKILL.md` |
-| 4 | local 无隔离被误用于普通用户 | 部署文档写明前提；`admin_tier` 默认 local，普通用户必须走容器 |
+| 4 | local 无隔离被误用于普通用户 | 部署文档写明前提；`admin_tier` 默认 local，普通用户必须走容器。平台模式下连接器目录加 `.local-owner` 占用标记，第二个账号访问会被拒绝并提示改档位 |
 | 5 | 客户端与 web 共用真实家目录（桌面多账号） | 接受：客户端定位为单用户私人环境，不做账号隔离 |
 | 6 | 存量扁平技能不再被发现 | 不写迁移代码，提供一次性命令，见 §7 |
 | 7 | 按用户判定档位依赖配置解析，配错时可能落错形态 | `ProviderConfig::resolve` 已有启动校验（`validate_deployment`），形态判定只读结果 |

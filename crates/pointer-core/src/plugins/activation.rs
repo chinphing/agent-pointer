@@ -39,7 +39,7 @@ pub fn activate_plugin(
     env: &Arc<dyn crate::env::Environment>,
 ) -> Result<()> {
     deactivate_plugin(tools, skills, agents, extensions, hook_registry, &record.id);
-    activate_tools(tools, record, env)?;
+    activate_plugin_tools(tools, record, env)?;
     // 专家自带技能不进入全局常规技能集合：只在会话召唤时由
     // `activate_plugin_catalog` 加载进回合 overlay。普通插件仍保持全局装配。
     if !record.is_expert() {
@@ -79,20 +79,21 @@ pub fn deactivate_plugin(
 
 /// 会话级召唤用：只把插件的 skills / agents 加载进**调用方给的**注册表。
 ///
-/// 不改全局注册表，也不装配 tools / rules / hooks —— 插件的全局启用状态不受影响。
+/// 不改全局注册表，也不装配 rules / hooks —— 插件的全局启用状态不受影响。
+/// 返回本回合应作为 lead 的 agent id（专家插件显式 lead 解析结果；非专家 / 无
+/// 有效 lead → `None`）。
 pub fn activate_plugin_catalog(
     skills: &SkillRegistry,
     agents: &AgentRegistry,
     record: &PluginRecord,
     env: &Arc<dyn crate::env::Environment>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     activate_skills(skills, record, env)?;
-    activate_agents_with(agents, record, env, true)?;
-    Ok(())
+    activate_agents_with(agents, record, env, true)
 }
 
-/// 注册 `[[tools.tool]]` 声明的 sidecar 工具。
-fn activate_tools(
+/// 注册 `[[tools.tool]]` 声明的 sidecar 工具（插件启用装配 / 会话召唤共用）。
+pub(crate) fn activate_plugin_tools(
     tools: &ToolRegistry,
     record: &PluginRecord,
     env: &Arc<dyn crate::env::Environment>,
@@ -152,20 +153,62 @@ fn activate_agents(
     record: &PluginRecord,
     env: &Arc<dyn crate::env::Environment>,
 ) -> Result<()> {
-    activate_agents_with(agents, record, env, false)
+    activate_agents_with(agents, record, env, false).map(|_| ())
 }
+
+/// 专家插件默认工具基线（空 accessPolicy 时套用）：lead 版。
+///
+/// 专家包通常只写提示词 / 技能，不声明 `allowTools`；没有基线时这些 agent
+/// 连读写文件、跑命令都做不到。
+const EXPERT_LEAD_BASE_TOOLS: &[&str] = &[
+    "file_read",
+    "file_write",
+    "file_edit",
+    "file_grep",
+    "file_glob",
+    "file_list",
+    "terminal",
+    "web_search",
+    "web_fetch",
+    "skill_read",
+    "skill_import",
+    "ask_user",
+    "media_understand",
+    "image_generate",
+    "run_subagent",
+    "job",
+];
+
+/// 专家团成员版基线：lead 版去掉 `run_subagent` / `job` / `ask_user`。
+const EXPERT_MEMBER_BASE_TOOLS: &[&str] = &[
+    "file_read",
+    "file_write",
+    "file_edit",
+    "file_grep",
+    "file_glob",
+    "file_list",
+    "terminal",
+    "web_search",
+    "web_fetch",
+    "skill_read",
+    "skill_import",
+    "media_understand",
+    "image_generate",
+];
 
 /// 同上；`session_catalog = true` 时（会话级召唤）把未声明 skillsPolicy 的
 /// 插件 agent 放开为 `UserConfigurable`，好让召唤选中的技能能被 `build_plan` 注入。
 /// 只作用于调用方给的回合专用注册表，不影响全局注册表里的同一插件。
+///
+/// 专家插件额外应用专家策略（见 [`apply_expert_policy`]），返回 lead agent id。
 fn activate_agents_with(
     agents: &AgentRegistry,
     record: &PluginRecord,
     env: &Arc<dyn crate::env::Environment>,
     session_catalog: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let Some(dir_ref) = &record.manifest.agents else {
-        return Ok(());
+        return Ok(None);
     };
     let root = crate::plugins::plugin_dir_in_env(env.as_ref(), record, &dir_ref.path);
     if !env.exists(&root) {
@@ -174,14 +217,19 @@ fn activate_agents_with(
             record.id,
             root.display()
         );
-        return Ok(());
+        return Ok(None);
     }
+    let mut loaded: Vec<crate::agents::BaseAgent> = Vec::new();
     for entry in env.list_dir(&root)? {
-        if !entry.is_dir {
-            continue;
-        }
         let path = entry.path;
-        match crate::agents::load_agent_from_dir(env.as_ref(), &path) {
+        let agent_result = if entry.is_dir {
+            crate::agents::load_agent_from_dir(env.as_ref(), &path)
+        } else if !entry.is_dir && crate::agents::is_single_agent_md_file(&entry.name) {
+            crate::agents::load_agent_from_file(env.as_ref(), &path)
+        } else {
+            continue;
+        };
+        match agent_result {
             Ok(mut agent) => {
                 agent.def.plugin_id = Some(record.id.clone());
                 if session_catalog
@@ -192,7 +240,7 @@ fn activate_agents_with(
                 {
                     agent.def.skills_policy = crate::agents::SkillsPolicy::UserConfigurable;
                 }
-                agents.register(agent);
+                loaded.push(agent);
             }
             Err(err) => {
                 log::warn!(
@@ -203,7 +251,191 @@ fn activate_agents_with(
             }
         }
     }
-    Ok(())
+    let lead_agent_id = if record.is_expert() {
+        apply_expert_policy(&mut loaded, record, env)
+    } else {
+        None
+    };
+    for agent in loaded {
+        agents.register(agent);
+    }
+    Ok(lead_agent_id)
+}
+
+/// 从 manifest 的 metadata 取字符串（兼容手写 TOML 裸字符串与转换器写入的 JSON 字符串）。
+fn metadata_string(manifest: &crate::plugins::manifest::PluginManifest, key: &str) -> Option<String> {
+    if let Some(serde_json::Value::String(s)) =
+        crate::plugins::registry::metadata_value(manifest, key)
+    {
+        let s = s.trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    manifest
+        .metadata
+        .as_ref()?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 从 manifest 的 metadata 取对象/JSON（`teamInfo` 可能是 JSON 字符串或对象）。
+fn metadata_json(
+    manifest: &crate::plugins::manifest::PluginManifest,
+    key: &str,
+) -> Option<serde_json::Value> {
+    let parsed = crate::plugins::registry::metadata_value(manifest, key)?;
+    if parsed.is_null() {
+        // 手写 TOML 的裸字符串不是合法 JSON：直接返回原始值。
+        return manifest.metadata.as_ref()?.get(key).cloned();
+    }
+    Some(parsed)
+}
+
+/// 解析专家插件的显式 lead id，按优先级：
+/// 1. `[agents] lead`；2. `metadata.teamInfo.leadAgent`；3. 插件目录 `settings.json` 的 `.agent`；
+/// 4. `metadata.leadAgent`；5. `metadata.agentName`。空白 / 空串忽略。
+fn explicit_expert_lead(
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Option<String> {
+    let manifest = &record.manifest;
+    if let Some(lead) = manifest
+        .agents
+        .as_ref()
+        .and_then(|dir| dir.lead.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(lead.to_string());
+    }
+    if let Some(team) = metadata_json(manifest, "teamInfo") {
+        if let Some(lead) = team
+            .get("leadAgent")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(lead.to_string());
+        }
+    }
+    let settings_path = crate::plugins::plugin_dir_in_env(env.as_ref(), record, "settings.json");
+    if env.exists(&settings_path) {
+        if let Ok(text) = env.read_to_string(&settings_path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(lead) = value
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(lead.to_string());
+                }
+            }
+        }
+    }
+    for key in ["leadAgent", "agentName"] {
+        if let Some(lead) = metadata_string(manifest, key) {
+            return Some(lead);
+        }
+    }
+    None
+}
+
+/// 专家策略：确定 lead、补全专家团成员 `allowAgents`、空策略套默认工具基线。
+///
+/// - 显式 lead 必须存在于本插件加载出的 agent 中、`enabled == true`、`role == "worker"`；
+///   不满足则告警并回退。
+/// - 回退：恰好 1 个 enabled worker → 用它；0 个 / 多个且无有效显式 lead → 告警，
+///   不猜 lead（返回 `None`，不替换父级 lead）。
+/// - lead 确定时，把同插件其余 enabled worker 追加进 lead 的 `allow_agents`。
+/// - `access_policy.allow_tools` 与 `tool_names` 均为空时套默认基线（lead / 成员两版）；
+///   显式写了 `allowTools` 或 `toolNames` 则尊重，不覆盖；`deny_tools` 保留。
+fn apply_expert_policy(
+    loaded: &mut [crate::agents::BaseAgent],
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Option<String> {
+    let plugin_id = record.id.as_str();
+    let explicit = explicit_expert_lead(record, env);
+    let mut lead_idx: Option<usize> = None;
+    if let Some(lead) = explicit.as_deref() {
+        match loaded.iter().position(|a| a.def.id == lead) {
+            Some(idx) => {
+                let def = &loaded[idx].def;
+                if def.enabled && def.role == "worker" {
+                    lead_idx = Some(idx);
+                } else {
+                    log::warn!(
+                        "plugin {plugin_id}: 显式 lead `{lead}` 不可用（enabled={} role={}），回退",
+                        def.enabled,
+                        def.role
+                    );
+                }
+            }
+            None => {
+                let candidates: Vec<String> =
+                    loaded.iter().map(|a| a.def.id.clone()).collect();
+                log::warn!(
+                    "plugin {plugin_id}: 显式 lead `{lead}` 不在本插件 agent 中（候选: {candidates:?}），回退"
+                );
+            }
+        }
+    }
+    if lead_idx.is_none() {
+        let workers: Vec<usize> = loaded
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.def.enabled && a.def.role == "worker")
+            .map(|(i, _)| i)
+            .collect();
+        match workers.len() {
+            1 => lead_idx = Some(workers[0]),
+            0 => log::warn!(
+                "plugin {plugin_id}: 专家没有可用的 enabled worker agent，不替换 lead"
+            ),
+            n => log::warn!(
+                "plugin {plugin_id}: 专家有 {n} 个 worker 但没有有效 lead，不猜 lead（不替换父级）"
+            ),
+        }
+    }
+    let lead_id = lead_idx.map(|idx| loaded[idx].def.id.clone());
+    if let Some(idx) = lead_idx {
+        let member_ids: Vec<String> = loaded
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| *i != idx && a.def.enabled && a.def.role == "worker")
+            .map(|(_, a)| a.def.id.clone())
+            .collect();
+        let lead = &mut loaded[idx];
+        lead.def.allow_agents.extend(member_ids);
+        lead.def.allow_agents.sort();
+        lead.def.allow_agents.dedup();
+    }
+    for (idx, agent) in loaded.iter_mut().enumerate() {
+        if agent.def.plugin_id.as_deref() != Some(plugin_id) {
+            continue;
+        }
+        let empty_policy =
+            agent.def.access_policy.allow_tools.is_empty() && agent.def.tool_names.is_empty();
+        if !empty_policy {
+            continue;
+        }
+        let baseline: Vec<String> = if Some(idx) == lead_idx {
+            EXPERT_LEAD_BASE_TOOLS
+        } else {
+            EXPERT_MEMBER_BASE_TOOLS
+        }
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        agent.def.access_policy.allow_tools = baseline.clone();
+        agent.def.tool_names = baseline;
+    }
+    lead_id
 }
 
 /// 注册 `[rules] path` 目录下的规则文件（.md / .mdc）为 MessageLoopPromptsAfter hook。
@@ -410,6 +642,20 @@ mod tests {
     use crate::plugins::registry::{PluginRegistry, PluginStatus};
     use crate::plugins::PluginScope;
     use std::path::PathBuf;
+
+    /// 成员基线 = lead 基线去掉编排 / 询问工具；两条基线都要带 `image_generate`
+    /// （专家出概念图不再靠外部通道）。
+    #[test]
+    fn expert_baselines_include_image_generate() {
+        assert!(EXPERT_LEAD_BASE_TOOLS.contains(&"image_generate"));
+        assert!(EXPERT_MEMBER_BASE_TOOLS.contains(&"image_generate"));
+        let lead_only: Vec<&str> = EXPERT_LEAD_BASE_TOOLS
+            .iter()
+            .copied()
+            .filter(|t| !matches!(*t, "run_subagent" | "job" | "ask_user"))
+            .collect();
+        assert_eq!(lead_only, EXPERT_MEMBER_BASE_TOOLS.to_vec());
+    }
 
     fn build_registries() -> (
         ToolRegistry,
@@ -705,5 +951,431 @@ mod tests {
             .join("\n");
         assert!(injected.contains("插件规则"), "injected: {injected}");
         assert!(injected.contains("guardrail.md"));
+    }
+
+    // ── 专家策略（显式 lead / 专家团成员 / 默认工具基线） ─────────────────
+
+    /// 写一个最小专家插件：`agents` 里每个 `(id, enabled)` 生成一个 worker agent。
+    /// `extra_metadata_toml` 追加进 `[metadata]` 段（如 `teamInfo = "{...}"`）。
+    fn write_expert_plugin(
+        plugins_root: &std::path::Path,
+        plugin_id: &str,
+        agents: &[(&str, bool)],
+        agents_lead: Option<&str>,
+        extra_metadata_toml: &str,
+    ) -> PathBuf {
+        let dir = plugins_root.join(plugin_id);
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let lead_line = agents_lead
+            .map(|lead| format!("lead = \"{lead}\"\n"))
+            .unwrap_or_default();
+        let manifest = format!(
+            r#"[plugin]
+id = "{plugin_id}"
+name = "专家插件"
+version = "1.0.0"
+api_version = "v1"
+description = "专家插件测试"
+
+[agents]
+path = "agents/"
+{lead_line}
+[metadata]
+source = "workbuddy-expert"
+{extra_metadata_toml}
+"#
+        );
+        std::fs::write(dir.join("pointer-plugin.toml"), manifest).unwrap();
+        for (id, enabled) in agents {
+            let agent_dir = dir.join("agents").join(id);
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                agent_dir.join("AGENT.md"),
+                format!(
+                    "---\nid: {id}\nname: {id}\ndescription: 专家成员\nrole: worker\nenabled: {enabled}\n---\n\nYou are {id}.\n"
+                ),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn scan_expert_record(
+        reg: &PluginRegistry,
+        plugin_dir: &std::path::Path,
+        plugin_id: &str,
+    ) -> PluginRecord {
+        reg.scan_roots(&scope(), &[(plugin_dir.to_path_buf(), PluginScope::User)])
+            .unwrap();
+        reg.get(&scope(), plugin_id).expect("record scanned")
+    }
+
+    #[test]
+    fn expert_single_worker_becomes_lead_with_lead_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.single-expert";
+        let dir = write_expert_plugin(&base.join("plugins"), plugin_id, &[("solo", true)], None, "");
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+        assert!(record.is_expert());
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("solo"));
+
+        let def = session_agents.get("solo").unwrap().def();
+        // lead 版基线：含 run_subagent / job / ask_user / image_generate
+        assert!(def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+        assert!(def.access_policy.allow_tools.contains(&"job".to_string()));
+        assert!(def.access_policy.allow_tools.contains(&"ask_user".to_string()));
+        assert!(def.access_policy.allow_tools.contains(&"image_generate".to_string()));
+        assert_eq!(def.access_policy.allow_tools, def.tool_names);
+    }
+
+    #[test]
+    fn expert_team_uses_explicit_lead_and_wires_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.team-expert";
+        let dir = write_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("team-lead", true), ("member-a", true), ("member-b", true)],
+            None,
+            "teamInfo = \"{\\\"leadAgent\\\":\\\"team-lead\\\"}\"",
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("team-lead"));
+
+        let lead_def = session_agents.get("team-lead").unwrap().def();
+        assert_eq!(
+            lead_def.allow_agents,
+            vec!["member-a".to_string(), "member-b".to_string()]
+        );
+        assert!(lead_def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+
+        let member_def = session_agents.get("member-a").unwrap().def();
+        assert!(!member_def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+        assert!(!member_def.access_policy.allow_tools.contains(&"job".to_string()));
+        assert!(!member_def.access_policy.allow_tools.contains(&"ask_user".to_string()));
+        assert!(member_def.access_policy.allow_tools.contains(&"file_read".to_string()));
+        assert!(member_def.access_policy.allow_tools.contains(&"image_generate".to_string()));
+        assert_eq!(member_def.access_policy.allow_tools, member_def.tool_names);
+    }
+
+    #[test]
+    fn expert_agents_lead_field_beats_team_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.lead-priority";
+        let dir = write_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("alpha", true), ("beta", true)],
+            Some("beta"),
+            "teamInfo = \"{\\\"leadAgent\\\":\\\"alpha\\\"}\"",
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("beta"));
+        assert_eq!(
+            session_agents.get("beta").unwrap().def().allow_agents,
+            vec!["alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn expert_invalid_or_disabled_explicit_lead_falls_back_without_guessing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+
+        // 显式 lead 被禁用 → 回退到唯一 enabled worker。
+        let plugin_id = "com.example.disabled-lead";
+        let dir = write_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("off-lead", false), ("solo", true)],
+            Some("off-lead"),
+            "",
+        );
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("solo"));
+
+        // 显式 lead 不存在 + 多个 worker → 不猜 lead（None）。
+        let plugin_id = "com.example.missing-lead";
+        let dir = write_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("one", true), ("two", true)],
+            Some("ghost"),
+            "",
+        );
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead, None);
+        // 没有 lead → 所有 agent 套成员版基线。
+        let def = session_agents.get("one").unwrap().def();
+        assert!(!def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+
+        // 0 个 enabled worker → None。
+        let plugin_id = "com.example.no-worker";
+        let dir = write_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("off-a", false), ("off-b", false)],
+            None,
+            "",
+        );
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead, None);
+    }
+
+    #[test]
+    fn expert_explicit_allow_tools_is_not_overridden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.explicit-tools";
+        let dir = write_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("solo", true)],
+            None,
+            "",
+        );
+        // 在 AGENT.md 里显式声明 accessPolicy.allowTools。
+        std::fs::write(
+            dir.join("agents/solo/AGENT.md"),
+            "---\nid: solo\nname: solo\ndescription: 专家成员\nrole: worker\nenabled: true\naccessPolicy:\n  allowTools:\n    - file_read\n    - terminal\n---\n\nYou are solo.\n",
+        )
+        .unwrap();
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("solo"));
+        let def = session_agents.get("solo").unwrap().def();
+        assert_eq!(def.access_policy.allow_tools, vec!["file_read", "terminal"]);
+    }
+
+    // ── WorkBuddy 单文件 agents/<name>.md ──────────────────────────────────
+
+    /// 写一个单文件专家插件：`files` 是 `(文件名, 内容)`，写进 `agents/`；
+    /// `settings_json` 若给出则写插件根 `settings.json`。无 `[agents] lead` / teamInfo。
+    fn write_single_file_expert_plugin(
+        plugins_root: &std::path::Path,
+        plugin_id: &str,
+        files: &[(&str, &str)],
+        settings_json: Option<&str>,
+    ) -> PathBuf {
+        let dir = plugins_root.join(plugin_id);
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let manifest = format!(
+            r#"[plugin]
+id = "{plugin_id}"
+name = "单文件专家插件"
+version = "1.0.0"
+api_version = "v1"
+description = "单文件专家插件测试"
+
+[agents]
+path = "agents/"
+
+[metadata]
+source = "workbuddy-expert"
+"#
+        );
+        std::fs::write(dir.join("pointer-plugin.toml"), manifest).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join("agents").join(name), content).unwrap();
+        }
+        if let Some(settings) = settings_json {
+            std::fs::write(dir.join("settings.json"), settings).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn expert_single_file_agent_loads_without_frontmatter_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.solo-file";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[(
+                "solo.md",
+                "---\nname: 单人专家\ndescription: 单文件专家\nskills:\n  - demo-skill-a\n  - demo-skill-b\n---\n\nYou are solo.\n",
+            )],
+            None,
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+        assert!(record.is_expert());
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("solo"), "单文件专家应被识别为 lead");
+
+        let agent = session_agents.get("solo").expect("solo agent loaded");
+        let def = agent.def();
+        assert_eq!(def.id, "solo");
+        assert_eq!(def.name, "单人专家");
+        assert_eq!(def.description, "单文件专家");
+        assert_eq!(
+            def.default_skill_ids,
+            vec!["demo-skill-a".to_string(), "demo-skill-b".to_string()],
+            "WorkBuddy skills 应映射到 defaultSkillIds"
+        );
+        assert_eq!(def.plugin_id.as_deref(), Some(plugin_id));
+        // lead 基线：含 run_subagent / job / ask_user
+        assert!(def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+        assert!(def.access_policy.allow_tools.contains(&"job".to_string()));
+        assert!(def.access_policy.allow_tools.contains(&"ask_user".to_string()));
+        assert_eq!(def.access_policy.allow_tools, def.tool_names);
+    }
+
+    #[test]
+    fn expert_single_file_team_uses_settings_json_lead() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.team-file";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[
+                (
+                    "lead.md",
+                    "---\ndisplayName: 团队 lead\nprofession: 团队负责人\nskills:\n  - demo-skill-a\n---\n\nYou are lead.\n",
+                ),
+                (
+                    "member.md",
+                    "---\nname: member\ndescription: 团队成员\n---\n\nYou are member.\n",
+                ),
+            ],
+            Some("{\"agent\":\"lead\"}"),
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("lead"), "settings.json .agent 应作为 lead");
+
+        let lead_def = session_agents.get("lead").unwrap().def();
+        assert_eq!(lead_def.name, "团队 lead", "displayName 应补 name");
+        assert_eq!(lead_def.description, "团队负责人", "profession 应补 description");
+        assert_eq!(lead_def.default_skill_ids, vec!["demo-skill-a".to_string()]);
+        assert_eq!(lead_def.allow_agents, vec!["member".to_string()]);
+        assert!(lead_def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+
+        let member_def = session_agents.get("member").unwrap().def();
+        assert!(!member_def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+        assert!(!member_def.access_policy.allow_tools.contains(&"job".to_string()));
+        assert!(!member_def.access_policy.allow_tools.contains(&"ask_user".to_string()));
+        assert!(member_def.access_policy.allow_tools.contains(&"file_read".to_string()));
+        assert_eq!(member_def.access_policy.allow_tools, member_def.tool_names);
+    }
+
+    /// 目录根下非 `.md` 文件与 `AGENT.md` 单文件不应被当成 agent 加载。
+    #[test]
+    fn expert_agents_root_ignores_non_md_and_agent_md_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.ignore-files";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[
+                ("AGENT.md", "---\nname: 顶层\n---\n\nnope\n"),
+                ("notes.txt", "not an agent\n"),
+                (
+                    "real.md",
+                    "---\nname: 真专家\ndescription: 有效单文件\n---\n\nYou are real.\n",
+                ),
+            ],
+            None,
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("real"));
+        assert!(session_agents.get("real").is_some());
+        assert_eq!(session_agents.list().len(), 1, "只应加载 real.md");
     }
 }

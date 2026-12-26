@@ -52,6 +52,11 @@ PLUGIN_MANIFEST = "pointer-plugin.toml"
 CONNECTOR_META_FILE = "connector.json"
 #: 本地运行产生的缓存目录，不打进包里。
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git"}
+#: 包内头像规则（与控制面 `admin/src/versions.rs::avatar_candidate_rank` 一致）：
+#: zip 根 `avatars/` 下第一层的图片，或根 `assets/avatar.png`。
+AVATAR_DIR = "avatars"
+AVATAR_FALLBACK = "assets/avatar.png"
+AVATAR_EXTS = {"png", "jpg", "jpeg", "webp", "svg"}
 
 
 class PublishError(ValueError):
@@ -173,12 +178,38 @@ def pack_directory(kind: str, directory: Path, slug: str) -> tuple[bytes, int]:
             )
 
     prefix = "" if kind == "connector" else f"{slug}/"
+    # 技能/插件整体包在 `<slug>/` 下，控制面只认 zip 根的头像；把包内头像按同规则
+    # 额外放一份到根（`avatars/<file>` / `assets/avatar.png`），原结构不动。
+    root_avatars = (
+        [] if kind == "connector" else _root_avatar_relpaths(directory, files)
+    )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in files:
             rel = path.relative_to(directory).as_posix()
             archive.write(path, arcname=f"{prefix}{rel}")
-    return buffer.getvalue(), len(files)
+        for rel in root_avatars:
+            archive.write(directory / rel, arcname=rel)
+    return buffer.getvalue(), len(files) + len(root_avatars)
+
+
+def _root_avatar_relpaths(directory: Path, files: list[Path]) -> list[str]:
+    """包内头像在 zip 根要额外落一份的相对路径（控制面 `inspect_zip` 口径）。"""
+    rels: list[str] = []
+    for path in files:
+        rel = path.relative_to(directory).as_posix()
+        if rel == AVATAR_FALLBACK:
+            rels.append(rel)
+            continue
+        parts = rel.split("/")
+        if len(parts) != 2 or parts[0] != AVATAR_DIR:
+            continue
+        name = parts[1]
+        if "." not in name:
+            continue
+        if name.rsplit(".", 1)[-1].lower() in AVATAR_EXTS:
+            rels.append(rel)
+    return rels
 
 
 def _flatten_connector_zip(data: bytes) -> bytes:

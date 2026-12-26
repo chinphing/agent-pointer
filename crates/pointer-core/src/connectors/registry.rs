@@ -19,7 +19,7 @@ use super::manifest::{
     self, CliConfig, ConnectorPackage, MarketplaceMeta, McpConfig, CLI_CONFIG_FILE,
     MCP_CONFIG_FILE,
 };
-use crate::env::Environment;
+use crate::env::{EnvKind, Environment};
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ const MARKETPLACE_META_REL: &str = ".codebuddy-connector/connectors.json";
 pub const CONNECTOR_STATES_FILE: &str = "connector-states.json";
 /// 用户目录下合并后的 MCP 配置文件名。
 pub const MERGED_MCP_FILE: &str = "mcp.json";
+/// local 档位多账号占用标记（平台 Web 多用户部署的防护）。
+pub const LOCAL_OWNER_FILE: &str = ".local-owner";
 
 /// 连接器包落哪个桶。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +128,51 @@ pub fn system_packages_dir_in_home(home: &Path) -> PathBuf {
 /// 用户隔离由环境本身（local 单用户 / 容器按用户挂载）保证，不再拼 `<user_key>` 子目录。
 pub fn connectors_dir(env: &dyn Environment) -> PathBuf {
     connectors_dir_in_home(env.home_root())
+}
+
+/// 平台多用户 Web 部署里，local 档位多个账号会共用宿主 `~/.pointer/connectors`，
+/// 连接器状态 / 凭据会互相覆盖。首个访问的连接器账号写入占用标记，后续不同账号直接
+/// 拒绝；桌面单用户与容器档位（每用户独立 home）不受影响。
+pub fn ensure_local_connector_owner(
+    env: &dyn Environment,
+    user_id: &str,
+    guard_shared_local: bool,
+) -> Result<()> {
+    if !guard_shared_local || env.kind() != EnvKind::Local {
+        return Ok(());
+    }
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        return Ok(());
+    }
+    let key = crate::user_key::user_key(uid);
+    let dir = connectors_dir(env);
+    let path = dir.join(LOCAL_OWNER_FILE);
+    let body = serde_json::json!({ "userKey": &key }).to_string();
+    env.create_dir_all(&dir)
+        .with_context(|| format!("创建连接器目录失败: {}", dir.display()))?;
+    // O_EXCL 抢占：并发到达的多个账号只有一个能写入，其余走已存在分支比对。
+    match env.create_new(&path, body.as_bytes()) {
+        Ok(()) => {
+            log::info!("connector local owner: claimed by user={uid}");
+            Ok(())
+        }
+        Err(err) if crate::env::is_already_exists(&err) => {
+            let existing = env
+                .read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|value| value.get("userKey").and_then(|v| v.as_str()).map(str::to_string));
+            if existing.as_deref() == Some(key.as_str()) {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "local 档位连接器目录已被其他账号占用（{}）；多账号 Web 部署请改用 headless/desktop 档位，或设置 admin_tier = \"inherit\"；确认没有其他账号使用后删除该文件再重试",
+                path.display()
+            );
+        }
+        Err(err) => Err(err).with_context(|| format!("写入连接器占用标记失败: {}", path.display())),
+    }
 }
 
 /// 个人连接器包桶：`{env.home_root()}/.pointer/connectors/user`。
@@ -1022,6 +1069,25 @@ mod tests {
         };
         assert_eq!(tail(&connectors_dir(local.as_ref())), tail(&connectors_dir(container.as_ref())));
         assert_eq!(tail(&connectors_dir(local.as_ref())), PathBuf::from(".pointer/connectors"));
+    }
+
+    #[test]
+    fn local_owner_guard_blocks_second_platform_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = test_env(&temp.path().join("local-home"));
+        ensure_local_connector_owner(env.as_ref(), "alice", true).unwrap();
+        ensure_local_connector_owner(env.as_ref(), "alice", true).unwrap();
+        let err = ensure_local_connector_owner(env.as_ref(), "bob", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local 档位连接器目录已被其他账号占用"), "{err}");
+        assert!(err.contains("admin_tier"), "{err}");
+        assert!(
+            connectors_dir(env.as_ref()).join(LOCAL_OWNER_FILE).is_file(),
+            "占用标记应落盘"
+        );
+        // 桌面单用户 / 非平台部署不启用该守卫。
+        ensure_local_connector_owner(env.as_ref(), "bob", false).unwrap();
     }
 
     #[test]

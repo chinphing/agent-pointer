@@ -1121,10 +1121,20 @@ function closeAuthModal() {
             />
             <div class="min-w-0">
               <div class="flex min-w-0 items-center gap-1.5">
-                <span class="h-[7px] w-[7px] shrink-0 rounded-full" :class="statusDotClass(c)" />
+                <span
+                  class="h-[7px] w-[7px] shrink-0 rounded-full"
+                  :class="statusDotClass(c)"
+                  :title="showCliStatus(c) ? cliStatusText(c) : undefined"
+                />
                 <p class="truncate text-[16px] font-semibold text-foreground">{{ c.name }}</p>
+                <span
+                  v-if="!isMarketOnly(c)"
+                  class="inline-flex h-5 shrink-0 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]"
+                >
+                  {{ connectorTypeLabel(c) }}
+                </span>
               </div>
-              <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">{{ c.description }}</p>
+              <p class="mt-1 line-clamp-2 min-h-[40px] text-[12.5px] leading-5 text-muted">{{ c.description }}</p>
             </div>
           </div>
           <div class="relative grid shrink-0">
@@ -1157,21 +1167,12 @@ function closeAuthModal() {
             </button>
           </div>
         </div>
-
-        <div v-if="!isMarketOnly(c)" class="mt-4 flex flex-wrap items-center gap-2">
-          <span class="inline-flex h-5 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]">
-            {{ connectorTypeLabel(c) }}
-          </span>
-        </div>
-        <p v-if="showCliStatus(c)" class="mt-2 text-[11px]" :class="cliStatusClass(c)">
-          {{ cliStatusText(c) }}
-        </p>
       </div>
 
       <button
         v-if="showAddCard"
         type="button"
-        class="flex min-h-[136px] flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border bg-card/60 px-4 py-5 text-center transition-colors hover:bg-hover/40 cursor-pointer"
+        class="flex min-h-[106px] flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border bg-card/60 px-4 py-2 text-center transition-colors hover:bg-hover/40 cursor-pointer"
         :title="t('settings.connectors.customConnector')"
         @click="openCustomModal"
       >

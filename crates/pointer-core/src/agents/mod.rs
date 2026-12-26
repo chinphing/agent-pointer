@@ -856,7 +856,12 @@ impl AgentOrchestrator {
                 }
             }
         }
-        let allowed_tool_names = resolve_tools(&agent.access_policy, &session_tools, tools);
+        let allowed_tool_names = resolve_tools_for_agent(
+            &agent.access_policy,
+            &session_tools,
+            tools,
+            agent.plugin_id.as_deref(),
+        );
         let lead_prompt = agents.get(&agent.id).map(|a| a.system_prompt());
         let mut system_prompts = vec![agent_prompt(&agent, lead_prompt)];
         let active_system_prompt = system_prompts[0].clone();
@@ -959,10 +964,19 @@ pub fn load_external_agents(env: &dyn crate::env::Environment) -> Result<Vec<Bas
             continue;
         }
         for path in list_child_paths(env, &root)? {
-            if !path_is_dir(env, &path) {
+            let loaded = if path_is_dir(env, &path) {
+                load_agent_from_dir(env, &path)
+            } else if path_is_file(env, &path)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_single_agent_md_file)
+            {
+                load_agent_from_file(env, &path)
+            } else {
                 continue;
-            }
-            match load_agent_from_dir(env, &path) {
+            };
+            match loaded {
                 Ok(agent) if seen.insert(agent.def.id.clone()) => out.push(agent),
                 Ok(_) => {}
                 Err(err) => log::warn!("load external agent failed: {}: {err}", path.display()),
@@ -1005,7 +1019,9 @@ pub(crate) fn load_agent_from_dir(
     }
 
     let raw = env.read_to_string(&manifest_path)?;
-    let manifest = parse_agent_md(&raw)?;
+    // 目录名作为默认 id：WorkBuddy 目录布局的 AGENT.md 可能缺 `id`。
+    let default_id = dir.file_name().and_then(|name| name.to_str());
+    let manifest = parse_agent_md_with_id(&raw, default_id)?;
     let mut communication = if manifest.id == "computer" {
         load_external_computer_communication(env, dir)?
     } else if path_is_file(env, &dir.join(AGENT_COMMUNICATION)) {
@@ -1021,6 +1037,36 @@ pub(crate) fn load_agent_from_dir(
         }
     }
     manifest_to_agent(env, manifest, Some(dir), &communication)
+}
+
+/// 单文件 agent（WorkBuddy 专家布局：`agents/<name>.md`）。
+///
+/// 文件名 stem 必须是 kebab-case 并作为缺失 `id` 的默认值；无目录资源、无
+/// communication 文件。`AGENT.md`（目录清单文件名）不算单文件 agent。
+pub(crate) fn load_agent_from_file(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<BaseAgent> {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !is_kebab_case(stem) {
+        return Err(anyhow!(
+            "Agent 文件名必须使用 kebab-case: {}",
+            path.display()
+        ));
+    }
+    let raw = env.read_to_string(path)?;
+    let manifest = parse_agent_md_with_id(&raw, Some(stem))?;
+    manifest_to_agent(env, manifest, None, "")
+}
+
+/// `agents/` 根下的单文件 agent 判定：`.md`（忽略大小写），且不是 `AGENT.md`。
+pub(crate) fn is_single_agent_md_file(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(".md") && lower != AGENT_MANIFEST.to_ascii_lowercase()
 }
 
 /// External `computer` agent dir: `prompts/communication.md`, then legacy root filenames.
@@ -1127,6 +1173,17 @@ fn manifest_to_agent(
 }
 
 fn parse_agent_md(raw: &str) -> Result<AgentManifest> {
+    parse_agent_md_with_id(raw, None)
+}
+
+/// 解析 agent markdown 的 frontmatter。
+///
+/// `default_id` 存在时（外部目录 / 单文件 agent），缺失或空白的 `id` 用调用方给的
+/// 默认值（目录名 / 文件名 stem）补齐，并兼容 WorkBuddy 专家 frontmatter：
+/// `displayName` → `name`，`profession` → `description`，`skills` → `defaultSkillIds`。
+/// 只补缺失字段，不覆盖显式值。内置 agent 走 [`parse_agent_md`]（`default_id = None`），
+/// 仍要求显式 `id`。
+fn parse_agent_md_with_id(raw: &str, default_id: Option<&str>) -> Result<AgentManifest> {
     let text = raw.trim_start_matches('\u{feff}');
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
@@ -1151,9 +1208,80 @@ fn parse_agent_md(raw: &str) -> Result<AgentManifest> {
         return Err(anyhow!("AGENT.md frontmatter 未闭合"));
     }
 
-    let mut manifest: AgentManifest = serde_yaml::from_str(&yaml.join("\n"))?;
+    let mut value: serde_yaml::Value = serde_yaml::from_str(&yaml.join("\n"))?;
+    normalize_agent_frontmatter(&mut value, default_id)?;
+    let mut manifest: AgentManifest = serde_yaml::from_value(value)?;
     manifest.body = body.join("\n").trim().to_string();
     Ok(manifest)
+}
+
+/// 在 YAML 映射上做兼容归一：只给缺失（或空白字符串）字段补默认值。
+///
+/// 未知字段（`displayName` / `profession` / `maxTurns` 等）原样留在映射里，
+/// serde 反序列化时忽略。
+fn normalize_agent_frontmatter(
+    value: &mut serde_yaml::Value,
+    default_id: Option<&str>,
+) -> Result<()> {
+    let serde_yaml::Value::Mapping(map) = value else {
+        return Err(anyhow!("AGENT.md frontmatter 必须是 YAML 映射"));
+    };
+    fn key(name: &str) -> serde_yaml::Value {
+        serde_yaml::Value::String(name.to_string())
+    }
+    fn non_empty_string(map: &serde_yaml::Mapping, name: &str) -> Option<String> {
+        map.get(key(name))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+    fn set_string(map: &mut serde_yaml::Mapping, name: &str, value: String) {
+        map.insert(key(name), serde_yaml::Value::String(value));
+    }
+
+    // id 缺失 / 空白 → 默认 id（目录名 / 文件名 stem）
+    if non_empty_string(map, "id").is_none() {
+        if let Some(default_id) = default_id.map(str::trim).filter(|s| !s.is_empty()) {
+            set_string(map, "id", default_id.to_string());
+        }
+    }
+    let id = non_empty_string(map, "id");
+
+    // name 缺失 → displayName → id
+    if non_empty_string(map, "name").is_none() {
+        if let Some(name) = non_empty_string(map, "displayName").or_else(|| id.clone()) {
+            set_string(map, "name", name);
+        }
+    }
+    let name = non_empty_string(map, "name");
+
+    // description 缺失 → profession → name
+    if non_empty_string(map, "description").is_none() {
+        if let Some(description) = non_empty_string(map, "profession").or(name) {
+            set_string(map, "description", description);
+        }
+    }
+
+    // defaultSkillIds 缺失且 skills（WorkBuddy 预加载技能）是字符串数组 → 映射过去；
+    // 非数组或含非字符串则忽略，不报错。
+    if map.get(key("defaultSkillIds")).is_none() {
+        if let Some(serde_yaml::Value::Sequence(items)) = map.get(key("skills")) {
+            let ids: Option<Vec<String>> = items
+                .iter()
+                .map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .collect();
+            if let Some(ids) = ids {
+                map.insert(
+                    key("defaultSkillIds"),
+                    serde_yaml::Value::Sequence(
+                        ids.into_iter().map(serde_yaml::Value::String).collect(),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_agent_manifest(manifest: &AgentManifest) -> Result<()> {
@@ -1390,6 +1518,18 @@ pub fn resolve_tools(
     session_tools: &[String],
     tools: &ToolRegistry,
 ) -> Vec<String> {
+    resolve_tools_for_agent(policy, session_tools, tools, None)
+}
+
+/// 同上，另接受 agent 的 `plugin_id`：插件自带 agent 的工具集追加该插件已注册的
+/// 工具（sidecar `[[tools.tool]]` + MCP）。专家插件未全局启用时，其 agent 仍能
+/// 在召唤会话里用到自带工具。
+pub fn resolve_tools_for_agent(
+    policy: &AccessPolicy,
+    session_tools: &[String],
+    tools: &ToolRegistry,
+    plugin_id: Option<&str>,
+) -> Vec<String> {
     let available: HashSet<_> = tools.list_defs().into_iter().map(|t| t.name).collect();
     // 技能 `allowed-tools` 不能把 agent 的基础工具（terminal/file_* 等）删掉：
     // 市场技能常只声明 MCP 工具，正文仍会调用终端脚本。
@@ -1420,6 +1560,10 @@ pub fn resolve_tools(
     if !terminal_patterns.is_empty() {
         names.retain(|n| crate::tools::parse_skill_tool_entry(n).0 != "terminal");
         names.extend(terminal_patterns);
+    }
+    // 插件自带 agent：追加该插件已注册的工具（sidecar + MCP）。
+    if let Some(pid) = plugin_id.map(str::trim).filter(|p| !p.is_empty()) {
+        names.extend(tools.plugin_tool_names(pid));
     }
     // 全局 MCP 工具默认对所有 agent 可见（用户主动添加的外部服务，注册即生效；
     // 可通过 denyTools 排除）。
@@ -1797,6 +1941,117 @@ mod builtin_agent_tests {
             !names.contains(&"mcp.查询技术文档.query-docs".to_string()),
             "denyTools 应能排除 MCP 工具，got: {names:?}"
         );
+    }
+
+    #[test]
+    fn resolve_tools_for_agent_adds_plugin_tools_only_for_that_plugin() {
+        let tools = crate::tools::ToolRegistry::new();
+        let handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
+        tools.register(
+            crate::tools::ToolEntry::new(
+                "demo_hello",
+                "plugin:com.example.expert:tool:demo_hello",
+                "low",
+                false,
+                "demo sidecar",
+                handler.clone(),
+            )
+            .with_plugin_id("com.example.expert"),
+        );
+        tools.register(
+            crate::tools::ToolEntry::new(
+                "mcp__demo__lookup",
+                "plugin:com.example.expert:mcp:demo:lookup",
+                "low",
+                false,
+                "demo mcp",
+                handler.clone(),
+            )
+            .with_plugin_id("com.example.expert"),
+        );
+
+        // 该插件的 agent：自带工具可见（默认策略 + 显式白名单都追加）。
+        let policy = AccessPolicy::default();
+        let names =
+            resolve_tools_for_agent(&policy, &[], &tools, Some("com.example.expert"));
+        assert!(names.contains(&"demo_hello".to_string()), "got: {names:?}");
+        assert!(names.contains(&"mcp__demo__lookup".to_string()), "got: {names:?}");
+
+        // 非该插件的 agent / 无 plugin_id：不默认获得插件工具。
+        let names = resolve_tools_for_agent(&policy, &[], &tools, None);
+        assert!(!names.contains(&"demo_hello".to_string()), "got: {names:?}");
+        let names = resolve_tools_for_agent(&policy, &[], &tools, Some("com.other"));
+        assert!(!names.contains(&"demo_hello".to_string()), "got: {names:?}");
+
+        // denyTools 仍可排除插件工具。
+        let policy = AccessPolicy {
+            deny_tools: vec!["demo_hello".into()],
+            ..Default::default()
+        };
+        let names =
+            resolve_tools_for_agent(&policy, &[], &tools, Some("com.example.expert"));
+        assert!(!names.contains(&"demo_hello".to_string()), "got: {names:?}");
+        assert!(names.contains(&"mcp__demo__lookup".to_string()), "got: {names:?}");
+
+        // plugin_mcp_tool_names 只返回 MCP 工具。
+        assert_eq!(
+            tools.plugin_mcp_tool_names("com.example.expert"),
+            vec!["mcp__demo__lookup".to_string()]
+        );
+        assert_eq!(
+            tools.plugin_tool_names("com.example.expert"),
+            vec!["demo_hello".to_string(), "mcp__demo__lookup".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_agent_md_with_id_normalizes_workbuddy_frontmatter() {
+        // 无 id：内置解析（无默认 id）仍失败。
+        let raw = "---\nname: 专家\ndescription: 描述\nrole: worker\n---\n\nYou are expert.\n";
+        assert!(parse_agent_md(raw).is_err());
+
+        // 外部目录 / 单文件：默认 id 补缺。
+        let manifest = parse_agent_md_with_id(raw, Some("solo")).unwrap();
+        assert_eq!(manifest.id, "solo");
+        assert_eq!(manifest.name, "专家");
+        assert_eq!(manifest.description, "描述");
+        assert!(manifest.default_skill_ids.is_empty());
+        assert_eq!(manifest.body, "You are expert.");
+
+        // displayName → name，profession → description，skills → defaultSkillIds。
+        let raw = "---\ndisplayName: 显示名\nprofession: 职业\nskills:\n  - a\n  - b\n---\n\nbody\n";
+        let manifest = parse_agent_md_with_id(raw, Some("solo")).unwrap();
+        assert_eq!(manifest.id, "solo");
+        assert_eq!(manifest.name, "显示名");
+        assert_eq!(manifest.description, "职业");
+        assert_eq!(
+            manifest.default_skill_ids,
+            vec!["a".to_string(), "b".to_string()]
+        );
+
+        // 显式值不被覆盖；skills 非数组忽略映射，不报错。
+        let raw = "---\nid: explicit\nname: 显式\ndescription: 显式描述\ndefaultSkillIds:\n  - keep\nskills: not-a-list\n---\n\nbody\n";
+        let manifest = parse_agent_md_with_id(raw, Some("fallback")).unwrap();
+        assert_eq!(manifest.id, "explicit");
+        assert_eq!(manifest.name, "显式");
+        assert_eq!(manifest.description, "显式描述");
+        assert_eq!(manifest.default_skill_ids, vec!["keep".to_string()]);
+
+        // skills 含非字符串 → 忽略映射。
+        let raw = "---\nname: n\ndescription: d\nskills:\n  - 1\n---\n\nbody\n";
+        let manifest = parse_agent_md_with_id(raw, Some("solo")).unwrap();
+        assert!(manifest.default_skill_ids.is_empty());
+
+        // 空白 id 用默认 id 补。
+        let raw = "---\nid: \"  \"\nname: n\ndescription: d\n---\n\nbody\n";
+        let manifest = parse_agent_md_with_id(raw, Some("solo")).unwrap();
+        assert_eq!(manifest.id, "solo");
+
+        // 只有 id：name / description 回落到 id。
+        let raw = "---\nid: solo\n---\n\nbody\n";
+        let manifest = parse_agent_md_with_id(raw, None).unwrap();
+        assert_eq!(manifest.name, "solo");
+        assert_eq!(manifest.description, "solo");
     }
 
     #[test]

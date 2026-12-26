@@ -17,6 +17,10 @@ pub(crate) fn resolve_agent_tools(
     } else {
         agent.access_policy.allow_tools.clone()
     };
+    // 插件自带 agent：追加该插件已注册的工具（sidecar + MCP）。
+    if let Some(pid) = agent.plugin_id.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        names.extend(tools.plugin_tool_names(pid));
+    }
     // 全局 MCP 工具默认对所有 agent 可见（用户主动添加的外部服务，注册即生效；
     // 可通过 denyTools 排除）。
     names.extend(tools.global_mcp_tool_names());

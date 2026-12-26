@@ -493,15 +493,8 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             @click="selectEntry(entry)"
           >
             <template v-if="entry.kind === 'expert'">
-              <PanelGlyph
-                v-if="entry.orgSlug"
-                :name="entry.name"
-                :seed="entry.orgSlug"
-                size="xs"
-                :src="entryAvatarSrc(entry)"
-              />
               <img
-                v-else-if="entryAvatarSrc(entry)"
+                v-if="entryAvatarSrc(entry)"
                 :src="entryAvatarSrc(entry)!"
                 alt=""
                 class="h-5 w-5 shrink-0 rounded-full object-cover"
@@ -702,15 +695,8 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           @click="selectEntry(entry)"
         >
           <template v-if="entry.kind === 'expert'">
-            <PanelGlyph
-              v-if="entry.orgSlug"
-              :name="entry.name"
-              :seed="entry.orgSlug"
-              size="xs"
-              :src="entryAvatarSrc(entry)"
-            />
             <img
-              v-else-if="entryAvatarSrc(entry)"
+              v-if="entryAvatarSrc(entry)"
               :src="entryAvatarSrc(entry)!"
               alt=""
               class="h-5 w-5 shrink-0 rounded-full object-cover"

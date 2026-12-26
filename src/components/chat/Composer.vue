@@ -95,6 +95,7 @@ import { resolveSendMonitorId } from '../../lib/computerMonitorLayout'
 import AttachmentChip from './AttachmentChip.vue'
 import ComposerAddMenu from './ComposerAddMenu.vue'
 import SummonChip from './SummonChip.vue'
+import PanelGlyph from '../settings/PanelGlyph.vue'
 import MacosComputerPermissionsModal from './MacosComputerPermissionsModal.vue'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
 import { resolveComposerPlaceholder } from '../../lib/webBranding'
@@ -136,7 +137,7 @@ import {
   toSessionSummons,
   type SummonUsage
 } from '../../lib/summonCatalog'
-import { expertAvatarSrc, skillAvatarInitial, skillAvatarStyle } from '../../lib/summonAvatars'
+import { expertAvatarSrc, skillAvatarSrc, skillOrgAvatarSrc } from '../../lib/summonAvatars'
 import {
   PERF_ACTIVITY_COMPOSER_INPUT,
   PERF_ACTIVITY_COMPOSER_RESIZE,
@@ -530,47 +531,11 @@ let summonsEditSeq = 0
 let summonsWriteChain: Promise<unknown> = Promise.resolve()
 let summonsWriteTargetId: string | null = null
 
-const slashAvatarDark = ref(
-  typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
-)
-const slashAvatarBroken = ref<Record<string, boolean>>({})
-let slashThemeObserver: MutationObserver | null = null
-
 function slashSkillAvatar(s: SlashMenuSkill): string | null {
-  if (!s.pluginId || slashAvatarBroken.value[s.id]) return null
+  if (!s.pluginId) return null
   const plugin = expertPlugins.value.find(p => p.pluginId === s.pluginId)
   return expertAvatarSrc(s.pluginId, plugin?.avatar ?? null)
 }
-
-function slashSkillInitial(s: SlashMenuSkill): string {
-  return skillAvatarInitial(s.name || s.id)
-}
-
-function slashSkillAvatarStyle(s: SlashMenuSkill): Record<string, string> {
-  return skillAvatarStyle(s.name || s.id, slashAvatarDark.value)
-}
-
-function onSlashAvatarError(id: string) {
-  slashAvatarBroken.value = { ...slashAvatarBroken.value, [id]: true }
-}
-
-onMounted(() => {
-  slashAvatarDark.value = document.documentElement.classList.contains('dark')
-  if (typeof MutationObserver !== 'undefined') {
-    slashThemeObserver = new MutationObserver(() => {
-      slashAvatarDark.value = document.documentElement.classList.contains('dark')
-    })
-    slashThemeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class']
-    })
-  }
-})
-
-onUnmounted(() => {
-  slashThemeObserver?.disconnect()
-  slashThemeObserver = null
-})
 
 const summonSkillCatalog = computed(() => {
   const items = summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)
@@ -598,13 +563,17 @@ const summonExpertCatalog = computed(() => {
 const summonChipSkills = computed(() =>
   summonSkillIds.value.map(id => {
     const local = skillsStore.skills.find(s => s.id === id)
+    const available = skillsStore.available.find(item => item.id === id)
+    let avatarSrc: string | null = null
+    if (local?.avatar) {
+      avatarSrc = skillAvatarSrc(local.id, local.avatar)
+    } else if (available && (available.avatarUrl ?? '').trim()) {
+      avatarSrc = skillOrgAvatarSrc(available.slug, orgSkillAvatars.value[available.slug])
+    }
     return {
       id,
-      name:
-        local?.displayName?.trim() ||
-        local?.name ||
-        skillsStore.available.find(item => item.id === id)?.name ||
-        id
+      name: local?.displayName?.trim() || local?.name || available?.name || id,
+      avatarSrc
     }
   })
 )
@@ -2748,22 +2717,12 @@ onUnmounted(() => {
               @mousedown.prevent
               @click="applySlashSkill(s)"
             >
-              <img
-                v-if="slashSkillAvatar(s)"
-                :src="slashSkillAvatar(s)!"
-                alt=""
-                class="h-5 w-5 shrink-0 rounded-full object-cover"
-                draggable="false"
-                @error="onSlashAvatarError(s.id)"
+              <PanelGlyph
+                size="xs"
+                :name="s.name || s.id"
+                :seed="s.id"
+                :src="slashSkillAvatar(s)"
               />
-              <span
-                v-else
-                class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold"
-                :style="slashSkillAvatarStyle(s)"
-                aria-hidden="true"
-              >
-                {{ slashSkillInitial(s) }}
-              </span>
               <span class="font-medium whitespace-nowrap">/{{ s.id }}</span>
               <span
                 v-if="s.pluginId"
@@ -2823,6 +2782,8 @@ onUnmounted(() => {
             kind="skill"
             :label="skill.name"
             :title="skill.name"
+            :seed="skill.id"
+            :avatar-src="skill.avatarSrc"
             @remove="clearSummonSkill(skill.id)"
           />
         </div>

@@ -135,7 +135,9 @@ describe('PluginsPanel 专家详情技能展示', () => {
 
 describe('PluginsPanel 头像显示', () => {
   it('企业未安装插件按 avatarUrl 走市场头像机制，无头像不发请求', () => {
-    expect(sfc).toContain("import { expertAvatarSrc, orgPluginAvatarSrc } from '../../../lib/summonAvatars'")
+    expect(sfc).toContain(
+      "import { expertAvatarSrc, orgPluginAvatarSrc, skillAvatarSrc } from '../../../lib/summonAvatars'"
+    )
     expect(sfc).toContain('const orgAvatarSlugs = computed<Set<string>>')
     expect(sfc).toContain("if ((item.avatarUrl ?? '').trim()) out.add(item.slug)")
     expect(sfc).toContain('orgPluginAvatarPath(slug)')
@@ -150,6 +152,12 @@ describe('PluginsPanel 头像显示', () => {
   it('已安装插件继续用 expertAvatarSrc 读本地包内头像', () => {
     expect(sfc).toContain('expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)')
     expect(sfc).toContain('expertAvatarSrc(detailPlugin.pluginId, detailPlugin.avatar)')
+  })
+
+  it('专家详情「包含技能」从已安装技能解析包内头像，找不到时保持无图', () => {
+    expect(sfc).toContain('function pluginSkillAvatarSrc(skill: PluginSkill): string | null')
+    expect(sfc).toContain('skillAvatarSrc(local.id, local.avatar)')
+    expect(sfc).toContain(':src="pluginSkillAvatarSrc(skill)"')
   })
 })
 

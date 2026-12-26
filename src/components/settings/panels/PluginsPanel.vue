@@ -16,7 +16,7 @@ import type { ExpertCardView, PluginCard } from './expertCard'
 import { isTauriRuntime } from '../../../lib/runtime'
 import { expertCategoryFor, expertCategoryLabel } from '../../../lib/catalogCategories'
 import { usePinnedExperts } from '../../../lib/pinned'
-import { expertAvatarSrc, orgPluginAvatarSrc } from '../../../lib/summonAvatars'
+import { expertAvatarSrc, orgPluginAvatarSrc, skillAvatarSrc } from '../../../lib/summonAvatars'
 import { localizedPrompt } from '../../../lib/summonCatalog'
 import { showScrollbarWhileScrolling } from '../../../lib/autoHideScrollbar'
 import { useSkillsStore } from '../../../stores/skills'
@@ -35,7 +35,7 @@ import {
   importExternalPlugin,
   setConversationSummons
 } from '../../../lib/api'
-import type { PluginView, PluginTag, OrgPluginView, OrgPluginPreview, ExternalPluginsProbeResult, ImportReport } from '../../../types/plugin'
+import type { PluginView, PluginTag, PluginSkill, OrgPluginView, OrgPluginPreview, ExternalPluginsProbeResult, ImportReport } from '../../../types/plugin'
 
 const pluginsStore = usePluginsStore()
 const {
@@ -174,6 +174,14 @@ const detailPluginSkills = computed(() => {
   if (!p || !p.isExpert) return []
   return p.skills ?? []
 })
+
+/** 专家「包含技能」行：已安装技能里能找到且带包内头像时展示头像，否则回退首字占位。 */
+function pluginSkillAvatarSrc(skill: PluginSkill): string | null {
+  const local =
+    skillsStore.skills.find(item => item.id === skill.id) ??
+    skillsStore.skills.find(item => item.name === skill.name || item.displayName === skill.name)
+  return local?.avatar ? skillAvatarSrc(local.id, local.avatar) : null
+}
 
 
 const STATUS_LABEL = computed(() => ({
@@ -1210,7 +1218,7 @@ async function dismissExternal() {
                   :key="skill.id"
                   class="flex items-center gap-2.5 rounded-xl bg-hover/50 px-3 py-2"
                 >
-                  <PanelGlyph :name="skill.name || skill.id" :seed="skill.id" size="sm" />
+                  <PanelGlyph :name="skill.name || skill.id" :seed="skill.id" size="sm" :src="pluginSkillAvatarSrc(skill)" />
                   <div class="min-w-0 flex-1">
                     <div class="truncate text-[12.5px] font-medium leading-4 text-foreground">{{ skill.name || skill.id }}</div>
                     <p v-if="skill.description" class="mt-0.5 truncate text-[11px] leading-4 text-muted">
@@ -1371,7 +1379,7 @@ async function dismissExternal() {
                   :key="skill.id"
                   class="flex items-center gap-2.5 rounded-xl bg-hover/50 px-3 py-2"
                 >
-                  <PanelGlyph :name="skill.name || skill.id" :seed="skill.id" size="sm" />
+                  <PanelGlyph :name="skill.name || skill.id" :seed="skill.id" size="sm" :src="pluginSkillAvatarSrc(skill)" />
                   <div class="min-w-0 flex-1">
                     <div class="truncate text-[12.5px] font-medium leading-4 text-foreground">{{ skill.name || skill.id }}</div>
                     <p v-if="skill.description" class="mt-0.5 truncate text-[11px] leading-4 text-muted">

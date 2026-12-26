@@ -50,8 +50,13 @@ describe('composer add menu', () => {
 
   it('chip renders avatar/initial, label and a remove button', () => {
     expect(chip).toContain('Sparkles')
-    expect(chip).toContain('skillAvatarInitial')
+    // 技能 chip 与设置页 / 加号菜单共用 PanelGlyph，不再走旧的 skillAvatarInitial 色块
+    expect(chip).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
+    expect(chip).toContain('<PanelGlyph size="xxs"')
+    expect(chip).toContain(':seed="seed || label"')
     expect(chip).toContain('avatarSrc')
+    expect(chip).not.toContain('skillAvatarInitial')
+    expect(chip).not.toContain('skillAvatarStyle')
     expect(chip).toContain("t('chat.addMenuRemove')")
     expect(chip).toContain("emit('remove')")
   })
@@ -238,6 +243,32 @@ describe('composer add menu', () => {
     expect(menu).toContain('skillAvatarSrc(entry.id, entry.avatar)')
     expect(menu).not.toContain('h-7 w-7')
     expect(menu).not.toContain('skillAvatarInitial')
+  })
+
+  it('renders every expert with a round avatar and keeps PanelGlyph for skills', () => {
+    // 专家（含未安装平台专家）统一圆形图片 + Sparkles 回退，不再走 PanelGlyph 方块。
+    const expertBranches = menu.split('v-if="entry.kind === \'expert\'"').slice(1)
+    expect(expertBranches.length).toBe(2)
+    for (const branch of expertBranches) {
+      const body = branch.slice(0, branch.indexOf('</template>'))
+      expect(body).toContain('rounded-full object-cover')
+      expect(body).toContain('Sparkles')
+      expect(body).not.toContain('PanelGlyph')
+    }
+    // 技能分支仍用 PanelGlyph（seed 用技能 id）。
+    expect(menu).toContain(':name="entry.name"')
+    expect(menu).toContain(':seed="entry.id"')
+  })
+
+  it('composer passes the skill seed and avatar to the skill chip and uses PanelGlyph in the slash menu', () => {
+    expect(composer).toContain(':seed="skill.id"')
+    expect(composer).toContain(':avatar-src="skill.avatarSrc"')
+    expect(composer).toContain('skillAvatarSrc(local.id, local.avatar)')
+    expect(composer).toContain('skillOrgAvatarSrc(available.slug, orgSkillAvatars.value[available.slug])')
+    expect(composer).toContain('<PanelGlyph')
+    expect(composer).toContain(':seed="s.id"')
+    expect(composer).not.toContain('skillAvatarInitial')
+    expect(composer).not.toContain('skillAvatarStyle')
   })
 
   it('lists uninstalled platform skills and experts in the add menu and enables them on click', () => {

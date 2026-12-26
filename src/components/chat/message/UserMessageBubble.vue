@@ -14,6 +14,7 @@ import ChatAudioTranscript from './ChatAudioTranscript.vue'
 import ZoomableImage from './ZoomableImage.vue'
 import AttachmentFileIcon from '../AttachmentFileIcon.vue'
 import SummonChip from '../SummonChip.vue'
+import { skillAvatarSrc, skillOrgAvatarSrc } from '../../../lib/summonAvatars'
 import {
   cronPromptParts,
   splitSkillInjections,
@@ -48,17 +49,30 @@ const skillsStore = useSkillsStore()
  * `<skill>` 注入块（历史消息 / 后端注入后也有正文块），展示中文名并去重。
  */
 const skillRefs = computed(() => {
-  const out: { id: string; name: string }[] = []
+  const out: { id: string; name: string; avatarSrc: string | null }[] = []
   const seenIds = new Set<string>()
   const seenNames = new Set<string>()
-  const displayNameOf = (id: string, fallback: string): string => {
-    const local = skillsStore.skills.find(
+  const localFor = (id: string, fallback: string) =>
+    skillsStore.skills.find(
       skill => skill.id === id || skill.name === fallback || skill.displayName === fallback
     )
-    const available = skillsStore.available.find(
+  const availableFor = (id: string, fallback: string) =>
+    skillsStore.available.find(
       skill => skill.id === id || skill.slug === id || skill.name === fallback
     )
+  const displayNameOf = (id: string, fallback: string): string => {
+    const local = localFor(id, fallback)
+    const available = availableFor(id, fallback)
     return local?.displayName?.trim() || local?.name || available?.name || fallback || id
+  }
+  const avatarSrcOf = (id: string, fallback: string): string | null => {
+    const local = localFor(id, fallback)
+    if (local?.avatar) return skillAvatarSrc(local.id, local.avatar)
+    const available = availableFor(id, fallback)
+    if (available && (available.avatarUrl ?? '').trim()) {
+      return skillOrgAvatarSrc(available.slug)
+    }
+    return null
   }
   const push = (id: string, fallback: string) => {
     const key = id.trim()
@@ -67,7 +81,7 @@ const skillRefs = computed(() => {
     if (seenNames.has(name)) return
     seenIds.add(key)
     seenNames.add(name)
-    out.push({ id: key, name })
+    out.push({ id: key, name, avatarSrc: avatarSrcOf(key, fallback) })
   }
   for (const id of props.message.uiBindings?.skillIds ?? []) push(id, id)
   for (const skill of splitSkillInjections(props.message.content).skills) {
@@ -330,6 +344,8 @@ function inlineActionsFor(att: RenderableAttachment) {
               kind="skill"
               :label="ref.name"
               :title="ref.name"
+              :seed="ref.id"
+              :avatar-src="ref.avatarSrc"
               readonly
             />
           </div>

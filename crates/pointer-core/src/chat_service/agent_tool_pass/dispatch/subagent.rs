@@ -45,7 +45,6 @@ fn prepare_owned_parallel_task(
             parsed.agent_id
         ));
     }
-    crate::tools::run_subagent::validate_run_subagent_workspace(&parsed)?;
     let task_id = if parsed.task_id.trim().is_empty() {
         tool_call_id.to_string()
     } else {

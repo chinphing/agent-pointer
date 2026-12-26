@@ -26,7 +26,7 @@ There is only one case where it is not rewritten:
 |------|------|------|
 | That id is explicitly written into `allowAgents` | Keep the registered path | A fork (inheriting the current snapshot) and a new instance have different semantics, and explicit configuration wins |
 
-`workspaceRoot` applies to **every** target (`coder` / `explore` / `general` / self forks) and takes precedence over the parent conversation's workspace (historically it was honored only for `coder`, and other targets silently fell back to the parent workspace or the session sandbox). At runtime it is validated with the same rules as for all sub-agents: it must be an existing absolute directory and is canonicalized; an invalid path produces an explicit error and does not silently fall back to the parent workspace. When delegating to **`general`**, prefer **omitting** `workspaceRoot` (the worker keeps the current workspace / session sandbox); pass it only when the **user explicitly named a path**, otherwise — if the task must write files — point it at a **subdirectory of the default working directory** (e.g. `<workspace>/<task>/`), never at a repo root or a skill root, so the run does not scatter junk files.
+`workspaceRoot` applies to **every** target (`coder` / `explore` / `general` / self forks) and takes precedence over the parent conversation's workspace; **when omitted, the child inherits the parent session workspace** (falling back to the identity default workspace only when the parent has none), and `coder` no longer requires it explicitly. At runtime an explicit path is validated with the same rules as for all sub-agents: it must be an existing absolute directory and is canonicalized; an invalid explicit path produces an explicit error and does not silently fall back to the parent workspace. When delegating to **`general`**, prefer **omitting** `workspaceRoot` (the worker keeps the current workspace / session sandbox); pass it only when the **user explicitly named a path**, otherwise — if the task must write files — point it at a **subdirectory of the default working directory** (e.g. `<workspace>/<task>/`), never at a repo root or a skill root, so the run does not scatter junk files.
 
 Example (`crates/pointer-core/src/agents/coder/AGENT.md`):
 
@@ -72,8 +72,8 @@ general has no Composer workspace picker. Before delegating to **coder**, ask th
 
 | User reply | `run_subagent` parameter | Host behavior |
 |----------|---------------------|----------|
-| Gives a path | **`workspaceRoot`** = that absolute path (**required**) | Validates that the directory exists and uses it as coder's workspace |
-| No project path given | **`workspaceRoot`** = the current session workspace (**required**, cannot be omitted) | Uses the directory already selected in the Composer, or the default sandbox (see [workspace-root.md](../../zh-CN/developer/workspace-root.md)) |
+| Gives a path | **`workspaceRoot`** = that absolute path (optional) | Validates that the directory exists and uses it as coder's workspace |
+| No project path given | Omit **`workspaceRoot`** (recommended) | Inherits the parent session workspace: uses the directory already selected in the Composer, or the default workspace (see [workspace-root.md](../../zh-CN/developer/workspace-root.md)) |
 
 At runtime this is synced to the frontend's `conversation.workspaceRoot` via the **`workspace_updated`** stream event (a temporary directory triggers a toast). When the sub-agent finishes it is emitted again to **restore the parent agent's workspace** (the backend carries it in the sub-agent's own turn snapshot via `session_snapshot::run_scoped`, which pops on exit). Implementation: `workspace_delegation.rs`, `run_subagent_delegation.rs`.
 

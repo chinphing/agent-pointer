@@ -237,7 +237,7 @@ Unverified assumptions (optional).
 - When delegating: next tool must be **`run_subagent`** — no repo scout via
   **`terminal`** (`cat` / `grep` / `find`).
 - User questions and facts → **`context`**; worker maps (**`explore`**), edits, tests.
-- **`workspaceRoot`** **required** — skill root, user project path, or conversation workspace.
+- **`workspaceRoot`** (optional) — pass a skill root or user project path when the target differs from the current conversation workspace; omit it to inherit the parent workspace.
 - Before delegate: **`skill_read`** (`path` required; use `SKILL.md` for instructions)
   only when you need skill instructions;
   otherwise go straight to **`run_subagent(coder)`**.
@@ -339,10 +339,12 @@ User required a specific path — put it in **`context`**, not **`goal`**:
   `goal` is the new instruction. A new `jobId` is returned.
   Do not use this while that worker is still running.
   Do not use it for a shell job (no `agentInstanceId`).
-- **`workspaceRoot`** (**required** when **`agentId`** is **`coder`**) —
+- **`workspaceRoot`** (optional for **every** target, including **`coder`**) —
   Absolute directory for the delegated run. Honored for **every** target
   (`coder` / `explore` / `general` / self forks); when present it overrides the
-  current workspace. An invalid path is rejected — never a silent fallback.
+  current workspace. When omitted, the child inherits the parent session
+  workspace (or the identity default when the parent has none). An invalid
+  explicit path is rejected — never a silent fallback.
   For **`general`**, prefer omitting it; pass it only when the user explicitly
   named a path, otherwise use a subdirectory of the default working directory —
   never a repo/skill root.

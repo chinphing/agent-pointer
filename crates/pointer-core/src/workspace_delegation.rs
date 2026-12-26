@@ -184,6 +184,32 @@ mod tests {
     }
 
     #[test]
+    fn coder_without_workspace_root_inherits_parent_session_workspace() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let parent_ws = dir.path().display().to_string();
+        let parsed = crate::tools::run_subagent::parse_run_subagent_args(&serde_json::json!({
+            "agentId": "coder",
+            "goal": "What: fix tests\nDone when: tests pass"
+        }))
+        .unwrap();
+        assert_eq!(parsed.agent_id, "coder");
+        assert!(parsed.explicit_workspace_root().is_none());
+        let mut settings = settings_with_workspace(&parent_ws);
+        let ephemeral = ensure_subagent_workspace(
+            "conv_coder_inherit",
+            parsed.explicit_workspace_root(),
+            &mut settings,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.workspace_root,
+            dir.path().canonicalize().unwrap().display().to_string()
+        );
+        assert!(!ephemeral);
+    }
+
+    #[test]
     fn ensure_falls_back_to_default_workspace() {
         let _guard = sandbox_test_guard();
         let mut settings = settings_with_workspace("");

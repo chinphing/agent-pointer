@@ -708,11 +708,20 @@ pub fn plugin_skill_views(
             continue;
         }
         match crate::skills::external::load_skill_from_dir(env, &entry.path) {
-            Ok(def) => out.push(PluginSkillView {
-                id: def.id,
-                name: def.name,
-                description: def.description,
-            }),
+            Ok(def) => {
+                // 展示名与 id 分开：有 `display_name` 就用它，否则回退 `name`。
+                let display = def.display_name.trim();
+                let name = if display.is_empty() {
+                    def.name.clone()
+                } else {
+                    display.to_string()
+                };
+                out.push(PluginSkillView {
+                    id: def.id,
+                    name,
+                    description: def.description,
+                })
+            }
             Err(err) => log::warn!(
                 "plugin {}: skill 摘要加载失败 {}: {err:#}",
                 record.id,
@@ -1210,6 +1219,52 @@ source = "workbuddy-expert"
         let view = PluginView::from_record_with_skills(&record, false, skills);
         assert_eq!(view.skills.len(), 1);
         assert_eq!(view.skills[0].id, "demo-skill");
+    }
+
+    /// 专家技能摘要的展示名与 id 分开：有 `display_name` 用展示名，
+    /// id 仍是稳定 slug（目录名）。
+    #[test]
+    fn plugin_skill_views_prefers_display_name_over_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("com.example.expert-display");
+        fs::create_dir_all(dir.join("skills/pretty-skill")).unwrap();
+        fs::write(
+            dir.join("pointer-plugin.toml"),
+            r#"[plugin]
+id = "com.example.expert-display"
+name = "Expert"
+version = "1.0.0"
+api_version = "v1"
+
+[skills]
+path = "skills/"
+
+[metadata]
+source = "workbuddy-expert"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("skills/pretty-skill/SKILL.md"),
+            "---\nname: Pretty Skill\ndescription: 展示名技能\ndisplay_name: 漂亮技能\n---\n\n正文\n",
+        )
+        .unwrap();
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let skills = plugin_skill_views(&record, crate::env::process_io().as_ref());
+        assert_eq!(
+            skills,
+            vec![PluginSkillView {
+                id: "pretty-skill".to_string(),
+                name: "漂亮技能".to_string(),
+                description: "展示名技能".to_string(),
+            }]
+        );
     }
 
     #[test]

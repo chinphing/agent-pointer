@@ -19,10 +19,10 @@ import { GENERAL_AGENT_ID } from '../lib/agentUi'
 import { useSettingsStore } from './settings'
 import { agentsCache } from '../composables/useAgentUi'
 
-/** 平台技能在设置/注册表里可能用到的键：稳定 slug、显示名、包内 name。 */
+/** 平台技能在设置/注册表里的键：只有稳定 slug（= 后端 `SkillDef.id`）。 */
 export function availableAliases(item: AvailableOrgSkill): string[] {
   const out = new Set<string>()
-  for (const value of [item.id, item.slug, item.name]) {
+  for (const value of [item.id, item.slug]) {
     const key = (value ?? '').trim()
     if (key) out.add(key)
   }
@@ -40,7 +40,7 @@ function sourceDirName(source: string | undefined): string {
 
 /**
  * 本地已安装技能是否就是这条「可启用」平台技能：
- * id / slug / name 与本地 id、包目录名任一相等。
+ * slug 与本地 id 相等（`SkillDef.id` 就是 slug），兼容包目录名。
  */
 export function skillMatchesAvailable(skill: SkillDef, item: AvailableOrgSkill): boolean {
   const aliases = new Set(availableAliases(item))

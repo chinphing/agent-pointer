@@ -902,13 +902,15 @@ impl AgentOrchestrator {
             skills.progressive_context(env, &session_skill_ids);
         // 显式引用的技能：只并入工具，不进技能索引、不进 resolved_skill_ids。
         for id in explicit_skill_ids {
-            let Some(skill) = skills.get(id) else {
+            let Some(resolved) = skills.resolve_id(id) else {
                 log::warn!("explicit skill: 注册表里没有 id={id}，忽略");
                 continue;
             };
-            for t in &skill.tool_names {
-                if !session_tools.contains(t) {
-                    session_tools.push(t.clone());
+            if let Some(skill) = skills.get(&resolved) {
+                for t in &skill.tool_names {
+                    if !session_tools.contains(t) {
+                        session_tools.push(t.clone());
+                    }
                 }
             }
         }

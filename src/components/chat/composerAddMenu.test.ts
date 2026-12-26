@@ -30,8 +30,8 @@ describe('composer add menu', () => {
     expect(composer).toContain('<ComposerAddMenu')
     expect(composer).toContain('v-if="composerAttachments.length || hasSummonChips"')
     expect(composer).toContain('<SummonChip')
-    expect(composer).toContain('removeSummonSkill')
-    expect(composer).toContain('removeSummonExpert')
+    expect(composer).toContain('clearSummonSkill')
+    expect(composer).toContain('clearSummonExpert')
   })
 
   it('menu exposes the four top-level entries and lists skills / experts', () => {
@@ -253,6 +253,41 @@ describe('composer add menu', () => {
     expect(menu).not.toContain('entry.needsEnable')
     expect(menu).toContain("t('chat.addMenuDownloading')")
     expect(menu).toContain(':disabled="entry.pending"')
+  })
+
+  it('toasts when enabling a platform skill or installing an expert fails', () => {
+    const skillIdx = composer.indexOf('async function selectSummonSkill')
+    const skillBody = composer.slice(
+      skillIdx,
+      composer.indexOf('function clearSummonSkill', skillIdx)
+    )
+    expect(skillBody).toContain(
+      "chat.showUiToast(t('chat.addMenuSkillEnableTimeout', { name }), 'error')"
+    )
+    expect(skillBody).toContain(
+      "chat.showUiToast(t('chat.addMenuSkillEnableFailed', { name }), 'error')"
+    )
+    const expertIdx = composer.indexOf('async function selectSummonExpert')
+    const expertBody = composer.slice(
+      expertIdx,
+      composer.indexOf('function clearSummonExpert', expertIdx)
+    )
+    expect(expertBody).toContain(
+      "chat.showUiToast(t('chat.addMenuExpertInstallFailed', { name }), 'error')"
+    )
+  })
+
+  it('selects an already installed local expert without hitting the org install path', () => {
+    const expertIdx = composer.indexOf('async function selectSummonExpert')
+    const expertBody = composer.slice(
+      expertIdx,
+      composer.indexOf('function clearSummonExpert', expertIdx)
+    )
+    const localCheck = expertBody.indexOf('expertPlugins.value.some(p => p.pluginId === id)')
+    const orgLookup = expertBody.indexOf('orgExpertPlugins.value.find(')
+    expect(localCheck).toBeGreaterThan(-1)
+    expect(orgLookup).toBeGreaterThan(localCheck)
+    expect(expertBody.slice(localCheck, orgLookup)).toContain('void applySummonExpert(id)')
   })
 
   it('preheats the expert catalog once login is ready and reuses the shared store', () => {

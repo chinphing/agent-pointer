@@ -21,13 +21,13 @@ const ORG_SKILLS_CACHE_DIR: &str = "org-skills";
 #[derive(Debug, Deserialize)]
 struct SkillManifest {
     name: String,
-    /// 平台技能包可选的中文展示名（`display_name` / `displayName` / `display-name`）。
-    #[serde(
-        default,
-        rename = "display_name",
-        alias = "displayName",
-        alias = "display-name"
-    )]
+    /// 技能稳定 id（slug）。只认 `slug`，不做别名；缺省时 `SkillDef.id` 取安装
+    /// 目录名，最后才退回 `name`。展示名与 id 分开（见 `display_name`）。
+    #[serde(default)]
+    slug: String,
+    /// 平台技能包可选的中文展示名，只认 `display_name`；`displayName` / `display-name`
+    /// 等写法按未知字段忽略（展示名与 id 分开）。
+    #[serde(default, rename = "display_name")]
     display_name: String,
     description: String,
     #[serde(default)]
@@ -716,9 +716,17 @@ pub fn load_external_skills_from(
             if !path_is_dir(env, &path) || is_ignored_skill_dir(path.file_name()) {
                 continue;
             }
-            if let Ok(skill) = load_skill_from_dir(env, &path) {
-                if seen.insert(skill.id.clone()) {
-                    out.push(skill);
+            match load_skill_from_dir(env, &path) {
+                Ok(skill) => {
+                    if seen.insert(skill.id.clone()) {
+                        out.push(skill);
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "external skill load failed: {} ({err:#})",
+                        path.display()
+                    );
                 }
             }
         }
@@ -1225,7 +1233,7 @@ fn manifest_to_skill(
 ) -> Result<SkillDef> {
     validate_manifest(&manifest)?;
 
-    let id = manifest.name.clone();
+    let id = skill_id_for_manifest(&manifest, dir);
     let provenance = super::provenance::resolve_provenance_for_path(&id, dir);
     let mutable = super::provenance::is_mutable(env, &id, dir);
     // standalone 没有控制面策略文件：`skills/org` 里的企业技能一律默认启用，
@@ -1401,8 +1409,31 @@ where
     }
 }
 
+/// 技能稳定 id：包内 `slug` 优先，其次安装目录名，最后才退回 `name`。
+///
+/// 平台技能包按资源 slug 建目录（控制面也按 slug 当键），这样 `SkillDef.id`
+/// 与目录名、启用键一致；只有既无 `slug` 又拿不到目录名时才退回 `name`。
+fn skill_id_for_manifest(manifest: &SkillManifest, dir: &Path) -> String {
+    let slug = manifest.slug.trim();
+    if !slug.is_empty() {
+        return slug.to_string();
+    }
+    let dir_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match dir_name {
+        Some(dir_name) => dir_name.to_string(),
+        None => manifest.name.trim().to_string(),
+    }
+}
+
 fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
-    validate_skill_id(&manifest.name)?;
+    validate_skill_id(&manifest.name, "name")?;
+    if !manifest.slug.trim().is_empty() {
+        validate_skill_id(&manifest.slug, "slug")?;
+    }
     if manifest.description.trim().is_empty() {
         return Err(anyhow!("description 不能为空"));
     }
@@ -1458,16 +1489,16 @@ fn merge_tags(top_level: &[String], metadata: &serde_json::Value) -> Vec<String>
     out
 }
 
-fn validate_skill_id(id: &str) -> Result<()> {
+fn validate_skill_id(id: &str, field: &str) -> Result<()> {
     let id = id.trim();
     if id.is_empty() {
-        return Err(anyhow!("name 不能为空"));
+        return Err(anyhow!("{field} 不能为空"));
     }
     if id.chars().count() > 128 {
-        return Err(anyhow!("name 不能超过 128 个字符"));
+        return Err(anyhow!("{field} 不能超过 128 个字符"));
     }
     if id.contains('/') || id.contains('\\') {
-        return Err(anyhow!("name 不能包含路径分隔符"));
+        return Err(anyhow!("{field} 不能包含路径分隔符"));
     }
     Ok(())
 }
@@ -1833,6 +1864,102 @@ mod tests {
         assert!(load_external_skills_from(crate::env::process_io().as_ref(), &[tmp.path().join("nope")])
             .unwrap()
             .is_empty());
+    }
+
+    /// 平台技能包同时写了 `displayName` 和 `display_name` 时不能再把整个包丢掉：
+    /// `displayName` 只是未知字段，展示名只认 `display_name`；id 取目录名（= slug）。
+    #[test]
+    fn load_external_skills_ignores_display_name_camel_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("dev-expert");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: dev-expert\ndescription: 编程专家\ndisplayName: dev-expert\ndisplay_name: 编程专家\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        let skill = loaded
+            .iter()
+            .find(|s| s.id == "dev-expert")
+            .expect("dev-expert must load even when displayName is also present");
+        assert_eq!(skill.name, "dev-expert");
+        assert_eq!(skill.display_name, "编程专家");
+    }
+
+    /// 只有 `displayName`（没有 `display_name`）时包仍能加载，展示名为空。
+    #[test]
+    fn load_external_skills_with_only_camel_case_display_name_loads_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("camel-only");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: camel-only\ndescription: d\ndisplayName: camel-only\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        assert_eq!(loaded.len(), 1, "loaded: {loaded:?}");
+        assert_eq!(loaded[0].id, "camel-only");
+        assert_eq!(loaded[0].display_name, "");
+    }
+
+    /// 包内写了 `slug` 时 id 取 `slug`（优先于目录名与 `name`）。
+    #[test]
+    fn manifest_slug_wins_as_skill_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("install-dir-name");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: 显示名称\nslug: dev-expert\ndescription: 编程专家\ndisplay_name: 编程专家\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "dev-expert", "id 取 manifest.slug");
+        assert_eq!(loaded[0].name, "显示名称", "name 仍是 manifest.name");
+        assert_eq!(loaded[0].display_name, "编程专家");
+    }
+
+    /// 没有 `slug` 时 id 取安装目录名（目录名与 `name` 不同也不影响）。
+    #[test]
+    fn install_dir_name_is_skill_id_when_slug_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("beike-assistant");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: 贝壳找房智能助手\ndescription: 贝壳找房\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "beike-assistant", "id 取安装目录名");
+        assert_eq!(loaded[0].name, "贝壳找房智能助手");
+    }
+
+    /// `slug` 含路径分隔符时整包拒收（id 会当目录名用）。
+    #[test]
+    fn manifest_slug_rejects_path_separator() {
+        let m = parse_skill_md("---\nname: my-skill\nslug: ../escape\ndescription: d\n---\nbody").unwrap();
+        assert!(validate_manifest(&m).is_err());
     }
 
     #[test]

@@ -277,9 +277,10 @@ describe('skills store 可启用清单', () => {
     expect(reloadSkillMeta).not.toHaveBeenCalled()
   })
 
-  it('兼容旧设置里用显示名启用的平台技能', async () => {
+  it('显示名不是启用键，只认 slug', async () => {
     const store = useSkillsStore()
     const settings = useSettingsStore()
+    // 旧设置里用显示名写的启用项不再被当成启用。
     settings.userSettings.agentSkillState = { general: { 贝壳找房: 'on' } }
     listAvailableOrgSkills.mockResolvedValue([
       orgSkill({
@@ -290,13 +291,24 @@ describe('skills store 可启用清单', () => {
     ])
     getEffectiveSkillIds.mockResolvedValue({
       agentId: 'general',
-      ids: ['beike-assistant'],
+      ids: ['贝壳找房'],
       missing: [],
       defaultEnabled: []
     })
     await store.load()
     await store.loadEffectiveIds('general')
     const item = store.available[0]
+    expect(store.availableEnabled('general', item)).toBe(false)
+
+    // 按 slug 启用后，取消勾选只写 slug 的 off。
+    settings.userSettings.agentSkillState = { general: { 'beike-assistant': 'on' } }
+    getEffectiveSkillIds.mockResolvedValue({
+      agentId: 'general',
+      ids: ['beike-assistant'],
+      missing: [],
+      defaultEnabled: []
+    })
+    await store.loadEffectiveIds('general')
     expect(store.availableEnabled('general', item)).toBe(true)
 
     await store.setAvailableEnabled('general', item, false)
@@ -304,10 +316,7 @@ describe('skills store 可启用清单', () => {
     const saved = calls[calls.length - 1]?.[0] as {
       agentSkillState: Record<string, Record<string, 'on' | 'off'>>
     }
-    expect(saved.agentSkillState.general).toEqual({
-      贝壳找房: 'off',
-      'beike-assistant': 'off'
-    })
+    expect(saved.agentSkillState.general).toEqual({ 'beike-assistant': 'off' })
   })
 
   it('取消勾选会把它从启用列表里关掉', async () => {

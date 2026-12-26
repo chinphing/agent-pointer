@@ -109,55 +109,23 @@ impl SkillRegistry {
     ) -> anyhow::Result<usize> {
         let external = external::load_external_skills(env)?;
         let platform = org_sync::platform_skill_ids();
-        // 目录条目的显示名/ slug 可能与包内 `SKILL.md` 的 name 不同；旧设置里
-        // 还可能存的是显示名。按包所在目录的 slug 把别名也映射出来，避免已经
-        // 下载好的平台技能因为 id 对不上被注册表过滤掉。
-        let catalog_names: HashMap<String, String> = org_sync::read_catalog_cache(
-            org_sync::PackageKind::Skill,
-        )
-        .into_iter()
-        .filter_map(|item| {
-            let slug = item.slug.trim().to_string();
-            let name = item.name.trim().to_string();
-            (!slug.is_empty() && !name.is_empty()).then_some((slug, name))
-        })
-        .collect();
+        // 平台技能按 slug 建目录，`SkillDef.id` 就是 slug：启用集合只按 id 判。
         let mut external: Vec<_> = external
             .into_iter()
             .filter(|skill| {
-                let slug = skill
-                    .source
-                    .as_deref()
-                    .and_then(|source| Path::new(source).file_name())
-                    .and_then(|name| name.to_str());
-                let is_platform = platform.contains(&skill.id)
-                    || slug.is_some_and(|slug| platform.contains(slug));
-                if !is_platform || skill.default_enabled {
+                if !platform.contains(&skill.id) || skill.default_enabled {
                     return true;
                 }
-                if enabled.contains(&skill.id) {
-                    return true;
-                }
-                let Some(slug) = slug else {
-                    return false;
-                };
-                enabled.contains(slug)
-                    || catalog_names
-                        .get(slug)
-                        .is_some_and(|name| enabled.contains(name))
+                enabled.contains(&skill.id)
             })
             .collect();
-        // 包内没有 display_name 时，用平台目录的中文名补齐展示名（slug 保持稳定键）。
+        // 包内没有 display_name 时，用平台目录的中文名补齐展示名（只做展示，不参与 id 匹配）。
+        let catalog_names = catalog_display_names();
         for skill in &mut external {
             if !skill.display_name.trim().is_empty() {
                 continue;
             }
-            let slug = skill
-                .source
-                .as_deref()
-                .and_then(|source| Path::new(source).file_name())
-                .and_then(|name| name.to_str());
-            if let Some(name) = slug.and_then(|slug| catalog_names.get(slug)) {
+            if let Some(name) = catalog_names.get(&skill.id) {
                 skill.display_name = name.clone();
             }
         }
@@ -258,37 +226,24 @@ impl SkillRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<SkillDef> {
-        let g = self.inner.read();
-        if let Some(skill) = g.get(id) {
-            return Some(skill.clone());
-        }
-        let names = catalog_display_names();
-        let resolved = resolve_skill_id_in_map(&g, id, &names)?;
-        g.get(&resolved).cloned()
+        self.inner.read().get(id).cloned()
     }
 
-    /// 把设置 / 召唤里存的技能 id 归一到注册表里的 canonical id。
-    ///
-    /// 平台技能目录按 slug 对齐，而旧设置可能存过显示名（如「贝壳找房」），
-    /// 包内 `SKILL.md` 的 name 也可能与 slug 不同；这里统一映射到
-    /// [`SkillDef::id`]。注册表里找不到的 id 原样保留，交给上层报 missing。
+    /// 去重排序技能 id。id 就是注册表 key（slug），不做别名映射；注册表里
+    /// 找不到的 id 原样保留，交给上层报 missing。
     pub fn canonicalize_ids(&self, ids: Vec<String>) -> Vec<String> {
-        let g = self.inner.read();
-        let names = catalog_display_names();
-        let mut out: Vec<String> = ids
-            .into_iter()
-            .map(|id| resolve_skill_id_in_map(&g, &id, &names).unwrap_or(id))
-            .collect();
+        let mut out = ids;
         out.sort();
         out.dedup();
         out
     }
 
-    /// 单个 id 的 canonical 形式；注册表里没有则返回 `None`。
+    /// 单个 id 是否在注册表里；没有则返回 `None`。
     pub fn resolve_id(&self, id: &str) -> Option<String> {
-        let g = self.inner.read();
-        let names = catalog_display_names();
-        resolve_skill_id_in_map(&g, id, &names)
+        self.inner
+            .read()
+            .contains_key(id)
+            .then(|| id.to_string())
     }
 
     pub fn progressive_context(
@@ -297,12 +252,11 @@ impl SkillRegistry {
         ids: &[String],
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let g = self.inner.read();
-        let names = catalog_display_names();
         let mut missing = Vec::new();
         let mut selected = Vec::new();
         for id in ids {
-            match resolve_skill_id_in_map(&g, id, &names).and_then(|cid| g.get(&cid)) {
-                Some(skill) => selected.push(skill),
+            match g.get(id) {
+                Some(skill) => selected.push(skill.clone()),
                 None => {
                     log::warn!(
                         "skill_resolve: missing id={id}（注册表里没有：检查启用列表、企业默认启用或包是否下载）"
@@ -313,7 +267,7 @@ impl SkillRegistry {
         }
         let mut prompts = Vec::new();
         if !ids.is_empty() {
-            prompts.push(build_available_skills_prompt(env, &g, ids, &names));
+            prompts.push(build_available_skills_prompt(env, &g, ids));
         }
 
         let mut tools = vec!["skill_import".to_string(), "skill_read".to_string()];
@@ -618,36 +572,10 @@ fn catalog_display_names() -> HashMap<String, String> {
         .collect()
 }
 
-/// 在注册表快照里按「直接 id → 包目录 slug → 目录显示名」找 canonical id。
-fn resolve_skill_id_in_map(
-    registry: &HashMap<String, SkillDef>,
-    id: &str,
-    catalog_names: &HashMap<String, String>,
-) -> Option<String> {
-    if registry.contains_key(id) {
-        return Some(id.to_string());
-    }
-    for (canonical, skill) in registry {
-        let Some(slug) = skill
-            .source
-            .as_deref()
-            .and_then(|source| Path::new(source).file_name())
-            .and_then(|name| name.to_str())
-        else {
-            continue;
-        };
-        if slug == id || catalog_names.get(slug).is_some_and(|name| name == id) {
-            return Some(canonical.clone());
-        }
-    }
-    None
-}
-
 fn build_available_skills_prompt(
     env: &dyn crate::env::Environment,
     registry: &HashMap<String, SkillDef>,
     ids: &[String],
-    catalog_names: &HashMap<String, String>,
 ) -> String {
     let mut lines = vec![
         "Available skills (layer 1: frontmatter index).".to_string(),
@@ -664,20 +592,18 @@ fn build_available_skills_prompt(
 
     let mut installed: Vec<_> = ids
         .iter()
-        .filter_map(|id| {
-            resolve_skill_id_in_map(registry, id, catalog_names)
-                .and_then(|canonical| registry.get(&canonical))
-                .map(|skill| (id.as_str(), skill))
-        })
+        .filter_map(|id| registry.get(id).map(|skill| (id.as_str(), skill)))
         // P0-10：`disable-model-invocation` 与 `user-invocable=false` 的技能
         // 不进模型可见的 available_skills 提示；注册表条目保留，仍可显式 skill_read。
         .filter(|(_, s)| !s.disable_model_invocation && s.user_invocable)
         .collect();
-    installed.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    // `<name>` 是模型传给 `skill_read` 的 `skill_id`，必须用注册表 id（slug）；
+    // 展示名 `skill.name` 与 id 可能不同，不能混用。
+    installed.sort_by(|a, b| a.0.cmp(b.0));
 
-    for (_id, skill) in installed {
+    for (id, skill) in installed {
         lines.push("  <skill>".to_string());
-        lines.push(format!("    <name>{}</name>", escape_xml_attr(&skill.name)));
+        lines.push(format!("    <name>{}</name>", escape_xml_attr(id)));
         lines.push(format!(
             "    <description>{}</description>",
             escape_xml_attr(&skill.description)
@@ -698,7 +624,7 @@ fn build_available_skills_prompt(
     }
 
     for id in ids {
-        if resolve_skill_id_in_map(registry, id, catalog_names).is_none() {
+        if !registry.contains_key(id) {
             lines.push("  <skill>".to_string());
             lines.push(format!("    <name>{}</name>", escape_xml_attr(id)));
             lines.push(
@@ -823,6 +749,26 @@ mod tests {
         assert!(block.contains("<name>demo</name>"));
         assert!(block.contains("<location>/tmp/demo-skill/SKILL.md</location>"));
         assert!(block.contains("parent of `<location>`"));
+    }
+
+    /// 技能索引里的 `<name>` 必须是 `skill_read` 能用的 id（slug），
+    /// 不能用展示名 `name`：两者不同时模型会拿着显示名读不到技能。
+    #[test]
+    fn progressive_context_name_uses_skill_id_not_display_name() {
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "dev-expert".into(),
+            name: "编程专家".into(),
+            display_name: "编程专家".into(),
+            description: "d".into(),
+            ..Default::default()
+        });
+        let (prompts, _tools, missing) =
+            reg.progressive_context(crate::env::process_io().as_ref(), &["dev-expert".into()]);
+        assert!(missing.is_empty(), "missing: {missing:?}");
+        let block = &prompts[0];
+        assert!(block.contains("<name>dev-expert</name>"), "{block}");
+        assert!(!block.contains("<name>编程专家</name>"), "{block}");
     }
 
     #[test]

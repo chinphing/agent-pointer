@@ -683,7 +683,11 @@ async fn run_chat_turn(
     }
     let mut skill_blocks: Vec<String> = Vec::new();
     for id in &explicit_skill_ids {
-        match session_skills.read_raw_instructions(turn_env.as_ref(), id) {
+        let Some(resolved) = session_skills.resolve_id(id) else {
+            log::warn!("skill inject: 注册表里没有 id={id}，跳过");
+            continue;
+        };
+        match session_skills.read_raw_instructions(turn_env.as_ref(), &resolved) {
             Ok(raw) => skill_blocks.push(crate::skills::inject::format_skill_block(
                 &raw.name,
                 raw.path.as_deref(),

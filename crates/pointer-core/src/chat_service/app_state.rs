@@ -1404,9 +1404,15 @@ impl AppState {
         }
         let tools = self.tools.unregister_by_plugin(pid);
         let sessions = self.mcp_sessions.shutdown_plugin(pid);
-        log::info!(
-            "session summons: released expert runtime {pid} (tools={tools} mcp_sessions={sessions})"
-        );
+        if tools == 0 && sessions == 0 {
+            log::debug!(
+                "session summons: released expert runtime {pid} (tools={tools} mcp_sessions={sessions})"
+            );
+        } else {
+            log::info!(
+                "session summons: released expert runtime {pid} (tools={tools} mcp_sessions={sessions})"
+            );
+        }
     }
 
     /// 设置页 / UI 需要的「这个 agent 最终会用哪些技能」。
@@ -3517,7 +3523,7 @@ impl AppState {
     ///
     /// **只读内存注册表**：不调 `scan_skills_for_ui` / `reload_meta`——后台下载线程
     /// 落盘后已经 `reload_meta`，轮询方没必要每 1.5s 触发一次全量扫描。
-    /// 键按 `resolve_id` 归一（canonical id / 包目录 slug / 目录显示名），找不到即
+    /// 键按 `resolve_id`（直接按注册表 id 匹配，不做别名映射）查，找不到即
     /// `installed = false`。重复键按首次出现去重，保持输入顺序。
     pub fn org_skill_install_status_for_ui(
         &self,
@@ -7847,7 +7853,7 @@ mod skills_ui_bind_tests {
     }
 
     #[test]
-    fn org_skill_install_status_resolves_slug_display_name_and_canonical_id() {
+    fn org_skill_install_status_matches_registry_id_directly() {
         let _guard = isolate_app_data_dir();
         let uid = "install-status-user";
         let state = desktop_state(uid);
@@ -7860,7 +7866,7 @@ mod skills_ui_bind_tests {
         .expect("write catalog");
         // 只注册进内存注册表（source 目录并不存在）：若实现偷偷全量重扫，这条会被扫掉。
         state.skills_for(uid).register(crate::models::SkillDef {
-            id: "travel-canonical".into(),
+            id: "travel".into(),
             name: "travel".into(),
             description: "d".into(),
             tags: vec![],
@@ -7893,15 +7899,15 @@ mod skills_ui_bind_tests {
             statuses.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
             vec!["travel", "Travel 差旅", "travel-canonical", "missing"]
         );
-        for status in &statuses[..3] {
-            assert!(status.installed, "expected installed: {status:?}");
-            assert_eq!(
-                status.skill.as_ref().map(|s| s.id.as_str()),
-                Some("travel-canonical")
-            );
+        assert!(statuses[0].installed, "id 直接匹配: {statuses:?}");
+        assert_eq!(
+            statuses[0].skill.as_ref().map(|s| s.id.as_str()),
+            Some("travel")
+        );
+        for status in &statuses[1..] {
+            assert!(!status.installed, "显示名 / 未知 id 不再解析: {status:?}");
+            assert!(status.skill.is_none());
         }
-        assert!(!statuses[3].installed);
-        assert!(statuses[3].skill.is_none());
     }
 
     /// 详情正文：已安装走注册表；未安装 / 已停用读企业缓存；都没有给空正文不报错。

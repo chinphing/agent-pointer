@@ -38,7 +38,7 @@ describe('composer expert agent button', () => {
     expect(button).toContain('{{ summonExpertChip.name }}')
     expect(button).toContain('Sparkles')
     expect(button).toContain('group-hover:opacity-100')
-    expect(button).toContain('@click.stop="removeSummonExpert"')
+    expect(button).toContain('@click.stop="clearSummonExpert"')
     // 主按钮仍打开执行智能体选择器
     expect(button).toContain('@click="showAgentPicker = !showAgentPicker"')
   })
@@ -72,8 +72,20 @@ describe('composer expert agent button', () => {
   it('clears the expert when the user manually switches the execution agent', () => {
     const select = sliceBetween(composer, 'function selectWorkerAgent', 'let composerResizeRaf')
     expect(select).toContain('chat.setConversationAgent(agent.id)')
-    expect(select).toContain('removeSummonExpert()')
+    expect(select).toContain('clearSummonExpert()')
     // 技能 chip 不清
     expect(select).not.toContain('summonSkillIds')
+  })
+
+  it('clearSummonExpert only clears the expert id and persists, without uninstalling anything', () => {
+    const body = sliceBetween(composer, 'function clearSummonExpert', 'function onAddMenuUploadFile')
+    expect(body).toContain('summonExpertId.value = null')
+    expect(body).toContain('void persistSummons()')
+    // 只解除召唤，不卸载 / 删除安装包，也不动技能 chip
+    expect(body).not.toContain('uninstall')
+    expect(body).not.toContain('deletePlugin')
+    expect(body).not.toContain('removePlugin')
+    expect(body).not.toContain('pluginsStore.')
+    expect(body).not.toContain('summonSkillIds')
   })
 })

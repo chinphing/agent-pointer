@@ -876,15 +876,18 @@ async function selectSummonSkill(id: string) {
   }
   const available = skillsStore.available.find(item => item.id === id)
   if (available) {
+    const name = summonSkillCatalog.value.find(item => item.id === id)?.name || available.name || id
     try {
       const resolved = await skillsStore.enableAvailableAndWait(selectedWorkerId.value, available)
       if (!resolved) {
         console.error('[composer] platform skill download timed out', id)
+        chat.showUiToast(t('chat.addMenuSkillEnableTimeout', { name }), 'error')
         return
       }
       addSummonSkill(resolved)
     } catch (e) {
       console.error('[composer] enable platform skill failed', id, e)
+      chat.showUiToast(t('chat.addMenuSkillEnableFailed', { name }), 'error')
       return
     }
     showAddMenu.value = false
@@ -894,7 +897,7 @@ async function selectSummonSkill(id: string) {
   showAddMenu.value = false
 }
 
-function removeSummonSkill(id: string) {
+function clearSummonSkill(id: string) {
   summonSkillIds.value = summonSkillIds.value.filter(x => x !== id)
   void persistSummons()
 }
@@ -968,27 +971,35 @@ async function selectSummonExpert(id: string) {
     showAddMenu.value = false
     return
   }
+  // 本地已安装的专家直接选中，不再走平台目录安装分支。
+  if (expertPlugins.value.some(p => p.pluginId === id)) {
+    void applySummonExpert(id)
+    return
+  }
   const org = orgExpertPlugins.value.find(
     plugin => ((plugin.pluginId ?? '').trim() || plugin.slug) === id
   )
   if (org) {
     if (orgExpertInstallingSlug.value) return
+    const name = summonExpertCatalog.value.find(item => item.id === id)?.name || org.name || org.slug
     try {
       const installed = await pluginsStore.install(org.slug)
       if (!installed) {
         console.error('[composer] installed org expert not found', org.slug)
+        chat.showUiToast(t('chat.addMenuExpertInstallFailed', { name }), 'error')
         return
       }
       void applySummonExpert(installed.pluginId)
     } catch (e) {
       console.error('[composer] install org expert failed', org.slug, e)
+      chat.showUiToast(t('chat.addMenuExpertInstallFailed', { name }), 'error')
     }
     return
   }
   void applySummonExpert(id)
 }
 
-function removeSummonExpert() {
+function clearSummonExpert() {
   summonExpertId.value = null
   void persistSummons()
 }
@@ -2113,7 +2124,7 @@ function selectWorkerAgent(agent: AgentDef) {
   chat.setConversationAgent(agent.id)
   showAgentPicker.value = false
   // 手动切换执行智能体：清掉专家召唤（显式选的技能 chip 保留）。
-  if (summonExpertId.value) removeSummonExpert()
+  if (summonExpertId.value) clearSummonExpert()
 }
 
 let composerResizeRaf: number | null = null
@@ -2812,7 +2823,7 @@ onUnmounted(() => {
             kind="skill"
             :label="skill.name"
             :title="skill.name"
-            @remove="removeSummonSkill(skill.id)"
+            @remove="clearSummonSkill(skill.id)"
           />
         </div>
         <p
@@ -2892,7 +2903,7 @@ onUnmounted(() => {
                     class="absolute right-1 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-muted opacity-0 pointer-events-none transition-opacity hover:bg-hover hover:text-foreground group-hover:opacity-100 group-hover:pointer-events-auto cursor-pointer"
                     :aria-label="t('chat.addMenuRemove')"
                     :title="t('chat.addMenuRemove')"
-                    @click.stop="removeSummonExpert"
+                    @click.stop="clearSummonExpert"
                   >
                     <X class="h-3.5 w-3.5" />
                   </button>

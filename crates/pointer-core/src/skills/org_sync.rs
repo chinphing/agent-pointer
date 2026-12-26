@@ -560,25 +560,10 @@ fn install_key(kind: PackageKind, remote: &RemoteSkill) -> Result<String> {
 
 /// 这个包是否在「已启用集合」里。
 ///
-/// 技能按资源 slug 建目录，但 `SkillDef.id` 是 `SKILL.md` 的 `name`——控制面
-/// 一直把两者当同一个键（`default_on` 策略文件也是），所以这里同时认 slug 和 name。
-/// 插件的 install key 是 `plugin_id`，只按 key 判。
-fn is_enabled(
-    kind: PackageKind,
-    remote: &RemoteSkill,
-    key: &str,
-    enabled: &HashSet<String>,
-) -> bool {
-    if enabled.contains(key) {
-        return true;
-    }
-    match kind {
-        PackageKind::Skill => {
-            let name = remote.name.trim();
-            !name.is_empty() && enabled.contains(name)
-        }
-        PackageKind::Plugin => false,
-    }
+/// 技能的 install key 是资源 slug（`SkillDef.id` 也是 slug），插件的 install key
+/// 是 `plugin_id`：两者都只按 key 判。
+fn is_enabled(key: &str, enabled: &HashSet<String>) -> bool {
+    enabled.contains(key)
 }
 
 /// 目录内容哈希：`io` 必须是这个目录所属的那一侧（缓存 / 用户树）。
@@ -813,7 +798,7 @@ pub fn plan(
 
         if !io.metadata(&dir).map(|m| m.is_dir).unwrap_or(false) {
             // 平台包按需下发：只有已启用的包才下载，其余留元数据等员工启用。
-            if !is_enabled(kind, skill, &key, enabled) {
+            if !is_enabled(&key, enabled) {
                 out.deferred.push(skill.clone());
                 continue;
             }
@@ -821,7 +806,7 @@ pub fn plan(
             continue;
         }
 
-        if !is_enabled(kind, skill, &key, enabled) {
+        if !is_enabled(&key, enabled) {
             // 已下载但未启用：留在缓存里不动（历史包不主动删），也不刷新版本。
             continue;
         }
@@ -1200,7 +1185,7 @@ pub async fn org_package_avatar_path(
     .await
 }
 
-/// 目录缓存里的平台技能 id 集合（slug + `name`），用来区分「平台技能」与员工
+/// 目录缓存里的平台技能 id 集合（只收稳定 slug），用来区分「平台技能」与员工
 /// 自己导入的技能：前者未启用就不进注册表，后者不受影响。
 pub fn platform_skill_ids() -> HashSet<String> {
     let mut out = HashSet::new();
@@ -1208,10 +1193,6 @@ pub fn platform_skill_ids() -> HashSet<String> {
         let slug = item.slug.trim();
         if !slug.is_empty() {
             out.insert(slug.to_string());
-        }
-        let name = item.name.trim();
-        if !name.is_empty() {
-            out.insert(name.to_string());
         }
     }
     out
@@ -1221,8 +1202,7 @@ pub fn platform_skill_ids() -> HashSet<String> {
 ///
 /// `id` 用目录里的稳定 slug（缺 slug 才退回显示名）：员工勾选后写进
 /// `agentSkillState`，由设置保存路径触发按需下载。技能包内 `SkillDef.id`
-/// 取 `SKILL.md` 的 `name`，可能和 slug 不同；注册表与可启用清单会同时认
-/// slug / 显示名 / 包内 name 这几个别名。
+/// 也取同一个 slug（包内 `slug` 优先，其次安装目录名），两边键一致。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct AvailableOrgSkill {
     pub id: String,
@@ -1248,7 +1228,7 @@ pub struct AvailableOrgSkill {
     pub categories: Vec<String>,
 }
 
-/// 某个平台技能键（slug / 显示名 / 包内 name）当前的落盘状态（下载轮询用）。
+/// 某个平台技能键（slug）当前的落盘状态（下载轮询用）。
 ///
 /// 只读内存注册表得出，不触发全量重扫；下载线程落盘后已自行 `reload_meta`。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1289,10 +1269,8 @@ pub fn available_from_catalog(
             let slug = item.slug.trim().to_string();
             let name = item.name.trim();
             let default_enabled = item.is_default_on();
-            // 旧版本把显示名写进过 `agentSkillState`，启用态同时认 slug 与显示名。
-            let enabled = enabled.contains(&id)
-                || enabled.contains(slug.as_str())
-                || (!name.is_empty() && enabled.contains(name));
+            // 启用键就是 slug（= `SkillDef.id`），不再认显示名 / 包内 name。
+            let enabled = enabled.contains(&id);
             AvailableOrgSkill {
                 enabled,
                 id,
@@ -2797,7 +2775,7 @@ expertType = "agent"
         item.size_bytes = 2048;
         write_catalog_cache(&root, &catalog_with(vec![item])).expect("write");
 
-        let enabled: HashSet<String> = ["Travel Reimburse".to_string()].into_iter().collect();
+        let enabled: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let list = available_from_catalog(read_catalog_cache_at(&root), &HashSet::new(), &enabled);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "travel", "启用键用稳定 slug，不用显示名");
@@ -2805,7 +2783,12 @@ expertType = "agent"
         assert_eq!(list[0].slug, "travel");
         assert_eq!(list[0].description, "差旅费报销");
         assert_eq!(list[0].size_bytes, 2048);
-        assert!(list[0].enabled, "旧设置里按显示名写过的启用项也要认");
+        assert!(list[0].enabled, "启用键是 slug");
+
+        // 显示名不再当启用键。
+        let by_display: HashSet<String> = ["Travel Reimburse".to_string()].into_iter().collect();
+        let list = available_from_catalog(read_catalog_cache_at(&root), &HashSet::new(), &by_display);
+        assert!(!list[0].enabled, "显示名不是启用键");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3234,11 +3217,12 @@ expertType = "agent"
         );
     }
 
-    /// 目录显示名（中文）与包内 `SKILL.md` 的 name（slug）不一致时：
-    /// - 旧设置里写过的显示名仍能把技能放进注册表；
-    /// - 运行时注入能按显示名找到 canonical slug，不再报 missing。
+    /// 包内 `SKILL.md` 的 name 与安装目录 slug 不同、且没有 `slug` 字段时：
+    /// - `SkillDef.id` 取安装目录名（= 平台 slug），name 保留 manifest.name；
+    /// - 展示名取平台目录中文名（只做展示）；
+    /// - 显示名不再能当 id 查询 / 启用键。
     #[test]
-    fn reload_meta_resolves_catalog_display_name_alias() {
+    fn reload_meta_uses_install_dir_slug_as_id() {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
@@ -3251,7 +3235,7 @@ expertType = "agent"
         fs::create_dir_all(&pkg).unwrap();
         fs::write(
             pkg.join("SKILL.md"),
-            "---\nname: beike-assistant\ndescription: 贝壳找房智能助手\n---\nbody\n",
+            "---\nname: 贝壳找房智能助手\ndescription: 贝壳找房智能助手\n---\nbody\n",
         )
         .unwrap();
         let cache = external::org_skills_cache_dir().unwrap();
@@ -3259,6 +3243,7 @@ expertType = "agent"
         item.name = "贝壳找房".to_string();
         write_catalog_cache(&cache, &catalog_with(vec![item])).unwrap();
 
+        // 启用集合只认 slug；只写显示名时平台技能不进注册表。
         let mut user = crate::models::UserSettings::default();
         user.agent_skill_state.insert(
             "general".to_string(),
@@ -3272,27 +3257,62 @@ expertType = "agent"
         let registry = crate::skills::SkillRegistry::new();
         let _bound = crate::env::EnvironmentGuard::enter(session);
         registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+        assert!(
+            registry.get("beike-assistant").is_none(),
+            "启用集合只认 slug，显示名启用不算启用"
+        );
+
+        // 按 slug 启用后：id = 安装目录名，name 仍是 manifest.name。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "beike-assistant".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload");
 
         let skill = registry
             .get("beike-assistant")
-            .expect("旧设置存显示名时，下载好的包也要进注册表");
+            .expect("按 slug 启用后应进注册表");
+        assert_eq!(skill.id, "beike-assistant");
+        assert_eq!(skill.name, "贝壳找房智能助手");
         assert_eq!(
             skill.display_name, "贝壳找房",
-            "展示名应取平台目录中文名，slug 保持稳定键"
+            "展示名应取平台目录中文名，id 保持稳定 slug"
         );
         assert!(
-            registry.get("贝壳找房").is_some(),
-            "按显示名查询应解析到 canonical slug"
+            registry.get("贝壳找房").is_none(),
+            "显示名不再当 id 解析"
         );
         let ids = registry.canonicalize_ids(vec!["贝壳找房".to_string()]);
-        assert_eq!(ids, vec!["beike-assistant".to_string()]);
+        assert_eq!(ids, vec!["贝壳找房".to_string()], "不做别名映射");
 
         let (prompts, _tools, missing) =
             registry.progressive_context(env.as_ref(), &["贝壳找房".to_string()]);
-        assert!(missing.is_empty(), "显示名应能解析，不再报 missing");
+        assert_eq!(missing, vec!["贝壳找房".to_string()], "显示名不再解析");
         assert!(prompts
             .iter()
-            .any(|block| block.contains("<name>beike-assistant</name>")));
+            .any(|block| block.contains("<name>贝壳找房</name>") && block.contains("未安装")));
+
+        let (prompts, _tools, missing) =
+            registry.progressive_context(env.as_ref(), &["beike-assistant".to_string()]);
+        assert!(missing.is_empty());
+        assert!(
+            prompts
+                .iter()
+                .any(|block| block.contains("<name>beike-assistant</name>")),
+            "技能索引的 <name> 是 skill_read 用的 id（slug），不是展示名"
+        );
+        assert!(
+            !prompts.iter().any(|block| {
+                block.contains("<name>贝壳找房</name>")
+                    || block.contains("<name>贝壳找房智能助手</name>")
+            }),
+            "展示名 / manifest.name 不能出现在 <name> 里"
+        );
     }
 
     /// 目录 / 包下载走的是自带 HTTP 客户端的路径：401 必须与

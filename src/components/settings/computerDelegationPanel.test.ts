@@ -36,7 +36,7 @@ describe('桌面委派三档的设置入口', () => {
   it('位于「桌面自动化」分区，与「电脑行为」卡片并列', () => {
     const desktopSection = desktop.slice(
       desktop.indexOf('system-desktop-heading'),
-      desktop.indexOf('system-media-gen-heading')
+      desktop.indexOf('system-exec-heading')
     )
     expect(desktopSection).toContain('settings.desktop.delegation')
     expect(desktopSection).toContain('name="computer-delegation"')

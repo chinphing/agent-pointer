@@ -42,6 +42,8 @@ const GROUPS = [
       { key: 'image', labelKey: 'tier.scene_image', group: 'mediaUnderstanding' },
       { key: 'audio', labelKey: 'tier.scene_audio', group: 'mediaUnderstanding' },
       { key: 'video', labelKey: 'tier.scene_video', group: 'mediaUnderstanding' },
+      { key: 'image', labelKey: 'tier.scene_imageGeneration', group: 'mediaGeneration' },
+      { key: 'video', labelKey: 'tier.scene_videoGeneration', group: 'mediaGeneration' },
     ],
   },
 ]
@@ -114,11 +116,12 @@ const modelOptions = computed(() =>
 /**
  * 单模型（无档位）的分组：
  * - `mediaUnderstanding.<类型>`：媒体理解
+ * - `mediaGeneration.<类型>`：图片/视频生成
  * - `agentDefaultModels.<agent>`：各 agent 的默认模型（形状与媒体同款）
  * - `webSearchLlm`：联网搜索只有一份，直接挂顶层
  */
 const FLAT_GROUP = 'mediaUnderstanding'
-const FLAT_GROUPS = new Set([FLAT_GROUP, 'agentDefaultModels'])
+const FLAT_GROUPS = new Set([FLAT_GROUP, 'mediaGeneration', 'agentDefaultModels'])
 const FLAT_TOP = 'webSearchLlm'
 
 function isFlat(group: string) {

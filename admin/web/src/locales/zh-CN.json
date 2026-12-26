@@ -422,6 +422,8 @@
     "scene_image": "图片理解",
     "scene_audio": "音频转写",
     "scene_video": "视频理解",
+    "scene_imageGeneration": "图片生成",
+    "scene_videoGeneration": "视频生成",
     "tier_fast": "快速",
     "tier_standard": "标准",
     "tier_expert": "高级",

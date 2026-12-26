@@ -422,6 +422,8 @@
     "scene_image": "Image understanding",
     "scene_audio": "Audio transcription",
     "scene_video": "Video understanding",
+    "scene_imageGeneration": "Image generation",
+    "scene_videoGeneration": "Video generation",
     "tier_fast": "Fast",
     "tier_standard": "Standard",
     "tier_expert": "Expert",

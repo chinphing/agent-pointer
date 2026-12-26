@@ -752,13 +752,6 @@
       "delegationAuto": "Auto",
       "delegationAutoHint": "Hands off directly when terminal and skills cannot finish the job."
     },
-    "mediaGen": {
-      "heading": "Media generation",
-      "title": "Image / video generation",
-      "hint": "Text and image to video are supported for now.",
-      "image": "Image generation",
-      "video": "Video generation"
-    },
     "runtime": {
       "heading": "Runtime",
       "terminalEnv": "Terminal environment",
@@ -907,7 +900,7 @@
       "generalDesc": "Everyday chat, writing, and tools",
       "coderDesc": "Deep refactors, cross-file edits, and tests",
       "computerDesc": "Desktop actions, browser automation, and files",
-      "mediaUnderstanding": "Media understanding",
+      "mediaSettings": "Media settings",
       "models": "Models",
       "tierModels": "Tier models",
       "configureTierModels": "Configure tier models for {name}",
@@ -921,9 +914,13 @@
       "computerAdvancedHint": "Grounding and verification can each use their own model and thinking intensity",
       "noMoreAgents": "No other workers",
       "moreTools": "More tools",
-      "moreToolsHint": "Pick the model used by web search and other tools",
+      "moreToolsHint": "Pick the models used by web search, image generation, and video generation",
       "webSearch": "Web search",
       "webSearchDesc": "External facts and source summaries",
+      "imageGeneration": "Image generation",
+      "imageGenerationDesc": "Used to generate images",
+      "videoGeneration": "Video generation",
+      "videoGenerationDesc": "Used to generate videos",
       "exploreDesc": "Explore codebases, symbols, and research",
       "imageDesc": "Understand images",
       "audioDesc": "Speech to text",

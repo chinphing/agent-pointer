@@ -752,13 +752,6 @@
       "delegationAuto": "自动",
       "delegationAutoHint": "命令行和技能都搞不定时直接交给电脑，不再逐次询问。"
     },
-    "mediaGen": {
-      "heading": "媒体生成",
-      "title": "图片 / 视频生成",
-      "hint": "暂时支持文本和图片生成视频。",
-      "image": "图片生成",
-      "video": "视频生成"
-    },
     "runtime": {
       "heading": "运行环境",
       "terminalEnv": "终端环境变量",
@@ -907,7 +900,7 @@
       "generalDesc": "日常对话、写作与工具调用",
       "coderDesc": "深度重构、跨文件修改与测试",
       "computerDesc": "桌面操作、浏览器自动化与文件处理",
-      "mediaUnderstanding": "媒体理解",
+      "mediaSettings": "媒体设置",
       "models": "模型",
       "tierModels": "档位模型",
       "configureTierModels": "配置{name}各档位模型",
@@ -921,9 +914,13 @@
       "computerAdvancedHint": "定位与校验可各用独立模型，思考强度单独调整",
       "noMoreAgents": "暂无其他执行智能体",
       "moreTools": "更多工具",
-      "moreToolsHint": "调整联网搜索等工具用哪个模型",
+      "moreToolsHint": "调整联网搜索、图片生成、视频生成用哪个模型",
       "webSearch": "联网搜索",
       "webSearchDesc": "外部事实检索与来源汇总",
+      "imageGeneration": "图片生成",
+      "imageGenerationDesc": "用于生成图片",
+      "videoGeneration": "视频生成",
+      "videoGenerationDesc": "用于生成视频",
       "exploreDesc": "代码库探索、符号映射与资料检索",
       "imageDesc": "识别图片内容",
       "audioDesc": "语音转文字",

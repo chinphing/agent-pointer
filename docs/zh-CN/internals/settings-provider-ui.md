@@ -45,7 +45,7 @@
   必须保留显式的 `supportsVision` / `supportsAudio` / `canGenerateImage` / `canGenerateVideo`
   （含目录里写明的 `true` / `false`），否则平台勾选会被裁掉，场景下拉选不到对应模型。
   能力只认设置，不按模型名或接口地址猜测。
-  图片/视频生成默认模型来自 `tierDefaults.mediaGeneration`，设置页「平台默认」读该目录，不写死本地模型名。
+  图片/视频生成默认模型来自 `tierDefaults.mediaGeneration`，设置页「智能体 → 场景档位 → 媒体设置 → 更多」的「平台默认」读该目录，不写死本地模型名。
 - 图片/视频生成下拉、视觉/语音能力检测读取 `modelConfigs` 中对应字段。
   平台模型以目录下发的 `supportsVision` / `supportsAudio` / `canGenerateImage` / `canGenerateVideo` /
   服务商 `reasoningInMessages` 为准。未勾选即为无该能力，不按模型名或接口地址猜测。

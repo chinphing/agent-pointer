@@ -5,8 +5,10 @@ const { t } = useI18n()
 import { computed, ref } from 'vue'
 import type { SettingsDialogForm } from '../../../composables/useSettingsDialogForm'
 import { useSettingsStore } from '../../../stores/settings'
-import { CircleHelp, Code, Film, Gauge, Monitor, SlidersHorizontal, UserRound, Bot, X } from 'lucide-vue-next'
+import { CircleHelp, Code, Film, Gauge, Image as ImageIcon, Monitor, SlidersHorizontal, UserRound, Bot, X } from 'lucide-vue-next'
 import { composerAgentLabel } from '../../../lib/agentUi'
+import { isSameTierRef, platformMediaGenerationDefault } from '../../../lib/platformTierDefaults'
+import { resolveModelRef } from '../../../lib/modelCatalog'
 import SceneTierModelsModal from '../SceneTierModelsModal.vue'
 import { thinkingIntensityOptions, patchTierThinkingIntensity, tierThinkingIntensityValue } from '../../../lib/thinkingIntensity'
 import type { ThinkingIntensity } from '../../../lib/thinkingIntensity'
@@ -83,6 +85,28 @@ const mediaModeDesc = (key: string): string => {
   return descs[key] ?? ''
 }
 
+function mediaGenDefaultLabel(kind: 'image' | 'video'): string {
+  const ref = platformMediaGenerationDefault(s.platformSettings.tierDefaults, kind)
+  return ref?.model
+    ? t('settings.platformDefaultWithModel', { model: ref.model })
+    : t('settings.platformDefault')
+}
+
+function mediaGenOverridden(kind: 'imageGeneration' | 'videoGeneration', platformKind: 'image' | 'video'): boolean {
+  const userRef = s.userSettings.mediaModelOverrides?.[kind]
+  if (!userRef) return false
+  // 用户层可能只留 `{modelId}`：先按目录反查服务商 + 名字再比较。
+  const resolved = resolveModelRef(userRef, s.modelCatalog)
+  if (!resolved?.model) return false
+  const platformRef = platformMediaGenerationDefault(s.platformSettings.tierDefaults, platformKind)
+  return !isSameTierRef(resolved, platformRef)
+}
+
+const imageGenDefaultLabel = computed(() => mediaGenDefaultLabel('image'))
+const videoGenDefaultLabel = computed(() => mediaGenDefaultLabel('video'))
+const imageGenOverridden = computed(() => mediaGenOverridden('imageGeneration', 'image'))
+const videoGenOverridden = computed(() => mediaGenOverridden('videoGeneration', 'video'))
+
 const {
   PERFORMANCE_MODE_HELP,
   MEDIA_MODE_USER_ROWS,
@@ -97,6 +121,9 @@ const {
   mediaUnderstanding,
   selectMediaUnderstandingModel,
   patchMediaUnderstandingModel,
+  mediaImageGenerationModel,
+  mediaVideoGenerationModel,
+  selectMediaModelWithProvider,
   webSearchLlm,
   selectWebSearchModel,
   patchWebSearchLlm,
@@ -299,7 +326,7 @@ const MEDIA_THINKING_OPTIONS = computed(() => thinkingIntensityOptions())
 
           <div class="rounded-lg border border-border bg-card/50 overflow-hidden">
             <div class="px-3.5 pt-3 pb-2 border-b border-border flex items-center justify-between gap-2">
-              <h5 class="h-6 flex items-center text-[11px] font-semibold uppercase tracking-wider text-muted/80">{{ t('settings.assistant.mediaUnderstanding') }}</h5>
+              <h5 class="h-6 flex items-center text-[11px] font-semibold uppercase tracking-wider text-muted/80">{{ t('settings.assistant.mediaSettings') }}</h5>
               <button
                 type="button"
                 class="inline-flex items-center h-6 px-1.5 rounded-md text-[11px] text-muted hover:text-foreground hover:bg-hover cursor-pointer transition-colors shrink-0"
@@ -552,6 +579,56 @@ const MEDIA_THINKING_OPTIONS = computed(() => thinkingIntensityOptions())
                   @change="patchWebSearchLlm(patchTierThinkingIntensity(($event.target as HTMLSelectElement).value as '' | 'off' | 'low' | 'medium' | 'high' | 'max'))"
                 >
                   <option v-for="opt in MEDIA_THINKING_OPTIONS" :key="'ws-' + (opt.value || 'unset')" :value="opt.value">{{ opt.label }}</option>
+                </select>
+              </div>
+            </div>
+            <div class="px-3.5 py-3 space-y-2">
+              <div class="flex items-center gap-x-2 min-w-0">
+                <ImageIcon class="w-4 h-4 text-accent shrink-0" />
+                <span class="text-[12px] font-medium text-foreground shrink-0">{{ t('settings.assistant.imageGeneration') }}</span>
+                <span
+                  v-if="imageGenOverridden"
+                  class="rounded bg-warning/15 px-1 text-[9px] text-warning shrink-0"
+                >{{ t('settings.overridden') }}</span>
+                <span class="text-[10px] text-muted truncate min-w-0">{{ t('settings.assistant.imageGenerationDesc') }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  class="h-8 min-w-0 flex-1 px-2 rounded border border-border bg-card text-[11px] text-foreground outline-none focus:border-accent/50"
+                  :value="mediaImageGenerationModel"
+                  @change="selectMediaModelWithProvider('imageGeneration', ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">{{ imageGenDefaultLabel }}</option>
+                  <option
+                    v-for="item in s.imageGenerationModels"
+                    :key="'img-gen-' + item.providerId + ':' + item.model"
+                    :value="item.providerId + ':' + item.model"
+                  >{{ item.providerName }} / {{ item.model }}</option>
+                </select>
+              </div>
+            </div>
+            <div class="px-3.5 py-3 space-y-2">
+              <div class="flex items-center gap-x-2 min-w-0">
+                <Film class="w-4 h-4 text-accent shrink-0" />
+                <span class="text-[12px] font-medium text-foreground shrink-0">{{ t('settings.assistant.videoGeneration') }}</span>
+                <span
+                  v-if="videoGenOverridden"
+                  class="rounded bg-warning/15 px-1 text-[9px] text-warning shrink-0"
+                >{{ t('settings.overridden') }}</span>
+                <span class="text-[10px] text-muted truncate min-w-0">{{ t('settings.assistant.videoGenerationDesc') }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  class="h-8 min-w-0 flex-1 px-2 rounded border border-border bg-card text-[11px] text-foreground outline-none focus:border-accent/50"
+                  :value="mediaVideoGenerationModel"
+                  @change="selectMediaModelWithProvider('videoGeneration', ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">{{ videoGenDefaultLabel }}</option>
+                  <option
+                    v-for="item in s.videoGenerationModels"
+                    :key="'vid-gen-' + item.providerId + ':' + item.model"
+                    :value="item.providerId + ':' + item.model"
+                  >{{ item.providerName }} / {{ item.model }}</option>
                 </select>
               </div>
             </div>

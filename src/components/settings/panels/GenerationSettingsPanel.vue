@@ -3,42 +3,16 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SettingsDialogForm } from '../../../composables/useSettingsDialogForm'
 import type { LaneQueueView, RunQueueSnapshot } from '../../../types/automation'
-import { ChevronRight, CircleHelp, Monitor, Sparkles, Users, Wrench, X } from 'lucide-vue-next'
+import { ChevronRight, CircleHelp, Monitor, Users, Wrench, X } from 'lucide-vue-next'
 import { getDispatcherQueueSnapshot } from '../../../lib/api'
 import { laneQueueLabel, shortId, triggerSourceLabel } from '../../../lib/dispatcherQueueLabels'
-import { isSameTierRef, platformMediaGenerationDefault } from '../../../lib/platformTierDefaults'
-import { resolveModelRef } from '../../../lib/modelCatalog'
-import { clampComputerMouseFluctuationPercent, useSettingsStore } from '../../../stores/settings'
+import { clampComputerMouseFluctuationPercent } from '../../../stores/settings'
 
 const { t } = useI18n()
 
 const props = defineProps<{
   form: SettingsDialogForm
 }>()
-
-const s = useSettingsStore()
-
-function mediaGenDefaultLabel(kind: 'image' | 'video'): string {
-  const ref = platformMediaGenerationDefault(s.platformSettings.tierDefaults, kind)
-  return ref?.model
-    ? t('settings.platformDefaultWithModel', { model: ref.model })
-    : t('settings.platformDefault')
-}
-
-function mediaGenOverridden(kind: 'imageGeneration' | 'videoGeneration', platformKind: 'image' | 'video'): boolean {
-  const userRef = s.userSettings.mediaModelOverrides?.[kind]
-  if (!userRef) return false
-  // 用户层可能只留 `{modelId}`：先按目录反查服务商 + 名字再比较。
-  const resolved = resolveModelRef(userRef, s.modelCatalog)
-  if (!resolved?.model) return false
-  const platformRef = platformMediaGenerationDefault(s.platformSettings.tierDefaults, platformKind)
-  return !isSameTierRef(resolved, platformRef)
-}
-
-const imageGenDefaultLabel = computed(() => mediaGenDefaultLabel('image'))
-const videoGenDefaultLabel = computed(() => mediaGenDefaultLabel('video'))
-const imageGenOverridden = computed(() => mediaGenOverridden('imageGeneration', 'image'))
-const videoGenOverridden = computed(() => mediaGenOverridden('videoGeneration', 'video'))
 
 const {
   TOOL_CALL_UI_FIELDS,
@@ -51,9 +25,6 @@ const {
   computerHumanLike,
   computerMouseFluctuationPercent,
   computerAutoSwitchMonitor,
-  mediaImageGenerationModel,
-  mediaVideoGenerationModel,
-  selectMediaModelWithProvider,
   maxToolRounds,
   maxSubAgentToolRounds,
   maxConcurrentRuns,
@@ -362,69 +333,6 @@ onUnmounted(() => {
               <input v-model="computerAutoCompact" type="checkbox" class="sr-only peer" />
               <div class="settings-toggle-track" />
             </label>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 媒体生成 -->
-    <section class="space-y-4" aria-labelledby="system-media-gen-heading">
-      <div class="flex items-center gap-2 px-1 pt-2 pb-1">
-        <h4 id="system-media-gen-heading" class="text-[11px] font-semibold uppercase tracking-wider text-muted/80">{{ t('settings.mediaGen.heading') }}</h4>
-        <div class="flex-1 h-px bg-border/60" />
-      </div>
-
-      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
-        <h4 class="text-sm font-medium text-foreground flex items-center gap-2">
-          <Sparkles class="w-4 h-4 text-accent" />{{ t('settings.mediaGen.title') }}
-        </h4>
-        <p class="text-[11px] text-muted">{{ t('settings.mediaGen.hint') }}</p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label class="block text-[12px] text-muted mb-1.5 flex items-center gap-1.5">
-              {{ t('settings.mediaGen.image') }}
-              <span
-                v-if="imageGenOverridden"
-                class="rounded bg-warning/15 px-1 text-[9px] text-warning"
-              >{{ t('settings.overridden') }}</span>
-            </label>
-            <select
-              :value="mediaImageGenerationModel"
-              class="w-full h-9 px-3 rounded-lg bg-card border border-border text-sm text-foreground cursor-pointer outline-none focus:border-accent/50"
-              @change="selectMediaModelWithProvider('imageGeneration', ($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">{{ imageGenDefaultLabel }}</option>
-              <option
-                v-for="item in s.imageGenerationModels"
-                :key="'img-gen-' + item.providerId + ':' + item.model"
-                :value="item.providerId + ':' + item.model"
-              >
-                {{ item.providerName }} / {{ item.model }}
-              </option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-[12px] text-muted mb-1.5 flex items-center gap-1.5">
-              {{ t('settings.mediaGen.video') }}
-              <span
-                v-if="videoGenOverridden"
-                class="rounded bg-warning/15 px-1 text-[9px] text-warning"
-              >{{ t('settings.overridden') }}</span>
-            </label>
-            <select
-              :value="mediaVideoGenerationModel"
-              class="w-full h-9 px-3 rounded-lg bg-card border border-border text-sm text-foreground cursor-pointer outline-none focus:border-accent/50"
-              @change="selectMediaModelWithProvider('videoGeneration', ($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">{{ videoGenDefaultLabel }}</option>
-              <option
-                v-for="item in s.videoGenerationModels"
-                :key="'vid-gen-' + item.providerId + ':' + item.model"
-                :value="item.providerId + ':' + item.model"
-              >
-                {{ item.providerName }} / {{ item.model }}
-              </option>
-            </select>
           </div>
         </div>
       </div>

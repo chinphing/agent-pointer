@@ -246,6 +246,7 @@ mod self_fork_preparation_tests {
             config: HashMap::new(),
             ui: AgentUiConfig::default(),
             plugin_id: None,
+            base_agent_id: None,
         }
     }
 

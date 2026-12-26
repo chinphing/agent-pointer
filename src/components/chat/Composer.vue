@@ -3,7 +3,7 @@ import { ref, computed, inject, onMounted, onUnmounted, nextTick, reactive, watc
 import { useI18n } from 'vue-i18n'
 import type { Component } from 'vue'
 import { storeToRefs } from 'pinia'
-import { Check, ChevronDown, Gauge, Plus, Rocket, Send, Settings2, Square, Zap } from 'lucide-vue-next'
+import { Check, ChevronDown, Gauge, Plus, Rocket, Send, Settings2, Sparkles, Square, X, Zap } from 'lucide-vue-next'
 import { useChatStore } from '../../stores/chat'
 import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { useSettingsStore } from '../../stores/settings'
@@ -12,7 +12,8 @@ import PlatformLoginActions from '../auth/PlatformLoginActions.vue'
 import { resolveAgentUi, resolveLeadAgentUi, composerAgentLabel } from '../../lib/agentUi'
 import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
 import { hasAnyProviderKey } from '../../lib/providerKeys'
-import { useAgentsCatalog } from '../../composables/useAgentUi'
+import { sessionSummonsRevision } from '../../lib/sessionSummonsSync'
+import { ensureAgentsCatalog, refreshAgentsCatalog, useAgentsCatalog } from '../../composables/useAgentUi'
 import type { AgentDef, AvailableOrgSkill, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
 import type { OrgPluginView, PluginView } from '../../types/plugin'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
@@ -228,7 +229,7 @@ const leadUi = computed(() => resolveLeadAgentUi(sessionAgentSettings.value, age
 
 const workers = computed(() => {
   const list = agents.value.filter(a => {
-    // 专家插件自带的 agent 走会话级召唤（输入框专家 chip），不混进执行智能体选择器。
+    // 专家插件自带的 agent 走会话级召唤（显示在智能体按钮位），不混进执行智能体选择器。
     if (a.pluginId) return false
     if (a.role !== 'worker' || !a.enabled) return false
     return resolveAgentUi(a, settings.settings).userSelectable
@@ -612,11 +613,28 @@ const summonExpertChip = computed(() => {
   const id = summonExpertId.value
   if (!id) return null
   const found = expertPlugins.value.find(p => p.pluginId === id)
-  return { id, name: found?.name || id, avatar: found?.avatar ?? null }
+  const agent = agents.value.find(a => a.pluginId === id)
+  return { id, name: found?.name || agent?.name || id, avatar: found?.avatar ?? null }
 })
-const hasSummonChips = computed(
+/** 附件行 chip：专家已移到智能体按钮位，这里只反映技能 chip。 */
+const hasSummonChips = computed(() => summonChipSkills.value.length > 0)
+/** 发送前是否需要落库召唤状态（技能或专家）。 */
+const hasSummonSelection = computed(
   () => summonChipSkills.value.length > 0 || summonExpertChip.value !== null
 )
+
+const expertButtonAvatarBroken = ref(false)
+watch(
+  () => summonExpertChip.value?.id,
+  () => {
+    expertButtonAvatarBroken.value = false
+  }
+)
+const expertButtonAvatarSrc = computed(() => {
+  const chip = summonExpertChip.value
+  if (!chip || expertButtonAvatarBroken.value) return null
+  return expertAvatarSrc(chip.id, chip.avatar)
+})
 
 let expertsLoadPromise: Promise<void> | null = null
 
@@ -773,11 +791,6 @@ function toggleAddMenu() {
   else openAddMenu()
 }
 
-function openAddMenuForExperts() {
-  openAddMenu()
-  nextTick(() => addMenuRef.value?.showExperts())
-}
-
 function clearSummonSelection() {
   summonSkillIds.value = []
   summonExpertId.value = null
@@ -798,7 +811,10 @@ async function loadSummonsForConversation(conversationId: string) {
     summonsDirty.value = false
     summonsSavedConversationId.value = conversationId
     if (selection.skillIds.length > 0 && !skillsStore.loaded) void skillsStore.load()
-    if (selection.expertId) void ensureExpertsLoaded()
+    if (selection.expertId) {
+      void ensureExpertsLoaded()
+      void syncSummonExpertBaseAgent(conversationId, selection.expertId)
+    }
   } catch (e) {
     console.error('[composer] load summons failed', conversationId, e)
     if (seq !== summonsLoadSeq) return
@@ -845,7 +861,7 @@ async function ensureSummonsSavedForSend() {
   const conversationId = chat.current?.id?.trim() ?? ''
   if (!conversationId) return
   if (!summonsDirty.value && summonsSavedConversationId.value === conversationId) return
-  if (!summonsDirty.value && !hasSummonChips.value) return
+  if (!summonsDirty.value && !hasSummonSelection.value) return
   await persistSummons()
 }
 
@@ -897,7 +913,48 @@ function removeSummonSkill(id: string) {
   void persistSummons()
 }
 
-function applySummonExpert(id: string) {
+function findExpertBaseAgentId(expertId: string, list: AgentDef[] = agents.value): string {
+  return list.find(a => a.pluginId === expertId)?.baseAgentId?.trim() || ''
+}
+
+/**
+ * 解析专家继承的 base agent：先查已加载的 agents 目录，未命中再强制刷新一次。
+ * 目录不可用或专家没有 `baseAgentId` 时返回 null，由调用方决定回落策略。
+ */
+async function resolveExpertBaseAgentId(expertId: string): Promise<string | null> {
+  const cached = findExpertBaseAgentId(expertId)
+  if (cached) return cached
+  try {
+    await ensureAgentsCatalog()
+  } catch (e) {
+    console.warn('[composer] load agents catalog failed', e)
+  }
+  const loaded = findExpertBaseAgentId(expertId)
+  if (loaded) return loaded
+  try {
+    const list = await refreshAgentsCatalog()
+    return findExpertBaseAgentId(expertId, list) || null
+  } catch (e) {
+    console.warn('[composer] refresh agents catalog failed', e)
+    return null
+  }
+}
+
+function syncConversationLeadAgent(baseId: string) {
+  if (chat.effectiveConversationLeadAgentId(chat.current) === baseId) return
+  chat.setConversationAgent(baseId)
+}
+
+/** 旧数据修正：会话有专家召唤时把 lead 同步为专家的 base agent（查不到 base 则不动）。 */
+async function syncSummonExpertBaseAgent(conversationId: string, expertId: string) {
+  const baseId = await resolveExpertBaseAgentId(expertId)
+  if (!baseId) return
+  if (summonExpertId.value !== expertId) return
+  if ((chat.current?.id?.trim() ?? '') !== conversationId) return
+  syncConversationLeadAgent(baseId)
+}
+
+async function applySummonExpert(id: string) {
   summonExpertId.value = id
   addMenuUsage.value = recordSummonUsage('expert', id)
   void persistSummons()
@@ -911,6 +968,10 @@ function applySummonExpert(id: string) {
       localizedPrompt(expert?.quickPrompts?.[0], locale.value)
     if (prompt) chat.composerPrefill = prompt
   }
+  const baseId = await resolveExpertBaseAgentId(id)
+  // 等目录刷新期间可能已取消/切换专家，避免把 lead 改回旧专家的 base。
+  if (summonExpertId.value !== id) return
+  syncConversationLeadAgent(baseId || 'general')
 }
 
 async function selectSummonExpert(id: string) {
@@ -944,7 +1005,7 @@ async function selectSummonExpert(id: string) {
         console.error('[composer] installed org expert not found', org.slug)
         return
       }
-      applySummonExpert(installed.pluginId)
+      void applySummonExpert(installed.pluginId)
     } catch (e) {
       console.error('[composer] install org expert failed', org.slug, e)
     } finally {
@@ -952,7 +1013,7 @@ async function selectSummonExpert(id: string) {
     }
     return
   }
-  applySummonExpert(id)
+  void applySummonExpert(id)
 }
 
 function removeSummonExpert() {
@@ -1051,6 +1112,13 @@ watch(
   },
   { immediate: true }
 )
+
+// 其它入口（如 ChatTopBar 选技能目录切 coder）已写好会话 summons：只重新加载同步本地状态，不再 persist。
+watch(sessionSummonsRevision, () => {
+  const id = chat.current?.id?.trim() ?? ''
+  if (!id) return
+  void loadSummonsForConversation(id)
+})
 
 function onKeydown(e: KeyboardEvent) {
   // Dev-only input-latency probe (see `markPerfInput`): one boolean read while
@@ -2072,6 +2140,8 @@ function onCompositionEnd() {
 function selectWorkerAgent(agent: AgentDef) {
   chat.setConversationAgent(agent.id)
   showAgentPicker.value = false
+  // 手动切换执行智能体：清掉专家召唤（显式选的技能 chip 保留）。
+  if (summonExpertId.value) removeSummonExpert()
 }
 
 let composerResizeRaf: number | null = null
@@ -2765,15 +2835,6 @@ onUnmounted(() => {
             @retry="retryComposerAttachmentUpload(att.id)"
           />
           <SummonChip
-            v-if="summonExpertChip"
-            kind="expert"
-            :label="summonExpertChip.name"
-            :title="summonExpertChip.name"
-            :avatar-src="expertAvatarSrc(summonExpertChip.id, summonExpertChip.avatar)"
-            @remove="removeSummonExpert"
-            @activate="openAddMenuForExperts"
-          />
-          <SummonChip
             v-for="skill in summonChipSkills"
             :key="`summon-skill-${skill.id}`"
             kind="skill"
@@ -2824,16 +2885,46 @@ onUnmounted(() => {
                 <Plus class="w-4 h-4 shrink-0 text-muted" />
               </button>
               <div class="relative">
-                <button
-                  ref="agentBtnRef"
-                  type="button"
-                  class="composer-agent-trigger cursor-pointer"
-                  @click="showAgentPicker = !showAgentPicker"
-                >
-                  <component :is="currentAgentIcon" class="w-4 h-4 shrink-0 text-muted" />
-                  <span class="whitespace-nowrap">{{ currentAgentLabel }}</span>
-                  <ChevronDown class="w-3.5 h-3.5 shrink-0 text-muted" />
-                </button>
+                <div class="group relative inline-flex items-center">
+                  <button
+                    ref="agentBtnRef"
+                    type="button"
+                    class="composer-agent-trigger cursor-pointer"
+                    :title="summonExpertChip?.name"
+                    @click="showAgentPicker = !showAgentPicker"
+                  >
+                    <template v-if="summonExpertChip">
+                      <img
+                        v-if="expertButtonAvatarSrc"
+                        :src="expertButtonAvatarSrc"
+                        alt=""
+                        class="w-4 h-4 shrink-0 rounded-full object-cover"
+                        draggable="false"
+                        @error="expertButtonAvatarBroken = true"
+                      />
+                      <Sparkles v-else class="w-4 h-4 shrink-0 text-muted" />
+                      <span class="whitespace-nowrap">{{ summonExpertChip.name }}</span>
+                    </template>
+                    <template v-else>
+                      <component :is="currentAgentIcon" class="w-4 h-4 shrink-0 text-muted" />
+                      <span class="whitespace-nowrap">{{ currentAgentLabel }}</span>
+                    </template>
+                    <ChevronDown
+                      class="w-3.5 h-3.5 shrink-0 text-muted transition-opacity"
+                      :class="summonExpertChip ? 'group-hover:opacity-0' : ''"
+                    />
+                  </button>
+                  <button
+                    v-if="summonExpertChip"
+                    type="button"
+                    class="absolute right-1 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-muted opacity-0 pointer-events-none transition-opacity hover:bg-hover hover:text-foreground group-hover:opacity-100 group-hover:pointer-events-auto cursor-pointer"
+                    :aria-label="t('chat.addMenuRemove')"
+                    :title="t('chat.addMenuRemove')"
+                    @click.stop="removeSummonExpert"
+                  >
+                    <X class="h-3.5 w-3.5" />
+                  </button>
+                </div>
 
                 <div
                   v-if="showAgentPicker"

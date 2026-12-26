@@ -80,8 +80,12 @@ pub fn deactivate_plugin(
 /// 会话级召唤用：只把插件的 skills / agents 加载进**调用方给的**注册表。
 ///
 /// 不改全局注册表，也不装配 rules / hooks —— 插件的全局启用状态不受影响。
-/// 返回本回合应作为 lead 的 agent id（专家插件显式 lead 解析结果；非专家 / 无
-/// 有效 lead → `None`）。
+///
+/// 返回本回合应作为 lead 的 agent id：
+/// - 专家插件且 base 继承成功 → **base agent id**（`general` / `coder` / `computer`）；
+///   调用方注册表里该 id 下是「base + 专家层」合成的 lead 视图（覆盖 fork 的内置 base）；
+/// - 专家插件但 base 不可用（回退旧行为）→ 专家自己的 lead agent id；
+/// - 非专家 / 无有效 lead → `None`。
 pub fn activate_plugin_catalog(
     skills: &SkillRegistry,
     agents: &AgentRegistry,
@@ -200,7 +204,9 @@ const EXPERT_MEMBER_BASE_TOOLS: &[&str] = &[
 /// 插件 agent 放开为 `UserConfigurable`，好让召唤选中的技能能被 `build_plan` 注入。
 /// 只作用于调用方给的回合专用注册表，不影响全局注册表里的同一插件。
 ///
-/// 专家插件额外应用专家策略（见 [`apply_expert_policy`]），返回 lead agent id。
+/// 专家插件额外应用专家策略（见 [`apply_expert_policy`]）并继承 base agent
+/// （见 [`inherit_expert_bases`]），返回 lead agent id：base 继承成功时是 base id
+/// （`session_catalog` 时另以该 id 注册合成 lead 视图），否则是专家自己的 lead id。
 fn activate_agents_with(
     agents: &AgentRegistry,
     record: &PluginRecord,
@@ -251,15 +257,159 @@ fn activate_agents_with(
             }
         }
     }
-    let lead_agent_id = if record.is_expert() {
+    let expert_lead = if record.is_expert() {
         apply_expert_policy(&mut loaded, record, env)
     } else {
         None
     };
+    let mut lead_agent_id = expert_lead.clone();
+    let mut lead_view: Option<crate::agents::BaseAgent> = None;
+    if record.is_expert() {
+        // 专家继承 base agent（缺省 general）。base 缺失 / 被禁用 → 不继承，保持旧
+        // 行为（lead 仍是专家自己的 agent id）。
+        let inherited_bases = inherit_expert_bases(&mut loaded, agents);
+        if session_catalog {
+            if let Some(expert_id) = expert_lead.as_deref() {
+                if let Some(base_id) = inherited_bases.get(expert_id) {
+                    if let Some(expert) = loaded.iter().find(|a| a.def.id == expert_id) {
+                        if let Some(base) = agents.get(base_id) {
+                            lead_view = Some(build_expert_lead_view(&base.def(), expert));
+                            lead_agent_id = Some(base_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
     for agent in loaded {
         agents.register(agent);
     }
+    if let Some(view) = lead_view {
+        // 仅会话 overlay：以 base id 注册「base + 专家层」lead 视图（覆盖 fork 里的
+        // 内置 base）。全局激活绝不写 base id，避免污染所有会话。
+        agents.register(view);
+    }
     Ok(lead_agent_id)
+}
+
+/// 让专家插件加载出的每个 agent 继承它声明的 base agent（缺省 `general`）。
+///
+/// 返回「继承成功（profile / 工具 / 技能策略等已被 base 覆盖）的专家 agent id →
+/// base id」映射。base 不在注册表 / 已禁用 → warn 并跳过该 agent（不继承）。
+fn inherit_expert_bases(
+    loaded: &mut [crate::agents::BaseAgent],
+    agents: &AgentRegistry,
+) -> std::collections::HashMap<String, String> {
+    let mut inherited = std::collections::HashMap::new();
+    for agent in loaded.iter_mut() {
+        let base_id =
+            crate::agents::resolve_expert_base_agent_id(agent.def.base_agent_id.as_deref());
+        let Some(base) = agents.get(&base_id) else {
+            log::warn!(
+                "plugin agent {}: base agent `{base_id}` 不在注册表，保持旧行为（不继承）",
+                agent.def.id
+            );
+            continue;
+        };
+        let base_def = base.def();
+        if !base_def.enabled {
+            log::warn!(
+                "plugin agent {}: base agent `{base_id}` 已禁用，保持旧行为（不继承）",
+                agent.def.id
+            );
+            continue;
+        }
+        inherit_from_base(
+            agent,
+            &base_id,
+            &base_def,
+            &base.raw_body(),
+            &base.raw_communication(),
+        );
+        inherited.insert(agent.def.id.clone(), base_id);
+    }
+    inherited
+}
+
+/// 把 base agent 的能力合并进专家 def（一切以 base 为准；专家的技能 / 成员 /
+/// config / UI 显式设置保留并叠加），并合成继承提示词。
+fn inherit_from_base(
+    expert: &mut crate::agents::BaseAgent,
+    base_id: &str,
+    base_def: &crate::agents::AgentDef,
+    base_body: &str,
+    base_communication: &str,
+) {
+    let expert_def = &mut expert.def;
+    expert_def.profile = base_def.profile.clone();
+    expert_def.access_policy = base_def.access_policy.clone();
+    expert_def.tool_names = base_def.tool_names.clone();
+    expert_def.default_skill_ids =
+        merge_sorted_ids(&base_def.default_skill_ids, &expert_def.default_skill_ids);
+    expert_def.skills_policy = base_def.skills_policy.clone();
+    expert_def.allow_agents = merge_sorted_ids(&base_def.allow_agents, &expert_def.allow_agents);
+    expert_def.config = merge_config(&base_def.config, &expert_def.config);
+    let expert_label = expert_def
+        .ui
+        .composer_label
+        .clone()
+        .filter(|label| !label.trim().is_empty());
+    let mut ui = base_def.ui.merge_over(&expert_def.ui);
+    // UI 上的名字恒为专家名（专家显式 composerLabel 优先）。
+    ui.composer_label = Some(expert_label.unwrap_or_else(|| expert_def.name.clone()));
+    expert_def.ui = ui;
+    expert_def.base_agent_id = Some(base_id.to_string());
+
+    let (body, communication, system_prompt) = crate::agents::inherited_base_prompt_parts(
+        &expert.body,
+        base_id,
+        &base_def.name,
+        base_body,
+        base_communication,
+        &expert.communication,
+    );
+    expert.body = body;
+    expert.communication = communication;
+    expert.system_prompt = system_prompt;
+}
+
+/// 会话 overlay 的 lead 视图：`id` 用 base id，其余能力字段沿用「已继承 base 的
+/// 专家 def」（profile / 工具 / 技能 / allow_agents / config / ui / plugin_id），
+/// 提示词用同一份继承拼接结果。
+fn build_expert_lead_view(
+    base_def: &crate::agents::AgentDef,
+    expert: &crate::agents::BaseAgent,
+) -> crate::agents::BaseAgent {
+    let mut def = expert.def.clone();
+    def.id = base_def.id.clone();
+    def.profile = base_def.profile.clone();
+    def.builtin = base_def.builtin;
+    def.enabled = base_def.enabled;
+    def.base_agent_id = None;
+    crate::agents::BaseAgent {
+        def,
+        system_prompt: expert.system_prompt.clone(),
+        body: expert.body.clone(),
+        communication: expert.communication.clone(),
+    }
+}
+
+fn merge_sorted_ids(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = base.iter().chain(extra.iter()).cloned().collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn merge_config(
+    base: &std::collections::HashMap<String, String>,
+    expert: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut merged = base.clone();
+    for (key, value) in expert {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged
 }
 
 /// 从 manifest 的 metadata 取字符串（兼容手写 TOML 裸字符串与转换器写入的 JSON 字符串）。
@@ -354,6 +504,8 @@ fn explicit_expert_lead(
 /// - lead 确定时，把同插件其余 enabled worker 追加进 lead 的 `allow_agents`。
 /// - `access_policy.allow_tools` 与 `tool_names` 均为空时套默认基线（lead / 成员两版）；
 ///   显式写了 `allowTools` 或 `toolNames` 则尊重，不覆盖；`deny_tools` 保留。
+///   该基线只是**兜底**：base agent 继承成功时（见 [`inherit_expert_bases`]）专家的
+///   工具策略会被 base 的 `access_policy` 覆盖。
 fn apply_expert_policy(
     loaded: &mut [crate::agents::BaseAgent],
     record: &PluginRecord,
@@ -1377,5 +1529,259 @@ source = "workbuddy-expert"
         assert_eq!(lead.as_deref(), Some("real"));
         assert!(session_agents.get("real").is_some());
         assert_eq!(session_agents.list().len(), 1, "只应加载 real.md");
+    }
+
+    // ── 专家继承 base agent ────────────────────────────────────────────────
+
+    /// 注册了内置 base agent（general / coder / explore / computer）的注册表。
+    fn registry_with_builtins() -> AgentRegistry {
+        let agents = AgentRegistry::new();
+        crate::agents::register_builtin_agents(&agents);
+        agents
+    }
+
+    const INHERIT_ARTIST_MD: &str = "---\nid: artist\nname: 三维造物师\ndescription: 3D 专家\nrole: worker\nbaseAgent: computer\ndefaultSkillIds:\n  - artist-kb\nui:\n  composerLabel: 三维造物师\n  avatar: avatars/expert.png\nallowAgents:\n  - helper\n---\n\nEXPERT_BODY\n";
+    const INHERIT_HELPER_MD: &str = "---\nid: helper\nname: helper\ndescription: 助手\nrole: worker\n---\n\nHELPER_BODY\n";
+
+    #[test]
+    fn expert_inherits_base_agent_and_session_lead_is_base_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.base-inherit";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("artist.md", INHERIT_ARTIST_MD), ("helper.md", INHERIT_HELPER_MD)],
+            Some("{\"agent\":\"artist\"}"),
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = registry_with_builtins();
+        let base_computer_agent = session_agents.get("computer").expect("builtin computer");
+        let base_computer = base_computer_agent.def();
+        let base_body = base_computer_agent.raw_body();
+        let base_comm = base_computer_agent.raw_communication();
+
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("computer"), "会话 lead 应为 base id");
+
+        // overlay：base id 下是「base + 专家层」lead 视图。
+        let lead_view = session_agents.get("computer").expect("lead view under base id");
+        let lead_def = lead_view.def();
+        assert_eq!(lead_def.id, "computer");
+        assert_eq!(lead_def.name, "三维造物师");
+        assert_eq!(lead_def.description, "3D 专家");
+        assert_eq!(lead_def.profile, crate::agents::AgentProfile::Computer);
+        assert_eq!(lead_def.builtin, base_computer.builtin);
+        assert_eq!(lead_def.plugin_id.as_deref(), Some(plugin_id));
+        assert!(lead_def.base_agent_id.is_none());
+        assert_eq!(lead_def.ui.composer_label.as_deref(), Some("三维造物师"));
+        assert_eq!(lead_def.ui.avatar.as_deref(), Some("avatars/expert.png"));
+        assert_eq!(
+            lead_def.ui.show_computer_monitor_picker,
+            base_computer.ui.show_computer_monitor_picker,
+            "未显式设置的 UI 字段沿用 base"
+        );
+        assert_eq!(lead_def.access_policy.allow_tools, base_computer.access_policy.allow_tools);
+        assert_eq!(lead_def.tool_names, base_computer.tool_names);
+        assert_eq!(lead_def.skills_policy, base_computer.skills_policy);
+        let mut expected_skills = base_computer.default_skill_ids.clone();
+        expected_skills.push("artist-kb".to_string());
+        expected_skills.sort();
+        expected_skills.dedup();
+        assert_eq!(lead_def.default_skill_ids, expected_skills);
+        let mut expected_allow = base_computer.allow_agents.clone();
+        expected_allow.push("helper".to_string());
+        expected_allow.sort();
+        expected_allow.dedup();
+        assert_eq!(lead_def.allow_agents, expected_allow);
+
+        // 提示词顺序：专家正文 → 桥接段 → base 正文 → 公共规则 → base communication。
+        let prompt = lead_view.system_prompt();
+        let pos = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in prompt"))
+        };
+        let public_head = crate::agents::communication_public_md()
+            .lines()
+            .next()
+            .unwrap()
+            .trim();
+        assert!(prompt.contains(base_body.trim()));
+        assert!(prompt.contains(base_comm.trim()));
+        assert!(pos("EXPERT_BODY") < pos("Inherited base agent: `computer`"));
+        assert!(pos("Inherited base agent: `computer`") < pos(base_body.trim()));
+        assert!(pos(base_body.trim()) < pos(public_head));
+        assert!(pos(public_head) < pos(base_comm.trim()));
+        assert!(prompt.ends_with(base_comm.trim()), "无专家 communication 时以 base comm 结尾");
+
+        // 专家自身 def 仍以专家 id 注册，并带上继承结果。
+        let expert_def = session_agents.get("artist").expect("expert def").def();
+        assert_eq!(expert_def.base_agent_id.as_deref(), Some("computer"));
+        assert_eq!(expert_def.profile, crate::agents::AgentProfile::Computer);
+        assert!(!expert_def.builtin);
+        assert_eq!(expert_def.plugin_id.as_deref(), Some(plugin_id));
+        assert_eq!(expert_def.access_policy.allow_tools, base_computer.access_policy.allow_tools);
+        assert_eq!(expert_def.name, "三维造物师");
+        // 成员（未声明 baseAgent）默认继承 general。
+        let member_def = session_agents.get("helper").expect("member def").def();
+        assert_eq!(member_def.base_agent_id.as_deref(), Some("general"));
+        assert_eq!(member_def.profile, crate::agents::AgentProfile::General);
+    }
+
+    #[test]
+    fn expert_global_activation_keeps_builtin_base_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.base-inherit-global";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("artist.md", INHERIT_ARTIST_MD)],
+            None,
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let (tools, skills, agents, extensions, hook_registry) = build_registries();
+        crate::agents::register_builtin_agents(&agents);
+        let base_computer = agents.get("computer").unwrap().def();
+        activate_plugin(
+            &tools,
+            &skills,
+            &agents,
+            &extensions,
+            &hook_registry,
+            &record,
+            &env_handle,
+        )
+        .unwrap();
+
+        // 全局激活绝不写 base id：内置 computer 原样保留。
+        let computer = agents.get("computer").expect("builtin computer");
+        assert_eq!(computer.def().name, base_computer.name);
+        assert_eq!(computer.def().builtin, base_computer.builtin);
+        assert!(computer.def().base_agent_id.is_none());
+        assert_eq!(computer.def().plugin_id, None);
+        assert!(!computer.system_prompt().contains("EXPERT_BODY"));
+
+        // 专家 def 自身带 base_agent_id 且 profile 已继承。
+        let expert = agents.get("artist").expect("expert def").def();
+        assert_eq!(expert.base_agent_id.as_deref(), Some("computer"));
+        assert_eq!(expert.profile, crate::agents::AgentProfile::Computer);
+        assert_eq!(expert.ui.composer_label.as_deref(), Some("三维造物师"));
+        assert_eq!(expert.plugin_id.as_deref(), Some(plugin_id));
+    }
+
+    #[test]
+    fn expert_missing_or_disabled_base_falls_back_to_old_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.base-missing";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[("artist.md", INHERIT_ARTIST_MD)],
+            None,
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        // base 不存在（空注册表）→ 不继承，lead 仍是专家 id，仍套专家 lead 基线。
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("artist"));
+        let def = session_agents.get("artist").unwrap().def();
+        assert_eq!(def.base_agent_id.as_deref(), Some("computer"), "声明值保留");
+        assert_eq!(
+            def.profile,
+            crate::agents::AgentProfile::Custom("external".into())
+        );
+        assert!(def.access_policy.allow_tools.contains(&"run_subagent".to_string()));
+        assert!(session_agents.get("computer").is_none(), "不注册 base id");
+        assert!(!session_agents
+            .get("artist")
+            .unwrap()
+            .system_prompt()
+            .contains("Inherited base agent"));
+
+        // base 被禁用 → 同样回退旧行为。
+        let session_skills = SkillRegistry::new();
+        let session_agents = registry_with_builtins();
+        let mut disabled = session_agents.get("computer").unwrap().def();
+        disabled.enabled = false;
+        let disabled_body = session_agents.get("computer").unwrap().raw_body();
+        let disabled_comm = session_agents.get("computer").unwrap().raw_communication();
+        session_agents.register(crate::agents::BaseAgent {
+            def: disabled,
+            system_prompt: String::new(),
+            body: disabled_body,
+            communication: disabled_comm,
+        });
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("artist"), "base 禁用 → 回退专家 id");
+        let def = session_agents.get("artist").unwrap().def();
+        assert_eq!(
+            def.profile,
+            crate::agents::AgentProfile::Custom("external".into())
+        );
+    }
+
+    #[test]
+    fn expert_unknown_base_agent_falls_back_to_general() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session");
+        let env_handle = session.environment();
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_id = "com.example.base-unknown";
+        let dir = write_single_file_expert_plugin(
+            &base.join("plugins"),
+            plugin_id,
+            &[(
+                "solo.md",
+                "---\nid: solo\nname: 单人专家\ndescription: 描述\nrole: worker\nbaseAgent: explore\n---\n\nSOLO_BODY\n",
+            )],
+            None,
+        );
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let record = scan_expert_record(&reg, &dir, plugin_id);
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = registry_with_builtins();
+        let lead = activate_plugin_catalog(&session_skills, &session_agents, &record, &env_handle)
+            .unwrap();
+        assert_eq!(lead.as_deref(), Some("general"), "非法 baseAgent 回落 general");
+        let lead_def = session_agents.get("general").unwrap().def();
+        assert_eq!(lead_def.name, "单人专家");
+        assert_eq!(lead_def.profile, crate::agents::AgentProfile::General);
+        assert_eq!(
+            session_agents.get("solo").unwrap().def().base_agent_id.as_deref(),
+            Some("general")
+        );
     }
 }

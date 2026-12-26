@@ -9,6 +9,7 @@ import { useWorkspacePanelStore } from '../../stores/workspacePanel'
 import { isTauriRuntime } from '../../lib/runtime'
 import { createProject } from '../../lib/api'
 import { applyProjectCreationResult, projectNameFromWorkspaceRoot } from '../../lib/projectCreation'
+import { clearConversationSummonExpert } from '../../lib/sessionSummonsSync'
 import WindowDragRegion from '../layout/WindowDragRegion.vue'
 import SkillDirectoryPicker from '../skills/SkillDirectoryPicker.vue'
 import WorkspaceChooserDialog from '../workspace/WorkspaceChooserDialog.vue'
@@ -198,6 +199,8 @@ async function onSkillDirectorySelect(dir: { name: string; path: string }) {
   // 技能目录项目默认使用 coder agent（技能脚本/代码工程类任务）
   if (ok && !projectLocked.value) {
     chat.setConversationAgent('coder')
+    // 手动切换执行智能体：清掉会话的专家召唤（保留技能 chip）；失败只 warn，不影响切 agent。
+    await clearConversationSummonExpert(chat.current?.id)
   }
 }
 

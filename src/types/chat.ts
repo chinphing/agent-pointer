@@ -224,6 +224,8 @@ export interface AgentDef {
   source?: string
   /** 插件提供的 agent 归属插件 id（专家插件自带 agent，不进执行智能体选择器）。 */
   pluginId?: string | null
+  /** 专家 agent 继承的基础 agent id（general / coder / computer）；基础 agent 无此字段。 */
+  baseAgentId?: string
   resourceFiles: string[]
   ui?: AgentUiConfig
 }

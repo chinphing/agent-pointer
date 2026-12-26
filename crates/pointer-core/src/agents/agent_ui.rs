@@ -96,6 +96,45 @@ pub struct AgentUiConfig {
     pub avatar: Option<String>,
 }
 
+impl AgentUiConfig {
+    /// Layer `overlay` on top of `self`: every field `overlay` sets explicitly
+    /// (`Some`, non-blank for strings) wins; the rest keeps `self`'s value.
+    ///
+    /// Used when an expert inherits its base agent's UI defaults.
+    pub fn merge_over(&self, overlay: &AgentUiConfig) -> AgentUiConfig {
+        fn pick_text(base: &Option<String>, overlay: &Option<String>) -> Option<String> {
+            overlay
+                .as_ref()
+                .filter(|text| !text.trim().is_empty())
+                .or(base.as_ref())
+                .cloned()
+        }
+        AgentUiConfig {
+            show_in_composer: overlay.show_in_composer.or(self.show_in_composer),
+            show_agent_label: overlay.show_agent_label.or(self.show_agent_label),
+            show_sidecar_tool_calls: overlay
+                .show_sidecar_tool_calls
+                .or(self.show_sidecar_tool_calls),
+            show_non_sidecar_tool_calls: overlay
+                .show_non_sidecar_tool_calls
+                .or(self.show_non_sidecar_tool_calls),
+            show_reasoning: overlay.show_reasoning.or(self.show_reasoning),
+            show_sub_agent_trace: overlay.show_sub_agent_trace.or(self.show_sub_agent_trace),
+            show_tool_calls: overlay.show_tool_calls.or(self.show_tool_calls),
+            show_tool_call_results: overlay.show_tool_call_results.or(self.show_tool_call_results),
+            hide_tool_names: overlay.hide_tool_names.clone().or(self.hide_tool_names.clone()),
+            show_workspace_picker: overlay.show_workspace_picker.or(self.show_workspace_picker),
+            show_computer_monitor_picker: overlay
+                .show_computer_monitor_picker
+                .or(self.show_computer_monitor_picker),
+            show_task_board_panel: overlay.show_task_board_panel.or(self.show_task_board_panel),
+            user_selectable: overlay.user_selectable.or(self.user_selectable),
+            composer_label: pick_text(&self.composer_label, &overlay.composer_label),
+            avatar: pick_text(&self.avatar, &overlay.avatar),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedAgentUi {
     pub show_in_composer: bool,
@@ -268,6 +307,7 @@ mod tests {
             config: Default::default(),
             ui: AgentUiConfig::default(),
             plugin_id: None,
+            base_agent_id: None,
         }
     }
 

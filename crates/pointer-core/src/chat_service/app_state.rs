@@ -759,8 +759,16 @@ impl SessionSummons {
 pub struct TurnSummons {
     pub skills: Arc<SkillRegistry>,
     pub agents: Arc<crate::agents::AgentRegistry>,
-    /// 专家插件只有一个可用 worker agent 时，本回合 lead 用它（覆盖 request/global lead）。
+    /// 本回合 lead 的 agent id（覆盖 request / 全局 lead）。
+    ///
+    /// 召唤专家且 base 继承成功时是 **base agent id**（如 `general` / `computer`）：
+    /// 本回合 `agents` 注册表里该 id 下是「base + 专家层」合成的 lead 视图；
+    /// base 不可用（回退旧行为）时是专家自己的 agent id；未召唤 → `None`。
     pub lead_agent_id: Option<String>,
+    /// 被召唤的专家插件 id（未召唤 / 插件不存在 → `None`）。
+    pub expert_id: Option<String>,
+    /// 被召唤专家的展示名（lead 专家 agent 的 `name`，缺省回退插件名；未召唤 → `None`）。
+    pub expert_name: Option<String>,
     /// 写入本回合 lead 的 `On` 开关的技能（仅专家插件自带技能，进技能索引）。
     pub skill_ids: Vec<String>,
     /// 用户本回合显式引用的技能（chip / `/技能`），只注入正文 + 启用工具，不进技能索引。
@@ -1225,7 +1233,9 @@ impl AppState {
     /// - 没有召唤专家 → 原样返回基表，并清掉该会话的 skill / agent overlay；
     /// - 命中专家插件 → fork 基表后只加载该插件的 skills / agents（不改全局注册表、
     ///   不改插件启用状态），并把该快照登记为会话 overlay 供 `skill_read` / 子代理读取。
-    /// - lead 由专家插件的显式 lead 解析结果决定（见 `activation::apply_expert_policy`）。
+    /// - lead = 专家继承的 base agent id（`general` / `coder` / `computer`；该 id 下是
+    ///   「base + 专家层」合成的 lead 视图）；base 不可用时回退为专家自己的 lead id。
+    /// - `expert_id` / `expert_name` 记录被召唤的专家（插件 id / 展示名），未召唤为 `None`。
     /// - 召唤时确保该插件的 sidecar / MCP 工具已注册可用（即使插件未全局启用）。
     /// - 注入技能 = 插件技能 + 本回合引用的 `skill_ids`（取出即清，下一轮恢复默认）。
     pub fn apply_session_summons(
@@ -1245,6 +1255,8 @@ impl AppState {
                 skills,
                 agents,
                 lead_agent_id: None,
+                expert_id: None,
+                expert_name: None,
                 skill_ids: Vec::new(),
                 explicit_skill_ids: turn_skill_ids.clone(),
             }
@@ -1286,10 +1298,21 @@ impl AppState {
             .set_conversation_overlay(conversation_id, agents.clone());
         // 召唤即加载该插件的 sidecar / MCP 工具（插件未全局启用时也可用）。
         self.ensure_summon_plugin_runtime(&record, env, session_user_id);
+        let expert_name = lead_agent_id
+            .as_deref()
+            .and_then(|lead_id| agents.get(lead_id))
+            .map(|lead| lead.def().name)
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                let name = record.manifest.plugin.name.trim();
+                (!name.is_empty()).then(|| name.to_string())
+            });
         TurnSummons {
             skills,
             agents,
             lead_agent_id,
+            expert_id: Some(expert_id),
+            expert_name,
             skill_ids,
             explicit_skill_ids: turn_skill_ids,
         }
@@ -5307,11 +5330,33 @@ mod active_main_task_board_tests {
             &env,
         );
 
-        assert_eq!(applied.lead_agent_id.as_deref(), Some("demo-agent"));
+        // 专家默认继承 general：lead 是 base id，其下是「base + 专家层」lead 视图。
+        assert_eq!(applied.lead_agent_id.as_deref(), Some("general"));
+        assert_eq!(applied.expert_id.as_deref(), Some(plugin_id));
+        assert_eq!(applied.expert_name.as_deref(), Some("Demo Agent"));
         let expert_skill = applied.skills.get("demo-skill").expect("expert skill loaded");
         assert_eq!(expert_skill.plugin_id.as_deref(), Some(plugin_id));
+        // 专家自身 def 仍以专家 id 注册，并记录它继承的 base。
         let expert_agent = applied.agents.get("demo-agent").expect("expert agent loaded");
         assert_eq!(expert_agent.def().plugin_id.as_deref(), Some(plugin_id));
+        assert_eq!(expert_agent.def().base_agent_id.as_deref(), Some("general"));
+        // lead 视图（id = base id）带专家名 / 插件 / 继承提示词；基表里的内置 base 未被改。
+        let lead_view = applied.agents.get("general").expect("lead view under base id");
+        let lead_def = lead_view.def();
+        assert_eq!(lead_def.name, "Demo Agent");
+        assert_eq!(lead_def.profile, crate::agents::AgentProfile::General);
+        assert_eq!(lead_def.plugin_id.as_deref(), Some(plugin_id));
+        assert!(lead_def.base_agent_id.is_none());
+        assert_eq!(
+            lead_def.ui.composer_label.as_deref(),
+            Some("Demo Agent"),
+            "lead 视图 composerLabel 应为专家名"
+        );
+        assert!(lead_view.system_prompt().contains("You are a demo agent."));
+        let builtin_general = base_agents.get("general").expect("builtin general");
+        assert_eq!(builtin_general.def().name, "general-assistant");
+        assert!(builtin_general.def().base_agent_id.is_none());
+        assert!(!builtin_general.system_prompt().contains("You are a demo agent."));
         assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
         // 用户显式引用的技能只进 explicit_skill_ids（注入正文 + 启用工具），不进技能索引开关。
         assert!(
@@ -5342,7 +5387,7 @@ mod active_main_task_board_tests {
             .get("demo-skill")
             .is_none());
 
-        // build_plan：专家 agent 作为本回合 lead，召唤技能进入 resolved_skill_ids。
+        // build_plan：base lead 视图作为本回合 lead，召唤技能进入 resolved_skill_ids。
         let mut agent_skill_state = crate::models::AgentSkillState::new();
         applied.apply_skill_toggles(&mut agent_skill_state, applied.lead_agent_id.as_deref());
         let plan = crate::agents::AgentOrchestrator::build_plan(
@@ -5355,7 +5400,9 @@ mod active_main_task_board_tests {
             applied.lead_agent_id.as_deref(),
             crate::models::ComputerDelegation::Confirm,
         );
-        assert_eq!(plan.lead_agent_id, "demo-agent");
+        assert_eq!(plan.lead_agent_id, "general");
+        assert_eq!(plan.lead_agent_name, "Demo Agent");
+        assert_eq!(plan.active_def.name, "Demo Agent");
         assert!(
             plan.resolved_skill_ids.contains(&"demo-skill".to_string()),
             "resolved={:?}",
@@ -5384,6 +5431,8 @@ mod active_main_task_board_tests {
             &env,
         );
         assert!(applied.lead_agent_id.is_none());
+        assert!(applied.expert_id.is_none());
+        assert!(applied.expert_name.is_none());
         assert!(applied.skills.get("demo-skill").is_none());
         assert!(state
             .skill_store

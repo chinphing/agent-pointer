@@ -34,6 +34,10 @@ pub use store::AgentRegistryStore;
 pub const DEFAULT_AGENT_ID: &str = "general";
 /// Default worker used as the lead when `leadAgentId` is unset.
 pub const DEFAULT_LEAD_AGENT_ID: &str = "general";
+/// Base agents an expert (`baseAgent` frontmatter) may inherit from.
+///
+/// `explore` is a read-only sub-agent and can never be a lead, so it is not allowed.
+pub const ALLOWED_BASE_AGENT_IDS: &[&str] = &["general", "coder", "computer"];
 const AGENTS_DIR: &str = "agents";
 const AGENT_MANIFEST: &str = "AGENT.md";
 const AGENT_COMMUNICATION: &str = "COMMUNICATION.md";
@@ -141,6 +145,24 @@ pub(crate) fn join_agent_prompt_sections(sections: &[&str]) -> String {
         }
     }
     parts.join("\n\n---\n\n")
+}
+
+/// Resolve an expert's declared `baseAgent` to the base agent id it inherits.
+///
+/// Missing / blank → [`DEFAULT_AGENT_ID`]; a value outside
+/// [`ALLOWED_BASE_AGENT_IDS`] warns and falls back to [`DEFAULT_AGENT_ID`].
+pub fn resolve_expert_base_agent_id(declared: Option<&str>) -> String {
+    let Some(raw) = declared.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_AGENT_ID.to_string();
+    };
+    if ALLOWED_BASE_AGENT_IDS.contains(&raw) {
+        raw.to_string()
+    } else {
+        log::warn!(
+            "agent baseAgent `{raw}` is not one of {ALLOWED_BASE_AGENT_IDS:?}; falling back to `{DEFAULT_AGENT_ID}`"
+        );
+        DEFAULT_AGENT_ID.to_string()
+    }
 }
 
 struct BuiltinAgentBundle {
@@ -427,6 +449,14 @@ pub struct AgentDef {
     /// Plugin provenance: set when the agent is provided by a plugin (P1).
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "pluginId")]
     pub plugin_id: Option<String>,
+    /// Base agent an expert inherits from (set at activation; `None` for base agents
+    /// and for experts whose base could not be resolved).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "baseAgentId"
+    )]
+    pub base_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -484,6 +514,11 @@ pub struct AgentRunResult {
 pub struct BaseAgent {
     pub def: AgentDef,
     pub system_prompt: String,
+    /// Raw `AGENT.md` body (before public/communication composition).
+    /// Kept so an expert can inherit its base agent's prompt at activation.
+    pub body: String,
+    /// Raw per-agent `COMMUNICATION.md` (before shared rules are prepended).
+    pub communication: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,6 +546,9 @@ struct AgentManifest {
     config: HashMap<String, String>,
     #[serde(default)]
     ui: AgentUiConfig,
+    /// Base agent this agent inherits from (`general` / `coder` / `computer`).
+    #[serde(default, rename = "baseAgent")]
+    base_agent: Option<String>,
     #[serde(skip)]
     body: String,
 }
@@ -518,6 +556,16 @@ struct AgentManifest {
 pub trait AgentExecutor: Send + Sync {
     fn def(&self) -> AgentDef;
     fn system_prompt(&self) -> String;
+
+    /// Raw `AGENT.md` body before composition; empty for non-[`BaseAgent`] executors.
+    fn raw_body(&self) -> String {
+        String::new()
+    }
+
+    /// Raw per-agent `COMMUNICATION.md` before composition; empty for non-[`BaseAgent`] executors.
+    fn raw_communication(&self) -> String {
+        String::new()
+    }
 
     fn profile(&self) -> AgentProfile {
         self.def().profile
@@ -535,6 +583,14 @@ impl AgentExecutor for BaseAgent {
 
     fn system_prompt(&self) -> String {
         self.system_prompt.clone()
+    }
+
+    fn raw_body(&self) -> String {
+        self.body.clone()
+    }
+
+    fn raw_communication(&self) -> String {
+        self.communication.clone()
     }
 }
 
@@ -937,6 +993,7 @@ fn default_agent_def() -> AgentDef {
         config: HashMap::new(),
         ui: AgentUiConfig::default(),
         plugin_id: None,
+        base_agent_id: None,
     })
 }
 
@@ -1120,6 +1177,32 @@ fn compose_system_prompt(body: &str, public: &str, communication: &str) -> Strin
     parts.join("\n\n---\n\n")
 }
 
+/// Bridge slice for an expert that inherits a base agent (`{{base_id}}` / `{{base_name}}`).
+const INHERITED_BASE_BRIDGE: &str = include_str!("inherited_base_bridge.md");
+
+/// Prompt pieces of an expert that inherits a base agent: `(body, communication, system_prompt)`.
+///
+/// Order: expert body → bridge → base body → [`communication_public_md`] → base
+/// communication → expert communication (empty slices skipped, joined with
+/// `\n\n---\n\n`). The returned `body` / `communication` are the merged slices to
+/// store back on [`BaseAgent`].
+pub(crate) fn inherited_base_prompt_parts(
+    expert_body: &str,
+    base_id: &str,
+    base_name: &str,
+    base_body: &str,
+    base_communication: &str,
+    expert_communication: &str,
+) -> (String, String, String) {
+    let bridge = INHERITED_BASE_BRIDGE
+        .replace("{{base_id}}", base_id)
+        .replace("{{base_name}}", base_name);
+    let body = join_agent_prompt_sections(&[expert_body, &bridge, base_body]);
+    let communication = join_agent_prompt_sections(&[base_communication, expert_communication]);
+    let system_prompt = compose_system_prompt(&body, communication_public_md(), &communication);
+    (body, communication, system_prompt)
+}
+
 fn manifest_to_agent(
     env: &dyn crate::env::Environment,
     manifest: AgentManifest,
@@ -1160,6 +1243,10 @@ fn manifest_to_agent(
         config: manifest.config,
         ui: manifest.ui,
         plugin_id: None,
+        base_agent_id: manifest
+            .base_agent
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty()),
     };
 
     Ok(BaseAgent {
@@ -1168,6 +1255,8 @@ fn manifest_to_agent(
             communication_public_md(),
             communication,
         ),
+        body: manifest.body,
+        communication: communication.to_string(),
         def,
     })
 }
@@ -1410,8 +1499,11 @@ fn is_kebab_case(value: &str) -> bool {
 }
 
 fn static_agent(def: AgentDef) -> Arc<dyn AgentExecutor> {
+    let prompt = format!("You are {}. {}", def.name, def.description);
     Arc::new(BaseAgent {
-        system_prompt: format!("You are {}. {}", def.name, def.description),
+        system_prompt: prompt.clone(),
+        body: prompt,
+        communication: String::new(),
         def,
     })
 }
@@ -2052,6 +2144,110 @@ mod builtin_agent_tests {
         let manifest = parse_agent_md_with_id(raw, None).unwrap();
         assert_eq!(manifest.name, "solo");
         assert_eq!(manifest.description, "solo");
+    }
+
+    #[test]
+    fn base_agent_frontmatter_parses_into_manifest_and_def() {
+        let raw = "---\nid: solo\nname: 专家\ndescription: 描述\nrole: worker\nbaseAgent: computer\n---\n\nYou are solo.\n";
+        let manifest = parse_agent_md(raw).unwrap();
+        assert_eq!(manifest.base_agent.as_deref(), Some("computer"));
+        let agent =
+            manifest_to_agent(crate::env::process_io().as_ref(), manifest, None, "").unwrap();
+        assert_eq!(agent.def.base_agent_id.as_deref(), Some("computer"));
+        // 前端读 `baseAgentId`。
+        let json = serde_json::to_value(&agent.def).unwrap();
+        assert_eq!(json.get("baseAgentId").and_then(|v| v.as_str()), Some("computer"));
+
+        // 未声明 / 空白 → None（激活时按缺省 general 解析）。
+        let raw = "---\nid: solo\nname: 专家\ndescription: 描述\n---\n\nYou are solo.\n";
+        assert!(parse_agent_md(raw).unwrap().base_agent.is_none());
+        let raw = "---\nid: solo\nname: 专家\ndescription: 描述\nbaseAgent: \"  \"\n---\n\nYou are solo.\n";
+        let manifest = parse_agent_md(raw).unwrap();
+        let agent =
+            manifest_to_agent(crate::env::process_io().as_ref(), manifest, None, "").unwrap();
+        assert!(agent.def.base_agent_id.is_none());
+        let json = serde_json::to_value(&agent.def).unwrap();
+        assert!(
+            json.get("baseAgentId").is_none(),
+            "None 不应序列化 baseAgentId: {json}"
+        );
+    }
+
+    #[test]
+    fn resolve_expert_base_agent_id_defaults_and_rejects_unknown() {
+        assert_eq!(resolve_expert_base_agent_id(None), "general");
+        assert_eq!(resolve_expert_base_agent_id(Some("   ")), "general");
+        assert_eq!(resolve_expert_base_agent_id(Some("computer")), "computer");
+        assert_eq!(resolve_expert_base_agent_id(Some(" coder ")), "coder");
+        // explore 是只读子代理，不能作为 lead base。
+        assert_eq!(resolve_expert_base_agent_id(Some("explore")), "general");
+        assert_eq!(resolve_expert_base_agent_id(Some("ghost")), "general");
+    }
+
+    #[test]
+    fn base_agent_keeps_raw_body_and_communication() {
+        let raw = "---\nid: general\nname: general-assistant\ndescription: d\nrole: worker\nenabled: true\n---\n\nBODY_SENTINEL\n";
+        let agent = load_builtin_agent("general", raw, "COMM_SENTINEL").unwrap();
+        assert_eq!(agent.body, "BODY_SENTINEL");
+        assert_eq!(agent.communication, "COMM_SENTINEL");
+        // system_prompt 语义不变：body → public → communication。
+        assert_eq!(
+            agent.system_prompt,
+            compose_system_prompt("BODY_SENTINEL", communication_public_md(), "COMM_SENTINEL")
+        );
+        // 内置 computer：communication 保留注册时传入的段（不含 OS 段）。
+        let computer = load_builtin_agent(
+            "computer",
+            include_str!("computer/AGENT.md"),
+            &builtin_computer_communication(),
+        )
+        .unwrap();
+        assert!(!computer.body.trim().is_empty());
+        assert_eq!(computer.communication, builtin_computer_communication());
+    }
+
+    #[test]
+    fn inherited_prompt_orders_expert_bridge_base_public_communication() {
+        let (body, communication, prompt) = inherited_base_prompt_parts(
+            "EXPERT_BODY",
+            "computer",
+            "computer-use",
+            "BASE_BODY",
+            "BASE_COMM",
+            "EXPERT_COMM",
+        );
+        assert!(body.starts_with("EXPERT_BODY\n\n---\n\n"), "body={body}");
+        assert!(body.ends_with("BASE_BODY"), "body={body}");
+        assert!(
+            body.contains("`computer`") && body.contains("computer-use"),
+            "桥接段应带 base id / name: {body}"
+        );
+        assert_eq!(communication, "BASE_COMM\n\n---\n\nEXPERT_COMM");
+        assert_eq!(
+            prompt,
+            compose_system_prompt(&body, communication_public_md(), &communication)
+        );
+        let pos = |marker: &str| {
+            prompt
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing `{marker}` in prompt"))
+        };
+        let public_head = communication_public_md().lines().next().unwrap().trim();
+        assert!(pos("EXPERT_BODY") < pos("BASE_BODY"));
+        assert!(pos("BASE_BODY") < pos(public_head));
+        assert!(pos(public_head) < pos("BASE_COMM"));
+        assert!(pos("BASE_COMM") < pos("EXPERT_COMM"));
+
+        // 专家 communication 为空时不多出空段。
+        let (_, comm_only_base, _) = inherited_base_prompt_parts(
+            "EXPERT_BODY",
+            "general",
+            "general-assistant",
+            "BASE_BODY",
+            "BASE_COMM",
+            "   ",
+        );
+        assert_eq!(comm_only_base, "BASE_COMM");
     }
 
     #[test]

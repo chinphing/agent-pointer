@@ -586,7 +586,8 @@ async fn run_chat_turn(
         settings.workspace_root = shown_workspace_real.trim().to_string();
     }
     let tool_approval_mode = settings.tool_approval_mode.clone();
-    // 会话召唤的专家 lead 覆盖 request / 全局 lead。
+    // 会话召唤的 lead 覆盖 request / 全局 lead：召唤专家时是 base agent id（如
+    // `general`），该 id 下是「base + 专家层」合成的 lead 视图（见 activation）。
     let lead_worker_id: Option<String> = turn_summons.lead_agent_id.clone().or_else(|| {
         request_lead_agent_id
             .map(str::trim)

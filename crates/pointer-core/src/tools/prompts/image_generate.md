@@ -44,7 +44,7 @@ Change provider/model in the app's image-generation settings, not in tool args.
 
 ## Output
 
-Returns `MEDIA:<local-path>` lines (one per generated image). This is a **normal** tool — the run continues after it, and the tool result alone is **not** delivered to the user. You must carry those `MEDIA:` lines into your **final reply** (one per line, at the end of the message) so the host attaches the images. You may generate several candidates, pick the best, and finish other work before replying.
+Returns a short confirmation line plus `MEDIA:data:attachments/...` lines (one per generated image, session-relative storage keys — keep them as-is, do not rewrite to absolute paths). This is a **normal** tool — the run continues after it, and the tool result alone is **not** delivered to the user. You must carry those `MEDIA:` lines into your **final reply** (one per line, at the end of the message) so the host attaches the images; keep the caption short (e.g. `图片已生成。`) and do not mention the model or provider. You may generate several candidates, pick the best, and finish other work before replying.
 
 ## Billing
 

@@ -48,7 +48,7 @@ Change provider/model in the app's video-generation settings, not in tool args.
 
 ## Output
 
-Returns `MEDIA:<local-path>` for the generated MP4. This is a **final-reply** tool — on success the host delivers the video automatically. Do **not** send a follow-up message repeating paths.
+Returns a short confirmation line (e.g. `视频已生成，可直接播放或下载。`) plus a `MEDIA:data:attachments/...` line for the generated MP4 (session-relative storage key — keep it as-is, do not rewrite to an absolute path). This is a **final-reply** tool — on success the host delivers the video automatically and the tool result is the user-facing message; keep it brief and do not mention the model or provider. Do **not** send a follow-up message repeating paths.
 
 Do **not** claim local `image` paths are unsupported.
 

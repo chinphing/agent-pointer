@@ -45,6 +45,8 @@ import PluginsPanel from './PluginsPanel.vue'
 import { usePluginsStore } from '../../../stores/plugins'
 
 const sfc = readFileSync('src/components/settings/panels/PluginsPanel.vue', 'utf8')
+/** 列表与推荐区共用的专家卡片模板：卡片级标记与按钮都在这里。 */
+const expertCardSfc = readFileSync('src/components/settings/panels/ExpertCard.vue', 'utf8')
 
 /** 取出某个标记之后、到下一个空行为止的一段，便于做局部断言。 */
 function around(marker: string, lines = 8): string {
@@ -73,8 +75,12 @@ describe('PluginsPanel 列表条件', () => {
   it('已下载与未下载专家共用同一套卡片网格', () => {
     expect(sfc).toContain('card.kind === \'installed\'')
     expect(sfc).toContain('card.kind === \'org\'')
-    expect(sfc).toContain(':data-plugin-card="card.kind === \'installed\' ? card.plugin.pluginId : undefined"')
-    expect(sfc).toContain(':data-org-plugin-card="card.kind === \'org\' ? card.org.slug : undefined"')
+    expect(expertCardSfc).toContain(':data-plugin-card="!recommended && view.card.kind === \'installed\' ? view.card.plugin.pluginId : undefined"')
+    expect(expertCardSfc).toContain(':data-org-plugin-card="!recommended && view.card.kind === \'org\' ? view.card.org.slug : undefined"')
+    // 推荐区与列表共用同一张卡片组件
+    expect(sfc).toContain('v-for="card in recommendedPool"')
+    expect(sfc).toContain('v-for="card in unifiedCards"')
+    expect(expertCardSfc).toContain(':data-recommended-plugin-card="recommended ? view.slug : undefined"')
   })
 })
 
@@ -135,7 +141,8 @@ describe('PluginsPanel 头像显示', () => {
     expect(sfc).toContain('orgPluginAvatarPath(slug)')
     expect(sfc).toContain('orgAvatars.value = { ...orgAvatars.value, [slug]: path }')
     expect(sfc).toContain('void resolveOrgAvatar(item.slug)')
-    expect(sfc).toContain(':src="orgAvatarFor(card.org)!"')
+    expect(sfc).toContain('orgAvatarFor(card.org)')
+    expect(expertCardSfc).toContain(':src="view.avatarSrc"')
     // 未下载专家不再固定首字占位，与已下载卡片一样用圆头像或 Sparkles。
     expect(sfc).not.toContain('<PanelGlyph :name="p.name" :seed="p.slug" size="md" />')
   })
@@ -198,23 +205,41 @@ describe('PluginsPanel 加载刷新与技能页同口径', () => {
 
 describe('PluginsPanel 企业专家只给召唤动作', () => {
   it('未下载专家卡片点击即召唤，自动下载安装，不再有单独导入按钮', () => {
-    expect(sfc).toContain('@click.stop="summonOrgExpert(card.org)"')
+    expect(expertCardSfc).toContain('@click.stop="emit(\'summon\')"')
+    expect(sfc).toContain('else void summonOrgExpert(card.org)')
     expect(sfc).toContain('pluginsStore.install(p.slug)')
-    expect(sfc).toContain("t('common.summon')")
+    expect(expertCardSfc).toContain("t('common.summon')")
     expect(sfc).not.toContain('installOrgPluginFromCatalog')
     expect(sfc).not.toContain("t('settings.plugins.import')\n")
   })
 
   it('加载中在按钮上反馈，卡片展示专家描述', () => {
-    expect(sfc).toContain("orgInstalling === card.org.slug ? t('common.loading') : t('common.summon')")
+    expect(expertCardSfc).toContain("view.busy ? t('common.loading') : t('common.summon')")
+    expect(expertCardSfc).toContain('{{ view.description }}')
     expect(sfc).toContain("card.org.description || t('settings.plugins.noDesc')")
+  })
+
+  it('召唤按钮禁用时不用 opacity 表达，避免覆盖 opacity-0 隐藏态', () => {
+    const summonButtonLines = expertCardSfc
+      .split('\n')
+      .filter(line => line.includes('opacity-0 pointer-events-none'))
+    expect(summonButtonLines).toHaveLength(2)
+    for (const line of summonButtonLines) {
+      expect(line).not.toContain('disabled:opacity-50')
+      expect(line).toContain('disabled:bg-primary/5 disabled:text-primary/40')
+      expect(line).toContain('disabled:cursor-not-allowed')
+    }
+    // 当前召唤中的卡片仍靠 view.busy 显示按钮与加载态
+    expect(expertCardSfc).toContain("view.busy ? 'opacity-100 pointer-events-auto' : ''")
   })
 
   it('未下载专家同样可点开详情，详情弹窗里也能直接召唤', () => {
     expect(sfc).toContain('openOrgDetail(card.org)')
     expect(sfc).toContain('v-if="detailOrg"')
     expect(sfc).toContain('summonOrgExpert(detailOrg)')
-    expect(sfc).toContain("card.kind === 'org' && openMenuId === orgMenuKey(card.org)")
+    // 菜单开关按卡片键计算（已安装用 pluginId，未下载用 org:<slug>；推荐区带分区前缀）
+    expect(sfc).toContain('menuOpen: openMenuId.value === cardMenuKey(card, scope)')
+    expect(sfc).toContain('const base = card.kind === \'installed\' ? card.plugin.pluginId : orgMenuKey(card.org)')
   })
 
   it('未下载专家详情优先用目录随附预览，旧目录才按需解析包内元数据', () => {
@@ -225,7 +250,7 @@ describe('PluginsPanel 企业专家只给召唤动作', () => {
     expect(sfc).toContain('detailOrgSkills.length')
     expect(sfc).toContain('detailOrgQuickPrompts.length')
     expect(sfc).toContain('summonOrgExpert(detailOrg, prompt)')
-    expect(sfc).toContain('orgCardTags(card.org).length')
+    expect(sfc).toContain('orgCardTags(card.org)')
   })
 })
 
@@ -333,6 +358,17 @@ function recommendedIds(host: HTMLElement): string[] {
   return [...host.querySelectorAll('[data-recommended-plugin-card]')].map(
     el => el.getAttribute('data-recommended-plugin-card') ?? ''
   )
+}
+
+/** 打开卡片的三个点菜单（置顶 / 取消置顶只在菜单内，卡片外层没有图钉）。 */
+async function openCardMenu(card: HTMLElement): Promise<HTMLElement> {
+  const trigger = card.querySelector('.plugin-card-menu-trigger') as HTMLButtonElement | null
+  expect(trigger, '找不到卡片菜单按钮').not.toBeNull()
+  ;(trigger as HTMLButtonElement).click()
+  await nextTick()
+  const menu = card.querySelector('.plugin-card-menu-panel') as HTMLElement | null
+  expect(menu, '菜单面板没打开').not.toBeNull()
+  return menu as HTMLElement
 }
 
 function chipIds(host: HTMLElement): string[] {
@@ -502,15 +538,17 @@ describe('PluginsPanel 分类溢出箭头', () => {
 })
 
 describe('PluginsPanel 置顶', () => {
-  it('点击图钉置顶：置顶项排最前、写入 localStorage，再点取消置顶', async () => {
+  it('卡片菜单里点置顶：置顶项排最前、写入 localStorage，再点取消置顶', async () => {
     const host = mountPanel()
     await settle()
     const target = 'workbuddy.game-planner'
     expect(listCardIds(host)[0]).not.toBe(target)
 
-    const pinButton = host.querySelector(
-      `[data-plugin-card="${target}"] [data-pin-button="${target}"]`
-    ) as HTMLButtonElement
+    // 外层没有图钉按钮，置顶项只在三个点菜单里
+    const card = host.querySelector(`[data-plugin-card="${target}"]`) as HTMLElement
+    expect(card.querySelector('[data-pin-button]')).toBeNull()
+    const menu = await openCardMenu(card)
+    const pinButton = menu.querySelector(`[data-pin-button="${target}"]`) as HTMLButtonElement
     expect(pinButton).not.toBeNull()
     pinButton.click()
     await nextTick()
@@ -522,9 +560,9 @@ describe('PluginsPanel 置顶', () => {
     expect(JSON.parse(localStorage.getItem('pointer.pinned.experts.v1') ?? '[]')).toContain(target)
 
     // 取消置顶
-    ;(
-      host.querySelector(`[data-plugin-card="${target}"] [data-pin-button="${target}"]`) as HTMLButtonElement
-    ).click()
+    const pinnedCard = host.querySelector(`[data-plugin-card="${target}"]`) as HTMLElement
+    const menuAgain = await openCardMenu(pinnedCard)
+    ;(menuAgain.querySelector(`[data-pin-button="${target}"]`) as HTMLButtonElement).click()
     await nextTick()
     expect(listCardIds(host)[0]).not.toBe(target)
     expect(JSON.parse(localStorage.getItem('pointer.pinned.experts.v1') ?? '[]')).not.toContain(target)
@@ -593,9 +631,12 @@ describe('PluginsPanel 推荐专家区', () => {
     await settle()
     const target = 'workbuddy.game-planner'
 
-    ;(
-      host.querySelector(`[data-recommended-plugin-card="${target}"] [data-pin-button]`) as HTMLButtonElement
-    ).click()
+    const card = host.querySelector(`[data-recommended-plugin-card="${target}"]`) as HTMLElement
+    expect(card.querySelector('[data-pin-button]')).toBeNull()
+    const menu = await openCardMenu(card)
+    // 推荐区展开菜单不会连带展开列表里同一位专家的卡片菜单
+    expect(host.querySelector(`[data-org-plugin-card="${target}"] .plugin-card-menu-panel`)).toBeNull()
+    ;(menu.querySelector('[data-pin-button]') as HTMLButtonElement).click()
     await nextTick()
     expect(listCardIds(host)[0]).toBe(target)
     expect(
@@ -673,54 +714,36 @@ describe('PluginsPanel 设计稿对齐', () => {
     expect(sfc).not.toContain('<Shuffle')
   })
 
-  it('推荐卡：橙色「推荐」徽标、分类行、两行描述、底部「查看 →」、右上角图钉；无召唤按钮与标签行', async () => {
+  it('推荐卡与列表卡一致：有召唤按钮与三个点菜单，无「推荐」徽标与「查看」，外层无图钉', async () => {
     const host = mountPanel()
     await settle()
 
     const card = host.querySelector('[data-recommended-plugin-card="workbuddy.ui-designer"]') as HTMLElement
     expect(card).toBeTruthy()
-    expect(card.textContent ?? '').toContain('推荐')
+    // 不再有「推荐」徽标，也没有无效的「查看 →」入口
+    expect(card.textContent ?? '').not.toContain('推荐')
+    expect(card.textContent ?? '').not.toContain('查看')
+    // 与列表卡一致：分类行 + 召唤 + 三个点菜单 + 两行描述 + 标签行
     expect(card.textContent ?? '').toContain('产品设计')
-    expect(card.textContent ?? '').toContain('查看')
+    expect(card.textContent ?? '').toContain('召唤')
+    expect(card.querySelector('.plugin-card-menu-trigger')).toBeTruthy()
     expect(card.querySelector('.line-clamp-2')).toBeTruthy()
-    // 推荐卡不再有 hover 召唤按钮，也没有标签行
-    expect(card.textContent ?? '').not.toContain('召唤')
-    expect(card.querySelectorAll('.bg-hover.rounded-md')).toHaveLength(0)
-    const pin = card.querySelector('[data-pin-button]') as HTMLElement
-    expect(pin.className).toContain('absolute')
-    expect(pin.className).toContain('right-3')
-    expect(pin.className).toContain('top-3')
-    // 横向结构：头像左侧 + 单一右侧文字块（含标题/分类/描述/查看）
-    expect(card.className).toContain('items-start')
-    const textBlock = card.querySelector('.min-w-0.flex-1') as HTMLElement
-    expect(textBlock).toBeTruthy()
-    expect(textBlock.querySelector('h4')).toBeTruthy()
-    expect(textBlock.textContent ?? '').toContain('产品设计')
-    expect(textBlock.querySelector('.line-clamp-2')).toBeTruthy()
-    expect(textBlock.textContent ?? '').toContain('查看')
-    // 颜色与设计稿一致：橙色徽标 + 灰色「查看 →」
-    const badge = [...textBlock.querySelectorAll('span')].find(
-      s => (s.textContent ?? '').trim() === '推荐'
-    ) as HTMLElement
-    expect(badge.className).toContain('bg-[#FFF4E5]')
-    expect(badge.className).toContain('text-[#B45309]')
-    const view = [...textBlock.querySelectorAll('button')].find(b =>
-      (b.textContent ?? '').includes('查看')
-    ) as HTMLElement
-    expect(view.className).toContain('text-[#6B6B76]')
-    expect(view.className).not.toContain('#1677FF')
+    expect(card.querySelectorAll('.bg-hover.rounded-md').length).toBeGreaterThan(0)
+    // 卡片外层没有图钉，置顶项只在三个点菜单里
+    expect(card.querySelector('[data-pin-button]')).toBeNull()
+    const menu = await openCardMenu(card)
+    expect(menu.querySelector('[data-pin-button]')).toBeTruthy()
+    // 推荐卡不占用列表选择器
+    expect(card.getAttribute('data-plugin-card')).toBeNull()
+    expect(card.getAttribute('data-org-plugin-card')).toBeNull()
   })
 
-  it('推荐卡点击「查看 →」打开详情', async () => {
+  it('推荐卡点击卡片打开详情', async () => {
     const host = mountPanel()
     await settle()
 
     const card = host.querySelector('[data-recommended-plugin-card="workbuddy.ui-designer"]') as HTMLElement
-    const view = [...card.querySelectorAll('button')].find(b =>
-      (b.textContent ?? '').includes('查看')
-    ) as HTMLButtonElement
-    expect(view).toBeTruthy()
-    view.click()
+    card.click()
     await settle()
     expect(document.body.querySelector('.fixed.inset-0')).not.toBeNull()
   })

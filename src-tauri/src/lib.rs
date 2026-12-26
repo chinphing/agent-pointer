@@ -590,6 +590,7 @@ pub fn run() {
             commands::list_skills,
             commands::list_available_org_skills,
             commands::org_skill_install_status,
+            commands::skill_detail_content,
             commands::skill_org_avatar,
             commands::refresh_org_catalog,
             commands::get_org_recommendations,

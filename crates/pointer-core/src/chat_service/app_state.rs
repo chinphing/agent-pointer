@@ -3555,6 +3555,39 @@ impl AppState {
         Ok(out)
     }
 
+    /// 设置页技能详情正文：读 `SKILL.md`（已安装走注册表，未安装 / 已停用走企业缓存）。
+    ///
+    /// 找不到（未安装且本地无缓存）返回空正文，不报错——由 UI 显示空态提示。
+    pub fn skill_detail_content_for_ui(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<crate::models::SkillDetailContent> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(crate::models::SkillDetailContent::default());
+        }
+        let (env, _user_env) = self.settings_user_env()?;
+        let uid = self.settings_scope_uid()?;
+        let reg = self.skills_for(&uid);
+        if let Some(canonical) = reg.resolve_id(key) {
+            if let Ok(raw) = reg.read_raw_instructions(env.as_ref(), &canonical) {
+                return Ok(crate::models::SkillDetailContent {
+                    body: raw.body,
+                    path: raw.path,
+                });
+            }
+        }
+        if let Some((body, path)) =
+            crate::skills::org_sync::read_cached_skill_instructions(key)
+        {
+            return Ok(crate::models::SkillDetailContent {
+                body,
+                path: Some(path.to_string_lossy().into_owned()),
+            });
+        }
+        Ok(crate::models::SkillDetailContent::default())
+    }
+
     /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
     ///
     /// 后台不再按周期轮询；应用启动与打开面板时各调一次即可让「可启用」
@@ -4320,7 +4353,7 @@ impl AppState {
                  terminal env not persisted"
             ),
         }
-        // 技能启用集合的差集：保存后按需下载 / 删除企业包。
+        // 技能启用集合的差集：保存后按需下载企业包（停用只改启用集合，不删本地包）。
         let enabled_before = crate::skills::org_sync::union_enabled_skill_ids(&existing);
         let enabled_after = crate::skills::org_sync::union_enabled_skill_ids(&to_user);
         self.save_user_settings_for(uid, &to_user)?;
@@ -4328,9 +4361,10 @@ impl AppState {
         Ok(self.effective_settings_view_for(uid))
     }
 
-    /// 技能启用集合变化后：按需下载 / 删除企业包（best-effort，不阻塞设置保存）。
+    /// 技能启用集合变化后：按需下载 / 刷新注册表（best-effort，不阻塞设置保存）。
     ///
-    /// 启用 → 从目录缓存取元数据、下载该包、物化到用户树；禁用 → 删包目录。
+    /// 启用 → 从目录缓存取元数据，缓存里已有该包就直接物化到用户树、不重新下载；
+    /// 禁用 → 只改启用集合，**不删本地包**（重新启用直接复用缓存）。
     /// 只有**目录缓存里有的包**才处理：随包系统技能与员工自建技能会被滤掉，
     /// 保存设置不会为它们起线程。
     fn schedule_org_skill_reconcile(
@@ -4339,7 +4373,7 @@ impl AppState {
         before: &HashSet<String>,
         after: &HashSet<String>,
     ) {
-        use crate::skills::org_sync::{disable_package, enable_package, PackageKind};
+        use crate::skills::org_sync::{enable_package, PackageKind};
 
         let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) else {
             return;
@@ -4375,20 +4409,18 @@ impl AppState {
                 }
             };
             runtime.block_on(async move {
-                let mut changed = false;
-                for key in &removed {
-                    match disable_package(PackageKind::Skill, key, &uid) {
-                        Ok(removed_dir) => changed |= removed_dir,
-                        Err(err) => log::warn!("org skills: disable {key} failed: {err:#}"),
-                    }
-                }
+                // 停用不删包：只要启用集合变了（含仅停用）就重扫注册表，让注入立即生效。
+                let mut changed = !removed.is_empty();
                 for key in &added {
                     match enable_package(auth.as_ref(), PackageKind::Skill, key, &uid).await {
                         Ok(report) => {
-                            changed |= !report.installed.is_empty();
+                            // 命中缓存（unchanged）也要重扫：包在、注册表里还没有它。
+                            changed |=
+                                !report.installed.is_empty() || !report.unchanged.is_empty();
                             log::info!(
-                                "org skills: enable {key} installed={} failed={:?}",
+                                "org skills: enable {key} installed={} unchanged={} failed={:?}",
                                 report.installed.len(),
+                                report.unchanged.len(),
                                 report.failed
                             );
                         }
@@ -4398,12 +4430,13 @@ impl AppState {
                 if !changed {
                     return;
                 }
-                // 包落盘 / 删掉后重扫注册表，让「启用即注入、禁用即不注入」立即生效。
+                // 包落盘 / 复用缓存后重扫注册表，让「启用即注入、禁用即不注入」立即生效。
+                // 这条线程没有回合身份，必须按 uid 显式重载（`reload_meta` 会读到空启用集合）。
                 match crate::env::SessionEnv::open_local(&uid, "org-skill-enable") {
                     Ok(session) => {
                         let env = session.environment();
                         let _guard = crate::env::EnvironmentGuard::enter(session);
-                        if let Err(err) = skills.reload_meta(Some(env.as_ref())) {
+                        if let Err(err) = skills.reload_meta_for(&uid, env.as_ref()) {
                             log::warn!("org skills: reload after enable failed: {err:#}");
                         }
                     }
@@ -6469,9 +6502,10 @@ mod active_main_task_board_tests {
         );
     }
 
-    /// 禁用平台技能 → 包目录被删：设置保存的启用集合差集驱动 `disable_package`。
+    /// 禁用平台技能 → 只改启用集合，**不删本地包**：注册表立即不再列出它，
+    /// 缓存里的包留着给再次启用直接复用（不重新下载）。
     #[test]
-    fn disabling_platform_skill_deletes_package() {
+    fn disabling_platform_skill_keeps_cached_package() {
         use crate::skills::org_sync::{Catalog, RemoteSkill};
 
         let _guard = isolate_app_data_dir();
@@ -6528,7 +6562,21 @@ mod active_main_task_board_tests {
             .save_user_settings_for(Some(uid), &seed)
             .expect("seed settings");
 
-        // 取消勾选：差集驱动后台删包。
+        // 启用态下注册表里应有这个技能（停用后要能被重扫去掉）。
+        let registry = state.skills_for(uid);
+        {
+            let session = crate::env::SessionEnv::open_local(uid, "org-disable-test")
+                .expect("session env");
+            let env = session.environment();
+            let _bound = crate::env::EnvironmentGuard::enter(session);
+            registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+        }
+        assert!(
+            registry.get("travel").is_some(),
+            "启用中的平台技能应进注册表"
+        );
+
+        // 取消勾选：差集驱动后台重扫注册表，但包不删。
         let mut cleared = seed.clone();
         cleared
             .agent_skill_state
@@ -6537,15 +6585,19 @@ mod active_main_task_board_tests {
             .update_user_settings_for_payload(Some(uid), cleared, None)
             .expect("save without the skill");
 
-        let mut gone = false;
+        let mut dropped = false;
         for _ in 0..150 {
-            if !pkg.exists() {
-                gone = true;
+            if registry.get("travel").is_none() {
+                dropped = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(gone, "禁用平台技能后包目录应被删除");
+        assert!(dropped, "禁用后注册表不应再列出该平台技能");
+        assert!(
+            pkg.join("SKILL.md").is_file(),
+            "禁用只改启用集合：缓存里的包必须保留（再次启用直接复用）"
+        );
     }
 
     /// 放进 `[auth] admins` 名单的测试账号（独占 uid，避免撞上并发测试）。
@@ -7850,6 +7902,85 @@ mod skills_ui_bind_tests {
         }
         assert!(!statuses[3].installed);
         assert!(statuses[3].skill.is_none());
+    }
+
+    /// 详情正文：已安装走注册表；未安装 / 已停用读企业缓存；都没有给空正文不报错。
+    #[test]
+    fn skill_detail_content_reads_registry_cache_and_missing() {
+        let _guard = isolate_app_data_dir();
+        let uid = "skill-detail-user";
+        let state = desktop_state(uid);
+        let cache = crate::skills::external::org_skills_cache_dir().expect("org cache");
+        let pkg = cache.join("travel");
+        std::fs::create_dir_all(&pkg).expect("pkg dir");
+        std::fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\n\n# 差旅正文\n\n读 `{baseDir}/ref.md`\n",
+        )
+        .expect("skill md");
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            r#"{"skills":[{"slug":"travel","name":"Travel 差旅","version":"1.0.0","hash":"h1","url":"/x"}]}"#,
+        )
+        .expect("write catalog");
+
+        // 未安装：读缓存包正文，`{baseDir}` 换成缓存包目录。
+        let cached = state
+            .skill_detail_content_for_ui("travel")
+            .expect("cached detail");
+        assert!(cached.body.contains("# 差旅正文"), "body={}", cached.body);
+        assert!(
+            cached.body.contains(&pkg.to_string_lossy().to_string()),
+            "baseDir 应替换成缓存包目录: {}",
+            cached.body
+        );
+        assert_eq!(
+            cached.path.as_deref(),
+            Some(pkg.join("SKILL.md").to_string_lossy().as_ref())
+        );
+        // 目录显示名也能定位到同一个包。
+        assert_eq!(
+            state
+                .skill_detail_content_for_ui("Travel 差旅")
+                .expect("display name detail")
+                .body,
+            cached.body
+        );
+
+        // 已安装：注册表优先（source 指向包目录）。
+        state.skills_for(uid).register(crate::models::SkillDef {
+            id: "travel-canonical".into(),
+            name: "travel".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: String::new(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some(pkg.to_string_lossy().into_owned()),
+            provenance: "org".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+            ..Default::default()
+        });
+        let installed = state
+            .skill_detail_content_for_ui("travel-canonical")
+            .expect("installed detail");
+        assert!(
+            installed.body.contains("# 差旅正文"),
+            "installed body={}",
+            installed.body
+        );
+        assert!(installed.path.is_some());
+
+        // 未安装且无缓存 / 空键：空正文，不报错。
+        for key in ["ghost", "  ", ""] {
+            let empty = state.skill_detail_content_for_ui(key).expect("empty detail");
+            assert!(empty.body.is_empty(), "key={key:?} body={}", empty.body);
+            assert!(empty.path.is_none(), "key={key:?}");
+        }
     }
 
     /// 临时把进程档位切成沙箱档位（`headless` 等价 Docker 现场），`Drop` 时恢复。

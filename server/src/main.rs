@@ -1025,6 +1025,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/skills/reload-meta", post(reload_skill_meta))
         .route("/api/skills/available", get(list_available_skills))
         .route("/api/skills/install-status", post(org_skill_install_status))
+        .route("/api/skills/detail", post(skill_detail_content))
         .route(
             "/api/skills/available/:slug/avatar",
             get(skill_org_avatar),
@@ -1629,6 +1630,26 @@ async fn org_skill_install_status(
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(statuses))
+}
+
+#[derive(serde::Deserialize)]
+struct SkillDetailBody {
+    #[serde(default)]
+    key: String,
+}
+
+/// 技能详情正文（设置页详情弹窗）：读 `SKILL.md`，未安装且无缓存返回空正文。
+async fn skill_detail_content(
+    State(state): State<ServerState>,
+    Json(body): Json<SkillDetailBody>,
+) -> Result<Json<pointer_core::models::SkillDetailContent>, ApiError> {
+    require_platform_access(&state)?;
+    let core = state.core.clone();
+    let key = body.key;
+    let content = spawn_blocking_web(&state, move || core.skill_detail_content_for_ui(&key))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(content))
 }
 
 /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。

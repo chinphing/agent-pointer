@@ -5,15 +5,16 @@ import { Plus } from 'lucide-vue-next'
 import PanelHeader from '../settings/PanelHeader.vue'
 import PanelSearch from '../settings/PanelSearch.vue'
 import SkillCard from './SkillCard.vue'
+import SkillDetailDialog from './SkillDetailDialog.vue'
 import type { SkillCard as SkillCardModel } from './skillCard'
 import { skillMatchesAvailable, useSkillsStore } from '../../stores/skills'
-import { refreshOrgCatalog, skillOrgAvatarPath } from '../../lib/api'
+import { getSkillDetailContent, refreshOrgCatalog, skillOrgAvatarPath } from '../../lib/api'
 import { isTauriRuntime } from '../../lib/runtime'
 import { skillAvatarSrc, skillOrgAvatarSrc } from '../../lib/summonAvatars'
 import { skillCategoriesFor, skillCategoryLabel } from '../../lib/catalogCategories'
 import { useOrgRecommendationsStore } from '../../stores/orgRecommendations'
 import { usePinnedSkills } from '../../lib/pinned'
-import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
+import type { AvailableOrgSkill, SkillDef, SkillDetailContent } from '../../types/chat'
 
 const { t } = useI18n()
 const isDesktop = isTauriRuntime()
@@ -373,10 +374,9 @@ const showRecommended = computed(
     recommendedPool.value.length > 0
 )
 
-/** 已安装卡片整卡可点（切换启用）；可启用卡片要下载安装包，只允许点 switch，避免误触。 */
+/** 整卡点击：打开技能详情（已安装与可启用一致）；启用 / 下载仍只走 switch。 */
 function onCardClick(card: SkillCardModel) {
-  if (card.kind !== 'installed') return
-  if (card.skill) toggleSkill(card.skill)
+  openDetail(card)
 }
 
 function onSwitchClick(card: SkillCardModel) {
@@ -385,6 +385,65 @@ function onSwitchClick(card: SkillCardModel) {
     return
   }
   if (card.item) void toggleAvailable(card.item)
+}
+
+// ── 详情弹窗 ──
+
+/** 当前打开详情的卡片；关闭为 `null`。 */
+const detailTarget = ref<SkillCardModel | null>(null)
+
+/**
+ * 弹窗展示的卡片：优先按 key 找当前卡片，其次按 `pinId` 匹配——
+ * 可启用技能启用后落盘成已安装卡片，弹窗跟着切到新卡片（正文 / 状态刷新）。
+ */
+const detailCard = computed<SkillCardModel | null>(() => {
+  const target = detailTarget.value
+  if (!target) return null
+  return (
+    allSkillCards.value.find(card => card.key === target.key) ??
+    allSkillCards.value.find(card => card.pinId === target.pinId) ??
+    null
+  )
+})
+
+const detailContent = ref<SkillDetailContent | null>(null)
+const detailLoading = ref(false)
+const detailError = ref(false)
+let detailRequestId = 0
+
+watch(
+  () => detailCard.value?.key ?? '',
+  async key => {
+    const requestId = ++detailRequestId
+    detailContent.value = null
+    detailError.value = false
+    detailLoading.value = false
+    if (!key) return
+    const card = detailCard.value
+    if (!card) return
+    // 可启用卡片未下载，不读正文也不显示技能内容区块；落盘成已安装卡片后 key 变化会重新拉取。
+    if (card.kind !== 'installed') return
+    detailLoading.value = true
+    try {
+      const result = await getSkillDetailContent(card.id)
+      if (requestId !== detailRequestId) return
+      detailContent.value = result
+    } catch {
+      if (requestId !== detailRequestId) return
+      detailError.value = true
+    } finally {
+      if (requestId === detailRequestId) detailLoading.value = false
+    }
+  },
+  { immediate: true }
+)
+
+function openDetail(card: SkillCardModel) {
+  detailTarget.value = card
+}
+
+function closeDetail() {
+  detailTarget.value = null
 }
 
 function onPinClick(card: SkillCardModel) {
@@ -498,7 +557,7 @@ async function onImportFile(event: Event) {
       </div>
     </div>
 
-    <!-- 推荐技能：仅无搜索 / 分类=全部 / 启用=全部时展示 -->
+    <!-- 推荐技能：仅无搜索 / 分类=全部 / 启用=全部时展示；复用列表卡片（开关一致） -->
     <div v-if="showRecommended" class="space-y-3" data-recommended-skills>
       <div class="flex items-center justify-between gap-3">
         <h3 class="text-[13px] font-semibold text-foreground">{{ t('skills.recommendedTitle') }}</h3>
@@ -510,8 +569,8 @@ async function onImportFile(event: Event) {
           :card="card"
           :pinned="isCardPinned(card)"
           recommended
+          @card="onCardClick"
           @toggle="onSwitchClick"
-          @pin="onPinClick"
         />
       </div>
     </div>
@@ -532,11 +591,22 @@ async function onImportFile(event: Event) {
         :pinned="isCardPinned(card)"
         @card="onCardClick"
         @toggle="onSwitchClick"
-        @pin="onPinClick"
       />
       <div v-if="!unifiedSkills.length" class="py-12 text-center text-sm text-muted lg:col-span-3">
         {{ t('skills.noMatch') }}
       </div>
     </div>
+
+    <SkillDetailDialog
+      v-if="detailCard"
+      :card="detailCard"
+      :pinned="isCardPinned(detailCard)"
+      :loading="detailLoading"
+      :content="detailContent"
+      :error="detailError"
+      @close="closeDetail"
+      @toggle="onSwitchClick"
+      @pin="onPinClick"
+    />
   </div>
 </template>

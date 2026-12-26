@@ -712,7 +712,7 @@ fn build_available_skills_prompt(
     lines.join("\n")
 }
 
-fn substitute_base_dir_in_skill_body(body: &str, skill_dir: &Path) -> String {
+pub(crate) fn substitute_base_dir_in_skill_body(body: &str, skill_dir: &Path) -> String {
     let base = skill_dir.to_string_lossy();
     body.replace("{baseDir}", base.as_ref())
         .replace("${POINTER_SKILL_DIR}", base.as_ref())

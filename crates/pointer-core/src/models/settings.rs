@@ -4870,6 +4870,16 @@ pub struct SkillImportResult {
     pub skipped: Vec<String>,
 }
 
+/// 技能详情正文（设置页详情弹窗用）：`SKILL.md` 正文 + 清单路径。
+///
+/// 已安装技能走注册表读源目录；未安装但本地缓存里有企业包时读缓存。
+/// 两者都没有时 `body` 为空串、`path` 为 `None`（不报错，UI 显示空态）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillDetailContent {
+    pub body: String,
+    pub path: Option<String>,
+}
+
 /// Tool identity exposed to the UI / API. Human-readable docs and argument shapes live in markdown
 /// (`tools/prompts/*.md`, `agents/coder/prompts/*.md`, `agents/computer/tools/prompts/*.md`). Native OpenAI `tools` payloads use
 /// empty `parameters` objects; the wire format carries real argument structure in JSON (legacy XML path may still exist).

@@ -18,6 +18,7 @@ import {
   installConnectorFromMarket,
   connectorMarketAvatarPath,
   skillOrgAvatarPath,
+  getSkillDetailContent,
   orgPluginAvatarPath,
   importConnectorLocal,
   refreshOrgCatalog
@@ -140,6 +141,24 @@ describe('web connector API', () => {
 
   it('returns the local org-skill avatar route with an encoded slug', async () => {
     await expect(skillOrgAvatarPath('a/b')).resolves.toBe('/api/skills/available/a%2Fb/avatar')
+  })
+
+  it('reads skill detail content via POST /api/skills/detail with a key body', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ body: '# 正文', path: '/skills/travel/SKILL.md' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    )
+    await expect(getSkillDetailContent('travel')).resolves.toEqual({
+      body: '# 正文',
+      path: '/skills/travel/SKILL.md'
+    })
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/skills/detail')
+    expect(init?.method).toBe('POST')
+    expect(JSON.parse(String(init?.body))).toEqual({ key: 'travel' })
   })
 
   it('returns the local org-plugin avatar route with an encoded slug', async () => {

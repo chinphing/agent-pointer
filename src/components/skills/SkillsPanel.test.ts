@@ -8,7 +8,12 @@ import { createApp, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '../../i18n'
-import type { AvailableOrgSkill, EffectiveSkillIds, SkillDef } from '../../types/chat'
+import type {
+  AvailableOrgSkill,
+  EffectiveSkillIds,
+  SkillDef,
+  SkillDetailContent
+} from '../../types/chat'
 
 const apiState = vi.hoisted(() => ({
   skills: [] as SkillDef[],
@@ -31,6 +36,12 @@ const apiState = vi.hoisted(() => ({
     keys.map(key => ({ key, installed: false }))
   ),
   skillOrgAvatarPath: vi.fn(async () => null),
+  getSkillDetailContent: vi.fn(
+    async (key: string): Promise<SkillDetailContent> => ({
+      body: `# ${key} 正文\n\n- 步骤一`,
+      path: `/skills/${key}/SKILL.md`
+    })
+  ),
   getEffectiveSkillIds: vi.fn(async (agentId: string) => {
     return (
       apiState.effectiveByAgent[agentId] ?? {
@@ -136,6 +147,26 @@ function skillRow(host: HTMLElement): HTMLElement | null {
 
 function skillSwitch(host: HTMLElement): HTMLButtonElement | null {
   return skillRow(host)?.querySelector('button[role="switch"]') ?? null
+}
+
+/** 点击卡片打开技能详情弹窗，返回弹窗元素。 */
+async function openCardDetail(card: HTMLElement): Promise<HTMLElement> {
+  card.click()
+  await settle()
+  const dialog = document.body.querySelector('[data-skill-detail]') as HTMLElement | null
+  expect(dialog, '点击卡片后没有打开详情弹窗').not.toBeNull()
+  return dialog as HTMLElement
+}
+
+/** 打开卡片详情，在弹窗头部点置顶 / 取消置顶，然后关闭弹窗。 */
+async function clickDetailPin(card: HTMLElement): Promise<void> {
+  const dialog = await openCardDetail(card)
+  const button = dialog.querySelector('[data-skill-detail-pin]') as HTMLButtonElement | null
+  expect(button, '详情弹窗头部找不到置顶按钮').not.toBeNull()
+  ;(button as HTMLButtonElement).click()
+  await settle()
+  ;(document.body.querySelector('[data-skill-detail-close]') as HTMLElement | null)?.click()
+  await settle()
 }
 
 beforeEach(() => {
@@ -535,18 +566,22 @@ describe('SkillsPanel 统一滑块开关与稳定排序', () => {
     expect(toggle).toBeTruthy()
     expect(toggle!.getAttribute('aria-checked')).toBe('false')
     expect(toggle!.getAttribute('aria-label')).toBe('Alpha Skill')
-    // 卡片里只有两个控件：滑块 + 图钉；卡片文字里不再出现「启用 / 下载」按钮文案。
-    expect([...card!.querySelectorAll('button')]).toHaveLength(2)
+    // 卡片里只有滑块开关：置顶入口在详情弹窗头部，卡片上不再有菜单 / 图钉。
+    expect([...card!.querySelectorAll('button')]).toHaveLength(1)
     expect(card!.querySelectorAll('button[role="switch"]')).toHaveLength(1)
-    expect(card!.querySelector('[data-pin-button]')).toBeTruthy()
+    expect(card!.querySelector('.skill-card-menu-trigger')).toBeNull()
+    expect(card!.querySelector('[data-pin-button]')).toBeNull()
     expect((card!.textContent ?? '').trim()).not.toContain('启用')
     expect((card!.textContent ?? '').trim()).not.toContain('下载')
     // 页面只有一种开关控件：每张卡片一个 role=switch。
     expect(host.querySelectorAll('[role="switch"]')).toHaveLength(2)
-    // 结构断言：文字按钮文案已从模板移除。
+    // 结构断言：文字按钮文案已从模板移除；下载中状态用转圈旁的「下载中…」小徽标。
     expect(sfc).not.toContain("t('skills.enabled')")
     expect(sfc).not.toContain("t('skills.download')")
     expect(sfc).not.toContain("t('skills.downloading')")
+    const cardSfc = readFileSync('src/components/skills/SkillCard.vue', 'utf8')
+    expect(cardSfc).toContain("t('skills.downloading')")
+    expect(cardSfc).toContain('data-skill-card-downloading')
   })
 
   it('可启用卡片的 aria-checked 反映 availableEnabled', async () => {
@@ -561,11 +596,14 @@ describe('SkillsPanel 统一滑块开关与稳定排序', () => {
     expect(availableSwitch(host, 'org:alpha')?.getAttribute('aria-checked')).toBe('true')
   })
 
-  it('可启用项下载中：滑块禁用 + aria-busy，用旋转指示替代 knob', async () => {
+  it('可启用项下载中：滑块禁用 + aria-busy，用旋转指示替代 knob，卡片显示「下载中…」', async () => {
     apiState.skills = [orgSkill()]
     apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('alpha', 'Alpha Skill')])
     const { host, store } = mountPanelWithStore()
     await settle()
+
+    const card = host.querySelector('[data-available-skill-card="org:alpha"]') as HTMLElement
+    expect(card.querySelector('[data-skill-card-downloading]')).toBeNull()
 
     store.available = store.available.map(item =>
       item.id === 'org:alpha' ? { ...item, enabled: true } : item
@@ -579,6 +617,11 @@ describe('SkillsPanel 统一滑块开关与稳定排序', () => {
     expect(toggle!.getAttribute('aria-checked')).toBe('true')
     expect(toggle!.querySelector('.animate-spin')).toBeTruthy()
     expect(toggle!.querySelector('span')).toBeNull()
+
+    // 转圈旁（标题行）显示「下载中…」文字状态。
+    const badge = card.querySelector('[data-skill-card-downloading]') as HTMLElement
+    expect(badge).toBeTruthy()
+    expect((badge.textContent ?? '').trim()).toBe('下载中…')
   })
 
   it('统一列表按可见名称排序（已安装与可启用混排）', async () => {
@@ -773,28 +816,58 @@ describe('SkillsPanel 置顶', () => {
     )
   }
 
-  it('点击图钉后置顶项排最前、写入 localStorage，再次点击取消置顶', async () => {
+  it('详情弹窗头部点置顶后置顶项排最前、写入 localStorage，再次点取消置顶', async () => {
     apiState.skills = [skillWithSlug('alpha', 'Alpha Skill'), skillWithSlug('zeta', 'Zeta Skill')]
     apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
     const host = mountPanel()
     await settle()
     expect(cardLabels(host)).toEqual(['Alpha Skill', 'Zeta Skill'])
 
-    const pin = host.querySelector('[data-pin-button="zeta"]') as HTMLElement
-    expect(pin).toBeTruthy()
-    pin.dispatchEvent(new Event('click'))
-    await settle()
+    await clickDetailPin(host.querySelector('[data-skill-card="zeta"]') as HTMLElement)
 
     expect(cardLabels(host)).toEqual(['Zeta Skill', 'Alpha Skill'])
     expect(JSON.parse(localStorage.getItem('pointer.pinned.skills.v1') ?? '[]')).toEqual(['zeta'])
-    const pinnedCard = host.querySelector('[data-skill-card="zeta"]')
+    const pinnedCard = host.querySelector('[data-skill-card="zeta"]') as HTMLElement
     expect(pinnedCard?.getAttribute('data-pinned')).toBe('true')
     expect(pinnedCard?.textContent ?? '').toContain('置顶')
 
-    ;(host.querySelector('[data-pin-button="zeta"]') as HTMLElement).dispatchEvent(new Event('click'))
-    await settle()
+    await clickDetailPin(pinnedCard)
     expect(cardLabels(host)).toEqual(['Alpha Skill', 'Zeta Skill'])
     expect(JSON.parse(localStorage.getItem('pointer.pinned.skills.v1') ?? '[]')).toEqual([])
+  })
+
+  it('详情弹窗头部置顶按钮反映置顶状态：不关弹窗、高亮并切换文案，卡片标签同步', async () => {
+    apiState.skills = [skillWithSlug('alpha', 'Alpha Skill'), skillWithSlug('zeta', 'Zeta Skill')]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
+    const host = mountPanel()
+    await settle()
+
+    const dialog = await openCardDetail(host.querySelector('[data-skill-card="zeta"]') as HTMLElement)
+    const pin = dialog.querySelector('[data-skill-detail-pin]') as HTMLButtonElement
+    expect(pin).toBeTruthy()
+    expect(pin.getAttribute('aria-pressed')).toBe('false')
+    expect(pin.getAttribute('aria-label')).toBe('置顶')
+    expect(pin.className).not.toContain('text-[#1677FF]')
+
+    pin.click()
+    await settle()
+    expect(document.body.querySelector('[data-skill-detail]')).toBeTruthy()
+    expect(pin.getAttribute('aria-pressed')).toBe('true')
+    expect(pin.getAttribute('aria-label')).toBe('取消置顶')
+    expect(pin.className).toContain('text-[#1677FF]')
+    expect(cardLabels(host)).toEqual(['Zeta Skill', 'Alpha Skill'])
+    const pinnedCard = host.querySelector('[data-skill-card="zeta"]') as HTMLElement
+    expect(pinnedCard?.getAttribute('data-pinned')).toBe('true')
+    expect(pinnedCard?.textContent ?? '').toContain('置顶')
+
+    pin.click()
+    await settle()
+    expect(pin.getAttribute('aria-pressed')).toBe('false')
+    expect(pin.getAttribute('aria-label')).toBe('置顶')
+    expect(cardLabels(host)).toEqual(['Alpha Skill', 'Zeta Skill'])
+    expect(
+      (host.querySelector('[data-skill-card="zeta"]') as HTMLElement).getAttribute('data-pinned')
+    ).toBeNull()
   })
 
   it('挂载时读取已持久化的置顶集合，置顶卡排在最前', async () => {
@@ -825,8 +898,7 @@ describe('SkillsPanel 置顶', () => {
     const { host, store } = mountPanelWithStore()
     await settle()
 
-    ;(host.querySelector('[data-pin-button="alpha"]') as HTMLElement).dispatchEvent(new Event('click'))
-    await settle()
+    await clickDetailPin(host.querySelector('[data-available-skill-card="org:alpha"]') as HTMLElement)
     expect(JSON.parse(localStorage.getItem('pointer.pinned.skills.v1') ?? '[]')).toEqual(['alpha'])
 
     // 下载落盘：可启用条目变成已安装技能（内部 id 与 slug 不同），置顶仍按 slug 生效。
@@ -860,7 +932,7 @@ describe('SkillsPanel 设计稿对齐', () => {
     ]
   }
 
-  it('推荐卡：橙色「推荐」徽标、两行描述、底部分类 + 「查看 →」、右上角图钉、无 switch', async () => {
+  it('推荐卡与列表卡一致：有启用开关、无「推荐」徽标与「查看」按钮、外层无图钉', async () => {
     apiState.skills = recommendedSkillsFixture()
     apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
     const host = mountPanel()
@@ -868,61 +940,24 @@ describe('SkillsPanel 设计稿对齐', () => {
 
     const card = host.querySelector('[data-recommended-skill-card="docx"]') as HTMLElement
     expect(card).toBeTruthy()
-    expect(card.textContent ?? '').toContain('推荐')
-    expect(card.textContent ?? '').toContain('查看')
-    expect(card.textContent ?? '').toContain('内容创作')
-    expect(card.querySelector('.line-clamp-2')).toBeTruthy()
-    expect(card.querySelector('[role="switch"]')).toBeNull()
+    // 不再有「推荐」徽标，也没有无效的「查看 →」入口
+    expect(card.textContent ?? '').not.toContain('推荐')
+    expect(card.textContent ?? '').not.toContain('查看')
+    // 与列表卡一致：只有滑块开关，没有三个点菜单 / 图钉
+    expect(card.querySelector('button[role="switch"]')).toBeTruthy()
+    expect([...card.querySelectorAll('button')]).toHaveLength(1)
+    expect(card.querySelector('.skill-card-menu-trigger')).toBeNull()
+    expect(card.querySelector('[data-pin-button]')).toBeNull()
     expect(card.getAttribute('data-skill-card')).toBeNull()
-    expect(card.querySelector('[data-pin-button="docx"]')).toBeTruthy()
 
-    // 无分类的推荐卡省略分类名
-    const noCategory = host.querySelector('[data-recommended-skill-card="deep-research"]') as HTMLElement
-    expect(noCategory.textContent ?? '').not.toContain('内容创作')
-
-    // 横向结构：头像左侧 + 单一右侧文字块（标题/描述/分类 + 查看都在同一列）
-    expect(card.className).toContain('items-start')
-    const textBlock = card.querySelector('.min-w-0.flex-1') as HTMLElement
-    expect(textBlock).toBeTruthy()
-    expect(textBlock.textContent ?? '').toContain('Word 文档')
-    expect(textBlock.textContent ?? '').toContain('推荐')
-    expect(textBlock.textContent ?? '').toContain('内容创作')
-    expect(textBlock.querySelector('.line-clamp-2')).toBeTruthy()
-    expect(textBlock.textContent ?? '').toContain('查看')
-    // 头像在文字块左侧
-    const avatar = textBlock.previousElementSibling as HTMLElement
-    expect(avatar).toBeTruthy()
-    expect(avatar.className).toContain('[&>*]:rounded-full')
-
-    // 颜色与设计稿一致：橙色徽标 + 灰色「查看 →」
-    const badge = [...textBlock.querySelectorAll('span')].find(
-      s => (s.textContent ?? '').trim() === '推荐'
-    ) as HTMLElement
-    expect(badge.className).toContain('bg-[#FFF4E5]')
-    expect(badge.className).toContain('text-[#B45309]')
-    const view = [...textBlock.querySelectorAll('button')].find(b =>
-      (b.textContent ?? '').includes('查看')
-    ) as HTMLElement
-    expect(view.className).toContain('text-[#6B6B76]')
-    expect(view.className).not.toContain('#1677FF')
-    // 描述颜色与字号
-    const desc = textBlock.querySelector('.line-clamp-2') as HTMLElement
-    expect(desc.className).toContain('text-[#6B6B76]')
-    expect(desc.className).toContain('text-[11.5px]')
-    // 图钉右上角
-    const pin = card.querySelector('[data-pin-button="docx"]') as HTMLElement
-    expect(pin.className).toContain('right-3')
-    expect(pin.className).toContain('top-3')
-
-    // 结构断言：推荐卡不复用列表卡的 switch，橙色徽标与查看入口在 SkillCard.vue 中
-    expect(skillCardSfc).toContain("t('skills.recommendedBadge')")
-    expect(skillCardSfc).toContain("t('skills.view')")
-    expect(skillCardSfc).toContain('v-if="recommended"')
-    expect(skillCardSfc).toContain('bg-[#FFF4E5]')
-    expect(skillCardSfc).toContain('text-[#B45309]')
+    // 结构断言：SkillCard.vue 不再有推荐卡专用分支与推荐文案
+    expect(skillCardSfc).not.toContain("t('skills.recommendedBadge')")
+    expect(skillCardSfc).not.toContain("t('skills.view')")
+    expect(skillCardSfc).not.toContain('v-if="recommended"')
+    expect(skillCardSfc).not.toContain('bg-[#FFF4E5]')
   })
 
-  it('推荐卡点击卡片或「查看 →」都走 onSwitchClick（启用 / 下载）', async () => {
+  it('推荐卡点击卡片打开详情弹窗，开关仍走 onSwitchClick（启用 / 下载）', async () => {
     apiState.skills = recommendedSkillsFixture()
     apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
     const { host, store } = mountPanelWithStore()
@@ -930,19 +965,22 @@ describe('SkillsPanel 设计稿对齐', () => {
     const toggleSpy = vi.spyOn(store, 'toggleForAgent').mockResolvedValue(undefined as never)
 
     const card = host.querySelector('[data-recommended-skill-card="docx"]') as HTMLElement
-    const view = [...card.querySelectorAll('button')].find(b =>
-      (b.textContent ?? '').includes('查看')
-    ) as HTMLButtonElement
-    expect(view).toBeTruthy()
+    const sw = card.querySelector('button[role="switch"]') as HTMLButtonElement
+    expect(sw).toBeTruthy()
 
     card.dispatchEvent(new Event('click'))
     await settle()
+    expect(toggleSpy).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[data-skill-detail]')).toBeTruthy()
+    expect(apiState.getSkillDetailContent).toHaveBeenCalledWith('docx')
+    ;(document.body.querySelector('[data-skill-detail-close]') as HTMLElement).click()
+    await settle()
+    expect(document.body.querySelector('[data-skill-detail]')).toBeNull()
+
+    sw.dispatchEvent(new Event('click'))
+    await settle()
     expect(toggleSpy).toHaveBeenCalledTimes(1)
     expect(toggleSpy).toHaveBeenCalledWith('general', 'docx')
-
-    view.dispatchEvent(new Event('click'))
-    await settle()
-    expect(toggleSpy).toHaveBeenCalledTimes(2)
   })
 
   it('推荐区与列表之间有分区标题：全部技能 + 置顶项排在最前', async () => {
@@ -962,18 +1000,240 @@ describe('SkillsPanel 设计稿对齐', () => {
     ).toBeTruthy()
   })
 
-  it('列表卡图钉与 switch 同一行（图钉在 switch 左侧），不再绝对定位右上角', async () => {
+  it('卡片上没有任何置顶入口：置顶按钮只在详情弹窗头部', async () => {
     apiState.skills = recommendedSkillsFixture()
     apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
     const host = mountPanel()
     await settle()
 
     const card = host.querySelector('[data-skill-card="docx"]') as HTMLElement
-    const pin = card.querySelector('[data-pin-button="docx"]') as HTMLElement
-    const sw = card.querySelector('button[role="switch"]') as HTMLElement
+    expect(card.querySelector('[data-pin-button]')).toBeNull()
+    expect(card.querySelector('.skill-card-menu-trigger')).toBeNull()
+    expect(card.querySelector('button[role="switch"]')).toBeTruthy()
+    expect([...card.querySelectorAll('button')]).toHaveLength(1)
+
+    const dialog = await openCardDetail(card)
+    const pin = dialog.querySelector('[data-skill-detail-pin]') as HTMLElement
+    expect(pin).toBeTruthy()
     expect(pin.className).not.toContain('absolute')
-    expect(pin.parentElement).toBe(sw.parentElement)
-    const siblings = [...(pin.parentElement?.children ?? [])]
-    expect(siblings.indexOf(pin)).toBeLessThan(siblings.indexOf(sw))
+  })
+})
+
+describe('SkillsPanel 技能详情弹窗', () => {
+  const dialogSfc = readFileSync('src/components/skills/SkillDetailDialog.vue', 'utf8')
+
+  function availableItem(slug: string, name: string): AvailableOrgSkill {
+    return {
+      id: `org:${slug}`,
+      slug,
+      name,
+      description: `${name} 描述`,
+      library: 'org',
+      version: '1.2.3',
+      sizeBytes: 2048,
+      enabled: false,
+      avatarUrl: ''
+    }
+  }
+
+  function detailEl(): HTMLElement | null {
+    return document.body.querySelector('[data-skill-detail]')
+  }
+
+  it('已安装卡片点击打开详情：来源 / 状态 / 分类与标签 / 正文 markdown / 元信息', async () => {
+    apiState.skills = [
+      {
+        ...orgSkill(),
+        id: 'travel',
+        name: 'travel',
+        displayName: '差旅助手',
+        tags: ['报销', '出差'],
+        categories: ['productivity']
+      }
+    ]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
+    const host = mountPanel()
+    await settle()
+
+    ;(host.querySelector('[data-skill-card="travel"]') as HTMLElement).click()
+    await settle()
+
+    const dialog = detailEl()
+    expect(dialog).toBeTruthy()
+    expect(dialog!.querySelector('[data-skill-detail-title]')?.textContent?.trim()).toBe('差旅助手')
+    expect(dialog!.querySelector('[data-skill-detail-source]')?.textContent?.trim()).toBe('企业')
+    expect(dialog!.querySelector('[data-skill-detail-status]')?.textContent?.trim()).toBe('已启用')
+
+    // 正文：SKILL.md 走 parseMarkdown 渲染成 h1 + li
+    const content = dialog!.querySelector('[data-skill-detail-content]')
+    expect(content?.querySelector('h1')?.textContent).toContain('travel 正文')
+    expect(content?.querySelector('li')?.textContent).toContain('步骤一')
+
+    const tags = dialog!.querySelector('[data-skill-detail-tags]')?.textContent ?? ''
+    expect(tags).toContain('报销')
+    expect(tags).toContain('出差')
+
+    const meta = dialog!.querySelector('[data-skill-detail-meta]')?.textContent ?? ''
+    expect(meta).toContain('travel')
+    expect(meta).toContain('/skills/travel/SKILL.md')
+
+    // 结构断言：弹窗 Teleport 到 body，正文走 parseMarkdown
+    expect(dialogSfc).toContain('<Teleport to="body">')
+    expect(dialogSfc).toContain('parseMarkdown(body.value)')
+  })
+
+  it('可启用卡片点击打开详情：企业提供 / 版本 / 大小 / 完整描述，不显示技能内容也不读正文', async () => {
+    apiState.skills = []
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('alpha', 'Alpha Skill')])
+    const host = mountPanel()
+    await settle()
+
+    ;(host.querySelector('[data-available-skill-card="org:alpha"]') as HTMLElement).click()
+    await settle()
+
+    expect(apiState.getSkillDetailContent).not.toHaveBeenCalled()
+    const dialog = detailEl()
+    expect(dialog).toBeTruthy()
+    expect(dialog!.querySelector('[data-skill-detail-title]')?.textContent?.trim()).toBe('Alpha Skill')
+    expect(dialog!.querySelector('[data-skill-detail-source]')?.textContent?.trim()).toBe('企业提供')
+    expect(dialog!.querySelector('[data-skill-detail-version]')?.textContent?.trim()).toBe('v1.2.3')
+    expect(dialog!.querySelector('[data-skill-detail-size]')?.textContent?.trim()).toBe('2 KB')
+    expect(dialog!.querySelector('[data-skill-detail-status]')?.textContent?.trim()).toBe('未启用')
+    expect(dialog!.querySelector('[data-skill-detail-description]')?.textContent?.trim()).toBe(
+      'Alpha Skill 描述'
+    )
+    expect(dialog!.querySelector('[data-skill-detail-content-section]')).toBeNull()
+    expect(dialog!.querySelector('[data-skill-detail-content]')).toBeNull()
+    expect(dialog!.querySelector('[data-skill-detail-content-empty]')).toBeNull()
+    const text = dialog!.textContent ?? ''
+    expect(text).not.toContain('启用后可查看技能内容')
+    expect(text).not.toContain('技能内容')
+    const meta = dialog!.querySelector('[data-skill-detail-meta]')?.textContent ?? ''
+    expect(meta).toContain('alpha')
+    expect(meta).toContain('企业提供')
+    expect(meta).not.toContain('SKILL.md')
+  })
+
+  it('可启用卡片详情完整展示长描述（不截断、保留换行），无「启用后可查看」占位', async () => {
+    const longDescription = `${'很长的描述'.repeat(30)}\n第二段说明`
+    apiState.skills = []
+    apiState.listAvailableOrgSkills.mockResolvedValue([
+      { ...availableItem('beta', 'Beta Skill'), description: longDescription }
+    ])
+    const host = mountPanel()
+    await settle()
+
+    ;(host.querySelector('[data-available-skill-card="org:beta"]') as HTMLElement).click()
+    await settle()
+
+    const dialog = detailEl()!
+    expect(dialog).toBeTruthy()
+    const description = dialog.querySelector('[data-skill-detail-description]')
+    expect(description?.textContent?.trim()).toBe(longDescription)
+    expect(description?.className).toContain('whitespace-pre-line')
+    expect(description?.className).not.toContain('truncate')
+    expect(dialog.querySelector('[data-skill-detail-content-section]')).toBeNull()
+    expect(dialog.querySelector('[data-skill-detail-content-empty]')).toBeNull()
+    expect(dialog.textContent ?? '').not.toContain('启用后可查看技能内容')
+    expect(apiState.getSkillDetailContent).not.toHaveBeenCalled()
+  })
+
+  it('正文读取失败显示错误态', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
+    apiState.getSkillDetailContent.mockRejectedValueOnce(new Error('boom'))
+    const host = mountPanel()
+    await settle()
+
+    ;(host.querySelector('[data-skill-card="travel"]') as HTMLElement).click()
+    await settle()
+
+    const dialog = detailEl()!
+    expect(dialog.querySelector('[data-skill-detail-content]')).toBeNull()
+    expect(dialog.querySelector('[data-skill-detail-content-error]')?.textContent?.trim()).toBe(
+      '技能内容读取失败'
+    )
+  })
+
+  it('点击整卡打开详情弹窗，不触发启用切换；卡片上没有菜单入口', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
+    const { host, store } = mountPanelWithStore()
+    await settle()
+    const toggleSpy = vi.spyOn(store, 'toggleForAgent').mockResolvedValue(undefined as never)
+
+    const card = host.querySelector('[data-skill-card="travel"]') as HTMLElement
+    expect(card.querySelector('.skill-card-menu-trigger')).toBeNull()
+    expect(card.querySelector('[data-detail-button]')).toBeNull()
+    card.click()
+    await settle()
+
+    expect(detailEl()).toBeTruthy()
+    expect(toggleSpy).not.toHaveBeenCalled()
+  })
+
+  it('弹窗里的启用按钮走 switch 逻辑；点遮罩关闭弹窗', async () => {
+    apiState.skills = [orgSkill()]
+    apiState.listAvailableOrgSkills.mockResolvedValueOnce([])
+    const { host, store } = mountPanelWithStore()
+    await settle()
+    const toggleSpy = vi.spyOn(store, 'toggleForAgent').mockResolvedValue(undefined as never)
+
+    ;(host.querySelector('[data-skill-card="travel"]') as HTMLElement).click()
+    await settle()
+
+    ;(document.body.querySelector('[data-skill-detail-toggle]') as HTMLElement).click()
+    await settle()
+    expect(toggleSpy).toHaveBeenCalledTimes(1)
+    expect(toggleSpy).toHaveBeenCalledWith('general', 'travel')
+
+    ;(document.body.querySelector('[data-skill-detail-overlay]') as HTMLElement).click()
+    await settle()
+    expect(detailEl()).toBeNull()
+  })
+
+  it('可启用技能启用后落盘成已安装卡片，弹窗按 pinId 切到已安装卡片并重读正文', async () => {
+    apiState.skills = []
+    apiState.listAvailableOrgSkills.mockResolvedValue([availableItem('alpha', 'Alpha Skill')])
+    const { host, store } = mountPanelWithStore()
+    await settle()
+
+    ;(host.querySelector('[data-available-skill-card="org:alpha"]') as HTMLElement).click()
+    await settle()
+    expect(detailEl()?.querySelector('[data-skill-detail-title]')?.textContent?.trim()).toBe(
+      'Alpha Skill'
+    )
+    // 可启用卡片不读正文，也不显示技能内容区块。
+    expect(apiState.getSkillDetailContent).not.toHaveBeenCalled()
+    expect(detailEl()!.querySelector('[data-skill-detail-content-section]')).toBeNull()
+
+    // 下载落盘：可启用条目消失、已安装技能出现（id 与 slug 不同）。
+    apiState.listAvailableOrgSkills.mockResolvedValue([])
+    apiState.skills = [
+      { ...orgSkill(), id: 'alpha-pkg-id', name: 'alpha', displayName: 'Alpha Skill' }
+    ]
+    await store.load()
+    await settle()
+
+    expect(detailEl()).toBeTruthy()
+    expect(apiState.getSkillDetailContent).toHaveBeenLastCalledWith('alpha-pkg-id')
+    expect(detailEl()!.querySelector('[data-skill-detail-content]')?.textContent).toContain(
+      'alpha-pkg-id 正文'
+    )
+    expect(detailEl()!.querySelector('[data-skill-detail-meta]')?.textContent ?? '').toContain(
+      'alpha-pkg-id'
+    )
+  })
+
+  it('双端 API 绑定：RuntimeApi / web / tauri 都暴露 getSkillDetailContent', () => {
+    const apiTs = readFileSync('src/lib/api.ts', 'utf8')
+    const webTs = readFileSync('src/lib/web.ts', 'utf8')
+    const tauriTs = readFileSync('src/lib/tauri.ts', 'utf8')
+    expect(apiTs).toContain('getSkillDetailContent(key: string)')
+    expect(apiTs).toContain('export const getSkillDetailContent = api.getSkillDetailContent')
+    expect(webTs).toContain("'/api/skills/detail'")
+    expect(tauriTs).toContain(
+      "invoke<import('../types/chat').SkillDetailContent>('skill_detail_content', { key })"
+    )
   })
 })

@@ -7,10 +7,12 @@ const emit = defineEmits<{ (e: 'summoned'): void }>()
 
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, MoreHorizontal, Loader2, Pin } from 'lucide-vue-next'
+import { Plus, Trash2, Upload, FolderOpen, Download, ChevronDown, ChevronRight, FileArchive, Sparkles, X, Loader2 } from 'lucide-vue-next'
 import PanelHeader from '../PanelHeader.vue'
 import PanelGlyph from '../PanelGlyph.vue'
 import PanelSearch from '../PanelSearch.vue'
+import ExpertCard from './ExpertCard.vue'
+import type { ExpertCardView, PluginCard } from './expertCard'
 import { isTauriRuntime } from '../../../lib/runtime'
 import { expertCategoryFor, expertCategoryLabel } from '../../../lib/catalogCategories'
 import { usePinnedExperts } from '../../../lib/pinned'
@@ -182,10 +184,6 @@ const STATUS_LABEL = computed(() => ({
   needs_reauth: t('settings.plugins.statusNeedsReauth'),
   degraded: t('settings.plugins.statusDegraded')
 }))
-
-type PluginCard =
-  | { kind: 'installed'; key: string; plugin: PluginView; org?: OrgPluginView }
-  | { kind: 'org'; key: string; org: OrgPluginView }
 
 /** 卡片标识：已安装用 pluginId，未下载用企业目录 slug（同一专家下载前后保持一致）。 */
 function cardSlug(card: PluginCard): string {
@@ -379,6 +377,71 @@ const showRecommended = computed(
 function onPluginCardClick(card: PluginCard) {
   if (card.kind === 'installed') toggleDetails(card.plugin.pluginId)
   else openOrgDetail(card.org)
+}
+
+/** 卡片所在分区：同一专家可能同时出现在推荐区与列表，菜单键要带分区前缀，避免两处同时展开。 */
+type CardScope = 'list' | 'recommended'
+
+/** 卡片菜单键：已安装用 pluginId，未下载用 `org:<slug>`（与 openMenuId 同一口径）。 */
+function cardMenuKey(card: PluginCard, scope: CardScope = 'list'): string {
+  const base = card.kind === 'installed' ? card.plugin.pluginId : orgMenuKey(card.org)
+  return scope === 'recommended' ? `recommended:${base}` : base
+}
+
+/** 卡片视图数据：推荐区与列表用同一张 `ExpertCard`，这里把当前状态一次算好。 */
+function cardView(card: PluginCard, scope: CardScope = 'list'): ExpertCardView {
+  const categoryLabel = cardCategoryLabel(card)
+  const busy = card.kind === 'installed'
+    ? busyId.value === card.plugin.pluginId
+    : orgInstalling.value === card.org.slug
+  return {
+    card,
+    slug: cardSlug(card),
+    name: cardName(card),
+    avatarSrc: card.kind === 'installed'
+      ? expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)
+      : orgAvatarFor(card.org),
+    pinned: isCardPinned(card),
+    canPin: canPinCard(card),
+    pinLabel: pinLabel(card),
+    categoryLabel,
+    sourceLabel: cardSourceLabel(card),
+    sourceBadge:
+      !categoryLabel && card.kind === 'installed' && !card.plugin.isUserLevel
+        ? { label: pluginSource(card.plugin), className: pluginSourceClass(card.plugin) }
+        : null,
+    description: cardDescription(card),
+    tags: card.kind === 'installed' ? cardTags(card.plugin) : orgCardTags(card.org),
+    expanded: card.kind === 'installed'
+      ? expandedId.value === card.plugin.pluginId
+      : expandedOrgSlug.value === card.org.slug,
+    busy,
+    summonDisabled: card.kind === 'installed'
+      ? busy || card.plugin.status === 'rejected' || card.plugin.scope === 'server'
+      : !!orgInstalling.value,
+    menuOpen: openMenuId.value === cardMenuKey(card, scope)
+  }
+}
+
+/** 卡片上的「召唤」：已安装走 summonExpert，未下载走 summonOrgExpert（自动下载安装）。 */
+function onCardSummon(card: PluginCard) {
+  if (card.kind === 'installed') void summonExpert(card.plugin)
+  else void summonOrgExpert(card.org)
+}
+
+function onCardPin(card: PluginCard) {
+  toggleCardPin(card)
+  openMenuId.value = ''
+}
+
+function onCardToggleEnabled(card: PluginCard) {
+  if (card.kind === 'installed') toggle(card.plugin)
+  openMenuId.value = ''
+}
+
+function onCardUninstall(card: PluginCard) {
+  if (card.kind === 'installed') onUninstall(card.plugin)
+  openMenuId.value = ''
 }
 
 function pluginSource(p: PluginView): string {
@@ -967,99 +1030,25 @@ async function dismissExternal() {
       </button>
     </div>
 
-    <!-- 推荐专家：仅无搜索 / 分类=全部时展示；按管理端配置顺序展示全部推荐卡。 -->
+    <!-- 推荐专家：仅无搜索 / 分类=全部时展示；复用列表的专家卡片，按管理端配置顺序展示全部推荐卡。 -->
     <div v-if="showRecommended" class="space-y-3" data-recommended-experts>
       <div class="flex items-center justify-between gap-3">
         <h3 class="text-[13px] font-semibold text-foreground">{{ t('settings.plugins.recommendedTitle') }}</h3>
       </div>
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <div
+        <ExpertCard
           v-for="card in recommendedPool"
           :key="`recommended:${card.key}`"
-          :data-recommended-plugin-card="cardSlug(card)"
-          :data-pinned="isCardPinned(card) ? 'true' : undefined"
-          class="group relative flex cursor-pointer items-start gap-3 rounded-2xl border bg-card p-4 transition-colors hover:bg-hover/20"
-          :class="isCardPinned(card) ? 'border-[#1677FF]/40 bg-[#F5F9FF]' : 'border-border'"
-          @click="onPluginCardClick(card)"
-        >
-          <template v-if="card.kind === 'installed'">
-              <img
-                v-if="expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)"
-                :src="expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)!"
-                alt=""
-                class="h-9 w-9 shrink-0 rounded-full object-cover"
-                draggable="false"
-                aria-hidden="true"
-              />
-              <span
-                v-else
-                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
-                aria-hidden="true"
-              >
-                <Sparkles class="h-4 w-4" />
-              </span>
-            </template>
-            <template v-else>
-              <img
-                v-if="orgAvatarFor(card.org)"
-                :src="orgAvatarFor(card.org)!"
-                alt=""
-                class="h-9 w-9 shrink-0 rounded-full object-cover"
-                draggable="false"
-                aria-hidden="true"
-              />
-              <span
-                v-else
-                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
-                aria-hidden="true"
-              >
-                <Sparkles class="h-4 w-4" />
-              </span>
-            </template>
-          <div class="min-w-0 flex-1">
-            <div class="flex min-w-0 items-center justify-between gap-2 pr-6">
-              <h4 class="truncate text-[15px] font-semibold leading-5 text-foreground">{{ cardName(card) }}</h4>
-              <span
-                class="inline-flex h-[18px] shrink-0 items-center rounded-[9px] bg-[#FFF4E5] px-1.5 text-[10px] font-medium text-[#B45309]"
-              >
-                {{ t('settings.plugins.recommendedBadge') }}
-              </span>
-            </div>
-            <p
-              v-if="cardCategoryLabel(card)"
-              class="mt-0.5 truncate text-[11.5px] leading-4 text-[#1677FF]"
-            >
-              {{ cardCategoryLabel(card) }}
-            </p>
-            <p class="mt-1.5 line-clamp-2 text-[11.5px] leading-4 text-[#6B6B76]">
-              {{ cardDescription(card) }}
-            </p>
-            <div class="mt-1.5 flex items-center justify-end">
-              <button
-                type="button"
-                class="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[#6B6B76] cursor-pointer transition-opacity hover:opacity-80"
-                @click.stop="onPluginCardClick(card)"
-              >
-                {{ t('settings.plugins.view') }} →
-              </button>
-            </div>
-          </div>
-          <button
-            v-if="canPinCard(card)"
-            type="button"
-            class="absolute right-3 top-3 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg transition-colors cursor-pointer"
-            :class="isCardPinned(card)
-              ? 'text-[#1677FF] opacity-100'
-              : 'text-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-foreground'"
-            :aria-label="pinLabel(card)"
-            :aria-pressed="isCardPinned(card)"
-            :title="pinLabel(card)"
-            :data-pin-button="cardSlug(card)"
-            @click.stop="toggleCardPin(card)"
-          >
-            <Pin class="h-4 w-4" :class="isCardPinned(card) ? 'fill-current' : ''" aria-hidden="true" />
-          </button>
-        </div>
+          :view="cardView(card, 'recommended')"
+          recommended
+          @card="onPluginCardClick(card)"
+          @summon="onCardSummon(card)"
+          @toggle-menu="toggleCardMenu(cardMenuKey(card, 'recommended'))"
+          @details="onPluginCardClick(card)"
+          @pin="onCardPin(card)"
+          @toggle-enabled="onCardToggleEnabled(card)"
+          @uninstall="onCardUninstall(card)"
+        />
       </div>
     </div>
 
@@ -1088,267 +1077,20 @@ async function dismissExternal() {
     </div>
 
     <!-- 已下载与未下载专家共用同一张卡片、同一套网格和同一个「召唤」动作：
-         未下载卡片点击召唤后自动下载安装，完成后直接进入对话。 -->
+         未下载卡片点击召唤后自动下载安装，完成后直接进入对话；推荐区也复用这张卡片。 -->
     <div v-if="unifiedCards.length" class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-      <div
+      <ExpertCard
         v-for="card in unifiedCards"
         :key="card.key"
-        :data-plugin-card="card.kind === 'installed' ? card.plugin.pluginId : undefined"
-        :data-org-plugin-card="card.kind === 'org' ? card.org.slug : undefined"
-        :data-pinned="isCardPinned(card) ? 'true' : undefined"
-        class="group relative flex cursor-pointer flex-col rounded-2xl border bg-card p-4 transition-colors hover:bg-hover/20"
-        :class="
-          (card.kind === 'installed' ? expandedId === card.plugin.pluginId : expandedOrgSlug === card.org.slug)
-            ? 'border-primary/40'
-            : isCardPinned(card)
-              ? 'border-[#1677FF]/40 bg-[#F5F9FF]'
-              : 'border-border'
-        "
-        @click="onPluginCardClick(card)"
-      >
-        <div class="flex items-center gap-3">
-          <template v-if="card.kind === 'installed'">
-            <img
-              v-if="expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)"
-              :src="expertAvatarSrc(card.plugin.pluginId, card.plugin.avatar)!"
-              alt=""
-              class="h-9 w-9 shrink-0 rounded-full object-cover"
-              draggable="false"
-              aria-hidden="true"
-            />
-            <span
-              v-else
-              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
-              aria-hidden="true"
-            >
-              <Sparkles class="h-4 w-4" />
-            </span>
-          </template>
-          <template v-else>
-            <img
-              v-if="orgAvatarFor(card.org)"
-              :src="orgAvatarFor(card.org)!"
-              alt=""
-              class="h-9 w-9 shrink-0 rounded-full object-cover"
-              draggable="false"
-              aria-hidden="true"
-            />
-            <span
-              v-else
-              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
-              aria-hidden="true"
-            >
-              <Sparkles class="h-4 w-4" />
-            </span>
-          </template>
-          <div class="min-w-0 flex-1">
-            <div class="flex min-w-0 items-center gap-1.5">
-              <h4 class="truncate text-[15px] font-semibold leading-5 text-foreground">
-                {{ card.kind === 'installed' ? card.org?.name || card.plugin.name : card.org.name }}
-              </h4>
-              <span
-                v-if="isCardPinned(card)"
-                class="inline-flex shrink-0 items-center rounded-md bg-[#E8F1FF] px-1.5 py-0.5 text-[10px] font-medium leading-3 text-[#1677FF]"
-              >
-                {{ t('settings.plugins.pinnedTag') }}
-              </span>
-            </div>
-            <p v-if="cardCategoryLabel(card)" class="mt-1 truncate text-[11.5px] leading-4">
-              <span class="text-[#1677FF]">{{ cardCategoryLabel(card) }}</span>
-              <span class="text-muted"> · {{ cardSourceLabel(card) }}</span>
-            </p>
-            <template v-else-if="card.kind === 'installed'">
-              <span
-                v-if="!card.plugin.isUserLevel"
-                class="mt-1 inline-flex rounded px-1 py-0.5 text-[10px] font-medium"
-                :class="pluginSourceClass(card.plugin)"
-              >
-                {{ pluginSource(card.plugin) }}
-              </span>
-            </template>
-          </div>
-          <div class="flex shrink-0 items-center gap-1">
-            <template v-if="card.kind === 'installed'">
-              <button
-                v-if="card.plugin.isExpert"
-                type="button"
-                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary opacity-0 pointer-events-none transition-[opacity,background-color] hover:bg-primary/15 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-                :disabled="busyId === card.plugin.pluginId || card.plugin.status === 'rejected' || card.plugin.scope === 'server'"
-                @click.stop="summonExpert(card.plugin)"
-              >
-                {{ t('common.summon') }}
-              </button>
-              <button
-                v-if="canPinCard(card)"
-                type="button"
-                class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors cursor-pointer"
-                :class="isCardPinned(card)
-                  ? 'text-[#1677FF] opacity-100'
-                  : 'text-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-foreground'"
-                :aria-label="pinLabel(card)"
-                :aria-pressed="isCardPinned(card)"
-                :title="pinLabel(card)"
-                :data-pin-button="cardSlug(card)"
-                @click.stop="toggleCardPin(card)"
-              >
-                <Pin class="h-3.5 w-3.5" :class="isCardPinned(card) ? 'fill-current' : ''" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                class="plugin-card-menu-trigger inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
-                :aria-expanded="openMenuId === card.plugin.pluginId"
-                :aria-label="t('common.more')"
-                :title="t('common.more')"
-                @click.stop="toggleCardMenu(card.plugin.pluginId)"
-              >
-                <MoreHorizontal class="h-4 w-4" aria-hidden="true" />
-              </button>
-            </template>
-            <template v-else>
-              <button
-                type="button"
-                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary opacity-0 pointer-events-none transition-[opacity,background-color] hover:bg-primary/15 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-                :class="orgInstalling === card.org.slug ? 'opacity-100 pointer-events-auto' : ''"
-                :disabled="!!orgInstalling"
-                @click.stop="summonOrgExpert(card.org)"
-              >
-                <Loader2
-                  v-if="orgInstalling === card.org.slug"
-                  class="h-3 w-3 animate-spin"
-                  aria-hidden="true"
-                />
-                {{ orgInstalling === card.org.slug ? t('common.loading') : t('common.summon') }}
-              </button>
-              <button
-                v-if="canPinCard(card)"
-                type="button"
-                class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors cursor-pointer"
-                :class="isCardPinned(card)
-                  ? 'text-[#1677FF] opacity-100'
-                  : 'text-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-foreground'"
-                :aria-label="pinLabel(card)"
-                :aria-pressed="isCardPinned(card)"
-                :title="pinLabel(card)"
-                :data-pin-button="cardSlug(card)"
-                @click.stop="toggleCardPin(card)"
-              >
-                <Pin class="h-3.5 w-3.5" :class="isCardPinned(card) ? 'fill-current' : ''" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                class="plugin-card-menu-trigger inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
-                :aria-expanded="openMenuId === orgMenuKey(card.org)"
-                :aria-label="t('common.more')"
-                :title="t('common.more')"
-                @click.stop="toggleCardMenu(orgMenuKey(card.org))"
-              >
-                <MoreHorizontal class="h-4 w-4" aria-hidden="true" />
-              </button>
-            </template>
-          </div>
-        </div>
-
-        <div
-          v-if="card.kind === 'installed' && openMenuId === card.plugin.pluginId"
-          class="plugin-card-menu-panel absolute right-3 top-11 z-30 w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
-          @click.stop
-        >
-          <button
-            type="button"
-            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-            @click="toggleDetails(card.plugin.pluginId)"
-          >
-            {{ t('settings.plugins.details') }}
-          </button>
-          <button
-            v-if="canPinCard(card)"
-            type="button"
-            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-            @click="toggleCardPin(card); openMenuId = ''"
-          >
-            {{ pinLabel(card) }}
-          </button>
-          <button
-            v-if="!card.plugin.isExpert"
-            type="button"
-            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-            @click="toggle(card.plugin); openMenuId = ''"
-          >
-            {{ card.plugin.isEnabled ? t('common.disable') : t('common.enable') }}
-          </button>
-          <button
-            type="button"
-            class="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs text-danger transition-colors hover:bg-danger/10 cursor-pointer disabled:opacity-50"
-            :disabled="busyId === card.plugin.pluginId || card.plugin.scope === 'server'"
-            @click="onUninstall(card.plugin); openMenuId = ''"
-          >
-            {{ t('settings.plugins.uninstall') }}
-          </button>
-        </div>
-
-        <div
-          v-if="card.kind === 'org' && openMenuId === orgMenuKey(card.org)"
-          class="plugin-card-menu-panel absolute right-3 top-11 z-30 w-36 rounded-xl border border-border bg-card p-1 shadow-xl"
-          @click.stop
-        >
-          <button
-            type="button"
-            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-            @click="openOrgDetail(card.org)"
-          >
-            {{ t('settings.plugins.details') }}
-          </button>
-          <button
-            v-if="canPinCard(card)"
-            type="button"
-            class="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-hover cursor-pointer"
-            @click="toggleCardPin(card); openMenuId = ''"
-          >
-            {{ pinLabel(card) }}
-          </button>
-        </div>
-
-        <p class="mt-2.5 line-clamp-2 min-h-[36px] text-[12.5px] leading-[18px] text-muted">
-          {{
-            card.kind === 'installed'
-              ? card.org?.description || card.plugin.description || t('settings.plugins.noDesc')
-              : card.org.description || t('settings.plugins.noDesc')
-          }}
-        </p>
-        <div class="mt-2 flex min-h-[22px] flex-wrap gap-1.5">
-          <template v-if="card.kind === 'installed'">
-            <span
-              v-for="tag in cardTags(card.plugin)"
-              :key="tag"
-              class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
-            >
-              {{ tag }}
-            </span>
-            <span v-if="!cardTags(card.plugin).length" class="text-[10.5px] text-muted">
-              {{ t('settings.plugins.noCapabilities') }}
-            </span>
-          </template>
-          <template v-else>
-            <template v-if="orgCardTags(card.org).length">
-              <span
-                v-for="tag in orgCardTags(card.org)"
-                :key="tag"
-                class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted"
-              >
-                {{ tag }}
-              </span>
-            </template>
-            <template v-else>
-              <span class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted">
-                v{{ card.org.version }}
-              </span>
-              <span class="rounded-md bg-hover px-2 py-0.5 text-[11px] text-muted">
-                {{ (card.org.sizeBytes / 1024 / 1024).toFixed(1) }} MB
-              </span>
-            </template>
-          </template>
-        </div>
-      </div>
+        :view="cardView(card)"
+        @card="onPluginCardClick(card)"
+        @summon="onCardSummon(card)"
+        @toggle-menu="toggleCardMenu(cardMenuKey(card))"
+        @details="onPluginCardClick(card)"
+        @pin="onCardPin(card)"
+        @toggle-enabled="onCardToggleEnabled(card)"
+        @uninstall="onCardUninstall(card)"
+      />
     </div>
 
     <div

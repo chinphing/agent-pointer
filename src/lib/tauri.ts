@@ -395,6 +395,13 @@ export async function refreshOrgCatalog(): Promise<void> {
   await invoke('refresh_org_catalog')
 }
 
+/** 设置页技能详情正文：读 `SKILL.md`（未安装且无缓存时返回空正文）。 */
+export async function getSkillDetailContent(
+  key: string
+): Promise<import('../types/chat').SkillDetailContent> {
+  return await invoke<import('../types/chat').SkillDetailContent>('skill_detail_content', { key })
+}
+
 /** 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地缓存，不联网）。 */
 export async function getOrgRecommendations(): Promise<
   import('../types/chat').OrgRecommendations

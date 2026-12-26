@@ -835,6 +835,18 @@ pub fn org_skill_install_status(
         .map_err(|e| e.to_string())
 }
 
+/// 技能详情正文（设置页详情弹窗）：读 `SKILL.md`，未安装且无缓存返回空正文。
+#[tauri::command]
+pub fn skill_detail_content(
+    state: State<'_, Arc<AppState>>,
+    key: String,
+) -> Result<pointer_core::models::SkillDetailContent, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    state
+        .skill_detail_content_for_ui(&key)
+        .map_err(|e| e.to_string())
+}
+
 /// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
 ///
 /// 后台不再按周期轮询；打开设置面板时调它把「可启用」列表刷到最新。

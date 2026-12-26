@@ -1118,6 +1118,17 @@ export interface SkillImportResult {
   skipped: string[]
 }
 
+/**
+ * 设置页技能详情正文（`SKILL.md`）。
+ *
+ * 已安装技能读注册表源目录；未安装但本地缓存里有企业包时读缓存。
+ * 两者都没有时 `body` 为空串、`path` 缺省（不报错）。
+ */
+export interface SkillDetailContent {
+  body: string
+  path?: string | null
+}
+
 
 /** Tool id only; human-readable docs ship as markdown in pointer-core (`tools/*.md`). */
 export interface ToolDef {

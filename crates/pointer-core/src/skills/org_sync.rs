@@ -1327,6 +1327,50 @@ pub fn available_org_skills(
     available_from_catalog(read_catalog_cache(PackageKind::Skill), present, enabled)
 }
 
+/// 读本地缓存里的企业技能包正文（设置页详情用；未安装 / 已停用但缓存仍在）。
+///
+/// 只读共享缓存，不联网、不下载。按目录条目的 `library` 选缓存根（org →
+/// `org-skills`，user → `user-skills-dist`），另一个根兜底；目录缓存里没有该条目
+/// 时按 `key` 当目录名两个根都试。返回 `(SKILL.md 正文, SKILL.md 路径)`；
+/// 未缓存 / 读不到返回 `None`。
+pub fn read_cached_skill_instructions(key: &str) -> Option<(String, PathBuf)> {
+    let key = key.trim();
+    if key.is_empty() || key.contains(['/', '\\']) || key.contains("..") {
+        return None;
+    }
+    let item = read_catalog_cache(PackageKind::Skill)
+        .into_iter()
+        .find(|item| catalog_item_matches(PackageKind::Skill, item, key));
+    let dir_name = item
+        .as_ref()
+        .map(|item| item.slug.trim().to_string())
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| key.to_string());
+    if dir_name.contains(['/', '\\']) || dir_name.contains("..") {
+        return None;
+    }
+
+    let org_root = external::org_skills_cache_dir().ok();
+    let user_root = user_skills_dist_cache_dir().ok();
+    let roots = match item.as_ref().map(|item| item.is_user_library()) {
+        Some(true) => [user_root, org_root],
+        _ => [org_root, user_root],
+    };
+
+    let io = cache_io();
+    for root in roots.into_iter().flatten() {
+        let dir = root.join(&dir_name);
+        let Some(manifest) = external::manifest_path_in_dir(io.as_ref(), &dir) else {
+            continue;
+        };
+        if let Ok((_name, body)) = external::read_skill_instructions_from_dir(io.as_ref(), &dir) {
+            let body = super::substitute_base_dir_in_skill_body(&body, &dir);
+            return Some((body, manifest));
+        }
+    }
+    None
+}
+
 /// 用户设置里各 agent 显式 `on` 的技能 id 并集（`agentSkillState`）。
 ///
 /// 只看 `on`：`off` 是「减掉」，不算启用；企业 `default_on` 由
@@ -1754,7 +1798,8 @@ fn parse_plugin_preview(bytes: &[u8]) -> Result<OrgPluginPreview> {
     })
 }
 
-/// 启用一个企业包：从**目录缓存**取元数据 → 下载 → 落到共享缓存 → 物化到该用户树。
+/// 启用一个企业包：从**目录缓存**取元数据 → 缓存里已有该包就直接物化，否则
+/// 下载 → 落到共享缓存 → 物化到该用户树。
 ///
 /// 与 [`install_package`] 共用同一段下载/落盘/物化逻辑，区别只在元数据来源：
 /// 启用动作不回源拉目录（元数据常驻是前提），目录缓存里没有这条就报错。
@@ -1790,6 +1835,9 @@ fn catalog_item_matches(kind: PackageKind, item: &RemoteSkill, key: &str) -> boo
 }
 
 /// 下载并落盘**一个**包，然后物化到 `session_user_id` 的用户树。
+///
+/// 缓存里已经有这个包（包目录在 + 台账里有记录）时跳过下载与落盘：停用只改
+/// 启用集合、不删本地包，再次启用直接复用缓存（结果记在 `unchanged`）。
 async fn install_item(
     auth: &crate::platform_auth::PlatformAuthManager,
     kind: PackageKind,
@@ -1802,15 +1850,31 @@ async fn install_item(
         kind.cache_root()?
     };
 
-    let mut packages = HashMap::new();
-    packages.insert(item.slug.clone(), download_package(auth, &item.url).await?);
+    let io = cache_io();
+    let cached_key = install_key(kind, &item).ok().filter(|key| {
+        io.metadata(&root.join(key))
+            .map(|m| m.is_dir)
+            .unwrap_or(false)
+            && read_manifest(io.as_ref(), &root).contains_key(key)
+    });
+    let report = match cached_key {
+        Some(key) => {
+            let mut report = SyncReport::default();
+            report.unchanged.push(key);
+            report
+        }
+        None => {
+            let mut packages = HashMap::new();
+            packages.insert(item.slug.clone(), download_package(auth, &item.url).await?);
 
-    // 只装这一个，不再过策略（员工是主动点的）。
-    let plan = SyncPlan {
-        download: vec![item.clone()],
-        ..Default::default()
+            // 只装这一个，不再过策略（员工是主动点的）。
+            let plan = SyncPlan {
+                download: vec![item.clone()],
+                ..Default::default()
+            };
+            apply(&root, kind, &plan, &packages)?
+        }
     };
-    let report = apply(&root, kind, &plan, &packages)?;
     if let Some(uid) = session_user_id.map(str::trim).filter(|uid| !uid.is_empty()) {
         // 物化写的是该用户树：容器可能还没建（启用 / 按需安装都发生在设置侧），
         // 只能看宿主上的用户两棵树，所以是 `EnvUse::Bootstrap`。
@@ -2406,6 +2470,16 @@ expertType = "agent"
     }
 
     #[test]
+    fn cached_skill_instructions_rejects_path_like_keys() {
+        // 空键 / 带路径分隔符 / `..` 一律不读盘。
+        assert!(read_cached_skill_instructions("").is_none());
+        assert!(read_cached_skill_instructions("   ").is_none());
+        assert!(read_cached_skill_instructions("../travel").is_none());
+        assert!(read_cached_skill_instructions("a/b").is_none());
+        assert!(read_cached_skill_instructions("a\\b").is_none());
+    }
+
+    #[test]
     fn downloaded_but_disabled_package_is_left_alone() {
         let root = temp_root("disabled-present");
         install(&root, "travel", build_zip("travel", "# v1"), "h1");
@@ -2519,6 +2593,132 @@ expertType = "agent"
 
         // 再禁用一次是幂等的（目录已经不在）。
         assert!(!disable_package(PackageKind::Skill, "travel", "u-disable").unwrap());
+    }
+
+    /// 停用不删包 → 再次启用命中缓存：跳过下载（下载端点没挂 mock，发请求就会失败），
+    /// 只做用户树物化，结果记在 `unchanged`。
+    #[tokio::test]
+    async fn enable_package_reuses_cached_package_without_download() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let server = wiremock::MockServer::start().await;
+        let auth = PlatformAuthManager::new();
+        auth.set_request_base_for_test(server.uri());
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "u-enable-cache".into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+
+        let uid = "u-enable-cache";
+        let cache = PackageKind::Skill.cache_root().unwrap();
+        let skill = cache.join("travel");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: travel\ndescription: org travel\n---\nbody\n",
+        )
+        .unwrap();
+        let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
+        write_manifest(
+            cache_io().as_ref(),
+            &cache,
+            &HashMap::from([(
+                "travel".to_string(),
+                ManifestEntry {
+                    remote_hash: "h1".into(),
+                    local_hash: hash,
+                },
+            )]),
+        )
+        .unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+
+        let report = enable_package(&auth, PackageKind::Skill, "travel", uid)
+            .await
+            .expect("命中缓存应直接成功");
+        assert!(report.installed.is_empty(), "缓存命中不该重新安装");
+        assert_eq!(
+            report.unchanged,
+            vec!["travel".to_string()],
+            "应走缓存复用分支"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "命中缓存不该发下载请求"
+        );
+
+        // 用户树已物化（用户树里的 org 桶指向共享缓存）。
+        let env = user_tree_env(uid).expect("user tree env");
+        let user_root = user_org_bucket(env.as_ref(), PackageKind::Skill).unwrap();
+        assert!(
+            user_root.join("travel").join("SKILL.md").is_file(),
+            "命中缓存也要物化到用户树"
+        );
+    }
+
+    /// 只有包目录、台账里没有记录 → 不算缓存命中，仍然走下载（会真的发请求）。
+    #[tokio::test]
+    async fn enable_package_downloads_when_cache_has_no_manifest_entry() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let server = wiremock::MockServer::start().await;
+        let auth = PlatformAuthManager::new();
+        auth.set_request_base_for_test(server.uri());
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "u-enable-nomanifest".into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+
+        let cache = PackageKind::Skill.cache_root().unwrap();
+        let skill = cache.join("travel");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: travel\ndescription: org travel\n---\nbody\n",
+        )
+        .unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+
+        // 没挂下载 mock → 404；真发了请求才会报错。
+        let err = enable_package(&auth, PackageKind::Skill, "travel", "u-enable-nomanifest")
+            .await
+            .expect_err("无台账记录时应重新下载（这里下载失败）");
+        assert!(
+            err.to_string().contains("下载技能包失败"),
+            "应因下载失败报错，实际：{err:#}"
+        );
+        assert!(
+            !server.received_requests().await.unwrap().is_empty(),
+            "无台账记录时必须重新下载"
+        );
     }
 
     #[test]

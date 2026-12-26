@@ -13,6 +13,7 @@ import { computed, ref, watch } from 'vue'
 import { useNotice } from '../lib/notice'
 import { useI18n } from 'vue-i18n'
 import { api, errText } from '../api'
+import { tierModelOptionsForScene } from '../lib/tierModelFilter'
 
 const { t } = useI18n()
 
@@ -106,12 +107,23 @@ const providerSlugById = computed(() => {
 const modelOptions = computed(() =>
   (props.models || [])
     .filter((m: any) => providerSlugById.value[m.parentId])
-    .map((m: any) => ({
-      slug: m.slug,
-      label: m.name || m.slug,
-      providerId: providerSlugById.value[m.parentId],
-    }))
+    .map((m: any) => {
+      const payload = m.payload || {}
+      return {
+        slug: m.slug,
+        label: m.name || m.slug,
+        providerId: providerSlugById.value[m.parentId],
+        caps: {
+          canGenerateImage: payload.canGenerateImage === true,
+          canGenerateVideo: payload.canGenerateVideo === true,
+        },
+      }
+    })
 )
+
+function modelOptionsFor(group: string, scene: string) {
+  return tierModelOptionsForScene(modelOptions.value, group, scene)
+}
 
 /**
  * 单模型（无档位）的分组：
@@ -393,7 +405,7 @@ async function createDefault() {
                 @change="setModel(s.key, s.group, '', ($event.target as HTMLSelectElement).value)"
               >
                 <option value="">{{ t('tier.inherit') }}</option>
-                <option v-for="m in modelOptions" :key="m.slug" :value="m.slug">{{ m.label }}</option>
+                <option v-for="m in modelOptionsFor(s.group, s.key)" :key="m.slug" :value="m.slug">{{ m.label }}</option>
               </select>
               <select
                 v-if="modelOf(s.key, s.group, '')"

@@ -601,6 +601,13 @@ export async function refreshOrgCatalog(): Promise<void> {
   await request<void>('/api/org/refresh', { method: 'POST' })
 }
 
+/** 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地缓存，不联网）。 */
+export async function getOrgRecommendations(): Promise<
+  import('../types/chat').OrgRecommendations
+> {
+  return await request<import('../types/chat').OrgRecommendations>('/api/org/recommendations')
+}
+
 /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
 export async function getEffectiveSkillIds(
   agentId: string

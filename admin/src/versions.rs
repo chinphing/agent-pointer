@@ -89,6 +89,9 @@ pub struct PluginPreview {
     pub skills: Vec<PluginPreviewSkill>,
     #[serde(default)]
     pub is_expert: bool,
+    /// 插件分类 id（manifest `metadata.categoryId`，值保持原文）；旧预览文件缺省为 None。
+    #[serde(default)]
+    pub category_id: Option<String>,
 }
 
 const AVATAR_DIR: &str = "avatars/";
@@ -392,7 +395,23 @@ fn extract_plugin_preview(bytes: &[u8]) -> Result<Option<PluginPreview>> {
         default_init_prompt,
         skills,
         is_expert,
+        category_id: metadata_string(&manifest, "categoryId"),
     }))
+}
+
+/// 读 metadata 里的字符串字段：普通字符串与 TOML 里 JSON 转义过的字符串都认，
+/// 空串 / 非字符串当缺省。
+fn metadata_string(manifest: &PluginManifestLite, key: &str) -> Option<String> {
+    let raw = manifest.metadata.as_ref()?.get(key)?;
+    let text = match raw {
+        serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(serde_json::Value::String(inner)) => inner,
+            _ => s.clone(),
+        },
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn metadata_value(manifest: &PluginManifestLite, key: &str) -> Option<serde_json::Value> {
@@ -1315,6 +1334,39 @@ expertType = "agent"
                 },
             ]
         );
+    }
+
+    #[test]
+    fn plugin_preview_reads_category_id_from_manifest_metadata() {
+        let manifest = r#"[plugin]
+id = "com.example.categorized"
+name = "分类插件"
+version = "1.0.0"
+description = "简介"
+
+[metadata]
+categoryId = "investment-finance"
+"#;
+        let zip = build_zip_with_entries(&[("pointer-plugin.toml", manifest)]);
+        let preview = inspect_zip(&zip, KIND_PLUGIN)
+            .expect("inspect")
+            .plugin_preview
+            .expect("preview");
+        assert_eq!(preview.category_id.as_deref(), Some("investment-finance"));
+
+        // 缺省 / 空串：None（旧预览文件与无分类插件都走这里）。
+        let plain = r#"[plugin]
+id = "com.example.plain"
+name = "普通插件"
+version = "1.0.0"
+description = "普通简介"
+"#;
+        let zip = build_zip_with_entries(&[("pointer-plugin.toml", plain)]);
+        let preview = inspect_zip(&zip, KIND_PLUGIN)
+            .expect("inspect")
+            .plugin_preview
+            .expect("preview");
+        assert_eq!(preview.category_id, None);
     }
 
     #[test]

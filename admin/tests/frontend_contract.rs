@@ -10,7 +10,7 @@
 //! 规则：前端用 camelCase，后端字段用 snake_case，**每个跨词字段都要
 //! `rename` 或 `alias`**。新增字段时把真实载荷加到这里。
 
-use pointer_admin::http::{insight, resources, users};
+use pointer_admin::http::{insight, recommendations, resources, users};
 use serde_json::json;
 
 fn parse<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
@@ -127,4 +127,22 @@ fn quota_body_accepts_camel_case_fields() {
     }));
     assert_eq!(body.monthly_token_limit, Some(1_000_000));
     assert_eq!(body.over_action.as_deref(), Some("block"));
+}
+
+#[test]
+fn recommendations_body_accepts_frontend_payload() {
+    // Recommendations.vue: api.put('/api/admin/recommendations', { skills, experts })
+    let body: recommendations::RecommendationsBody = parse(json!({
+        "skills": ["docx", "deep-research"],
+        "experts": ["workbuddy.ui-designer"]
+    }));
+    assert_eq!(body.skills, vec!["docx".to_string(), "deep-research".to_string()]);
+    assert_eq!(body.experts, vec!["workbuddy.ui-designer".to_string()]);
+}
+
+#[test]
+fn recommendations_body_defaults_missing_lists_to_empty() {
+    let body: recommendations::RecommendationsBody = parse(json!({}));
+    assert!(body.skills.is_empty());
+    assert!(body.experts.is_empty());
 }

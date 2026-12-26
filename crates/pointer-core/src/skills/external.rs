@@ -45,6 +45,12 @@ struct SkillManifest {
     /// Top-level `tags` (Agent Zero / Claude); also accepts `metadata.tags`.
     #[serde(default)]
     tags: Vec<String>,
+    /// 技能分类：顶层 `category`（单值）与 `categories`（字符串或数组）。
+    /// 值保持原文（如 `productivity`、`工具>信息查询`），规范化交给前端。
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
+    category: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
+    categories: Vec<String>,
     /// `disable-model-invocation` / `disable_model_invocation`（默认 false）。
     #[serde(
         default,
@@ -126,6 +132,71 @@ fn extract_primary_env(manifest: &SkillManifest) -> Option<String> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
+}
+
+/// `category` / `categories`：YAML 里可能是字符串（单值）也可能是字符串数组。
+fn deserialize_string_or_seq<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(match value {
+        serde_yaml::Value::String(s) => vec![s],
+        serde_yaml::Value::Sequence(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_yaml::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// 技能分类：顶层 `category` / `categories` + `metadata.category` / `metadata.categories`，
+/// 去空、去重（保序）。值保持原文，规范化交给前端。
+fn extract_categories(manifest: &SkillManifest) -> Vec<String> {
+    fn push(out: &mut Vec<String>, raw: &str) {
+        let value = raw.trim();
+        if !value.is_empty() && !out.iter().any(|existing| existing == value) {
+            out.push(value.to_string());
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for item in manifest.category.iter().chain(manifest.categories.iter()) {
+        push(&mut out, item);
+    }
+    for key in ["category", "categories"] {
+        let Some(meta) = manifest.metadata.get(key) else {
+            continue;
+        };
+        match meta {
+            // metadata 来自 YAML，字符串既可能是单个分类，也可能是 JSON 数组字符串。
+            serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+                Ok(serde_json::Value::Array(items)) => {
+                    for item in &items {
+                        if let Some(text) = item.as_str() {
+                            push(&mut out, text);
+                        }
+                    }
+                }
+                _ => push(&mut out, s),
+            },
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        push(&mut out, text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Pointer home (`~/.pointer`), shared across app installs.
@@ -1168,12 +1239,14 @@ fn manifest_to_skill(
     let primary_env = extract_primary_env(&manifest);
     let disable_model_invocation = manifest.disable_model_invocation;
     let user_invocable = manifest.user_invocable;
+    let categories = extract_categories(&manifest);
     Ok(SkillDef {
         id,
         name: manifest.name,
         display_name: manifest.display_name.trim().to_string(),
         description: manifest.description.clone(),
         tags: merge_tags(&manifest.tags, &manifest.metadata),
+        categories,
         // Catalog metadata only: body and resource paths load on demand via skill_read.
         system_prompt: String::new(),
         tool_names: manifest.allowed_tools,
@@ -1523,6 +1596,69 @@ mod tests {
         );
         assert_eq!(extract_requires_env(&m), vec!["META_TOKEN"]);
         assert_eq!(extract_primary_env(&m).as_deref(), Some("META_TOKEN"));
+    }
+
+    // ── 分类：顶层 category / categories + metadata 兜底 ──
+
+    #[test]
+    fn manifest_parses_category_and_categories() {
+        // `category` 单值（字符串）
+        let single = parse("---\nname: s\ndescription: d\ncategory: productivity\n---\nbody");
+        assert_eq!(extract_categories(&single), vec!["productivity"]);
+
+        // `categories` 数组，值保持原文（中文层级 / 英文 id）
+        let list = parse(
+            "---\nname: s\ndescription: d\ncategories:\n  - 工具>信息查询\n  - investment-finance\n---\nbody",
+        );
+        assert_eq!(
+            extract_categories(&list),
+            vec!["工具>信息查询", "investment-finance"]
+        );
+
+        // `categories` 写成单字符串也收
+        let scalar = parse("---\nname: s\ndescription: d\ncategories: productivity\n---\nbody");
+        assert_eq!(extract_categories(&scalar), vec!["productivity"]);
+
+        // metadata 兜底 + 合并去重
+        let meta = parse(
+            "---\nname: s\ndescription: d\ncategory: productivity\nmetadata:\n  categories: [productivity, 效率]\n---\nbody",
+        );
+        assert_eq!(extract_categories(&meta), vec!["productivity", "效率"]);
+
+        // 缺省为空
+        let plain = parse("---\nname: s\ndescription: d\n---\nbody");
+        assert!(extract_categories(&plain).is_empty());
+    }
+
+    #[test]
+    fn load_skill_from_dir_writes_categories_to_skill_def() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join("categorized");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: categorized\ndescription: d\ncategories:\n  - 工具>信息查询\n---\nbody\n",
+        )
+        .unwrap();
+        let skill =
+            load_skill_from_dir(crate::env::process_io().as_ref(), &skill_dir).expect("load skill");
+        assert_eq!(skill.categories, vec!["工具>信息查询"]);
+        let json = serde_json::to_string(&skill).unwrap();
+        assert!(json.contains("\"categories\":[\"工具>信息查询\"]"), "{json}");
+
+        // 没有分类时不下发该字段（旧 JSON 形状不变）。
+        let plain_dir = tmp.path().join("plain");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(
+            plain_dir.join("SKILL.md"),
+            "---\nname: plain\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+        let plain = load_skill_from_dir(crate::env::process_io().as_ref(), &plain_dir)
+            .expect("load plain skill");
+        assert!(plain.categories.is_empty());
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("categories"), "{plain_json}");
     }
 
     // ── `>` folded block scalar ──

@@ -935,6 +935,23 @@ pub struct OrgPluginView {
     pub preview: Option<pointer_core::skills::org_sync::OrgPluginPreview>,
 }
 
+/// 管理端配置的推荐位（技能 / 专家，有序 slug 列表）。
+#[derive(serde::Serialize)]
+pub struct OrgRecommendationsView {
+    pub skills: Vec<String>,
+    pub experts: Vec<String>,
+}
+
+/// 读上次同步下来的推荐位（不联网）。未配置 / 老控制面 → 空列表。
+#[tauri::command]
+pub fn get_org_recommendations() -> OrgRecommendationsView {
+    use pointer_core::skills::org_sync::{read_catalog_recommended, PackageKind};
+    OrgRecommendationsView {
+        skills: read_catalog_recommended(PackageKind::Skill),
+        experts: read_catalog_recommended(PackageKind::Plugin),
+    }
+}
+
 /// 列出企业提供的插件（读上次同步下来的目录缓存，不联网）。
 #[tauri::command]
 pub fn list_org_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<OrgPluginView>, String> {

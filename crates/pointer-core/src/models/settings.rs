@@ -4757,6 +4757,14 @@ pub struct SkillDef {
     pub display_name: String,
     pub description: String,
     pub tags: Vec<String>,
+    /// 技能分类（`SKILL.md` 的 `category` / `categories`，或控制面目录下发）。
+    /// 值保持原文（如 `productivity`、`工具>信息查询`），规范化交给前端。
+    #[serde(
+        default,
+        rename = "categories",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub categories: Vec<String>,
     #[serde(
         default,
         rename = "systemPrompt",
@@ -4828,6 +4836,7 @@ impl Default for SkillDef {
             display_name: String::new(),
             description: String::new(),
             tags: Vec::new(),
+            categories: Vec::new(),
             system_prompt: String::new(),
             tool_names: Vec::new(),
             scenario: String::new(),

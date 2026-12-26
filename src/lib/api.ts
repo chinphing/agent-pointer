@@ -316,6 +316,8 @@ export interface RuntimeApi {
   ): Promise<import('../types/chat').OrgSkillInstallStatus[]>
   /** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
   refreshOrgCatalog(): Promise<void>
+  /** 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地缓存，不联网）。 */
+  getOrgRecommendations(): Promise<import('../types/chat').OrgRecommendations>
   /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
   getEffectiveSkillIds(agentId: string): Promise<import('../types/chat').EffectiveSkillIds>
   importSkillZip(file: File): Promise<SkillImportResult>
@@ -516,6 +518,7 @@ export const reloadSkillMeta = api.reloadSkillMeta
 export const listAvailableOrgSkills = api.listAvailableOrgSkills
 export const getOrgSkillInstallStatus = api.getOrgSkillInstallStatus
 export const refreshOrgCatalog = api.refreshOrgCatalog
+export const getOrgRecommendations = api.getOrgRecommendations
 export const getEffectiveSkillIds = api.getEffectiveSkillIds
 export const importSkillZip = api.importSkillZip
 export const probeExternalSkills = api.probeExternalSkills

@@ -1050,6 +1050,8 @@ export interface SkillDef {
   disableModelInvocation?: boolean
   /** 技能包内头像文件路径（`avatars/*` / `assets/avatar.png`）；没有头像时缺省。 */
   avatar?: string | null
+  /** 技能分类（frontmatter `category` / `categories`，原文值；前端规范化后展示）。 */
+  categories?: string[]
 }
 
 /**
@@ -1071,6 +1073,8 @@ export interface AvailableOrgSkill {
   enabled: boolean
   /** 控制面头像地址（`/auth/partner/skills/<slug>/<version>/avatar`）；没有头像时为空串。 */
   avatarUrl?: string
+  /** 平台技能分类（目录元数据；旧缓存可能没有）。 */
+  categories?: string[]
 }
 
 /**
@@ -1083,6 +1087,16 @@ export interface OrgSkillInstallStatus {
   installed: boolean
   /** 落盘后的技能定义；未落盘时缺省。 */
   skill?: SkillDef
+}
+
+/**
+ * 管理端配置的推荐位（有序 slug 列表，读本地目录缓存，不联网）。
+ *
+ * 未配置 / 老控制面 → 两个列表都是空数组（客户端推荐区整段隐藏）。
+ */
+export interface OrgRecommendations {
+  skills: string[]
+  experts: string[]
 }
 
 export interface ExternalSkillSource {

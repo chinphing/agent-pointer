@@ -505,6 +505,12 @@ async fn list_packages(
                 segment, resource.slug, version.version
             ),
         });
+        // 技能分类：资源 payload 的 `categories`（数组或字符串）或 `category`（字符串），
+        // 去空去重后下发；值保持原文，规范化交给客户端。
+        // 与 description 同理，不进 catalogHash。
+        if kind == KIND_SKILL {
+            item["categories"] = json!(payload_categories(payload.as_ref()));
+        }
         // 资源头像（技能 / 插件 / 连接器同一套）：只有独立头像文件已落盘时才下发
         // （客户端拿到才发头像请求）。与 description 同理，不进 catalogHash，
         // 避免补头像导致客户端误判目录变化。
@@ -552,7 +558,71 @@ async fn list_packages(
     keys.sort();
     let catalog_hash = sha256_hex(keys.join("\n").as_bytes())[..16].to_string();
 
-    Ok(json!({ segment: items, "catalogHash": catalog_hash }))
+    // 推荐位：管理端按 kind 配置的有序 slug 清单，过滤到当前可见且启用的资源
+    // （`items` 已按 enabled + 可见授权筛过）。不进 catalogHash：推荐变化不应触发
+    // 客户端重新同步包。
+    let recommended: Vec<String> = if kind == KIND_SKILL || kind == KIND_PLUGIN {
+        let configured =
+            crate::recommendations::get(&state.store, &state.config.tenant_id, kind).await?;
+        let available: std::collections::HashSet<&str> = items
+            .iter()
+            .filter_map(|item| item["slug"].as_str())
+            .collect();
+        configured
+            .into_iter()
+            .filter(|slug| available.contains(slug.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut body = json!({ segment: items, "catalogHash": catalog_hash });
+    if kind == KIND_SKILL || kind == KIND_PLUGIN {
+        body["recommended"] = json!(recommended);
+    }
+    Ok(body)
+}
+
+/// 技能分类：payload 的 `categories`（数组或字符串）与 `category`（字符串）合并，
+/// 去空、去重（保序）。值保持原文（如 `工具>信息查询`），规范化交给前端。
+fn payload_categories(payload: Option<&Value>) -> Vec<String> {
+    let Some(payload) = payload else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let text = raw.trim();
+        if !text.is_empty() && !out.iter().any(|existing| existing == text) {
+            out.push(text.to_string());
+        }
+    };
+    if let Some(value) = payload.get("categories") {
+        match value {
+            // 字符串既可能是单个分类，也可能是老数据里的 JSON 数组字符串。
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(Value::Array(items)) => {
+                    for item in &items {
+                        if let Some(text) = item.as_str() {
+                            push(text);
+                        }
+                    }
+                }
+                _ => push(s),
+            },
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        push(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::String(s)) = payload.get("category") {
+        push(s);
+    }
+    out
 }
 
 async fn download_package(
@@ -1299,6 +1369,86 @@ quickPrompts = "[{\"zh\":\"示例问题\",\"en\":\"Example\"}]"
             user_list.0["catalogHash"].as_str().expect("hash"),
             org_hash,
             "连接器 scope 必须计入 catalogHash"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// 目录要下发技能分类（payload 的 `categories` / `category`），且它不得影响
+    /// `catalogHash`：同一版本只补分类时，客户端不能被判成「目录变了」。
+    #[tokio::test]
+    async fn skills_listing_ships_categories_without_touching_catalog_hash() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-categories");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let skill = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_SKILL,
+            "travel",
+            "差旅报销",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("skill");
+
+        let zip = versions::build_test_zip("# travel", &[]);
+        let version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &skill.id,
+            "1.0.0",
+            &zip,
+            Some(&uid),
+        )
+        .await
+        .expect("version");
+        grants::replace_grants(&state.store, &skill.id, &[Principal::All])
+            .await
+            .expect("grant");
+        versions::publish(&state.store, &skill.id, &version.id)
+            .await
+            .expect("publish");
+
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        // 没填分类：字段必须在，值为空数组（客户端 serde(default) 兜底）。
+        let list = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        assert_eq!(list.0["skills"][0]["categories"], json!([]));
+        let baseline_hash = list.0["catalogHash"].as_str().expect("hash").to_string();
+
+        // payload 带 categories 数组 + category 字符串：合并、去空、去重。
+        resources::update_meta(
+            &state.store,
+            &skill.id,
+            "差旅报销",
+            "",
+            r#"{"categories":["工具>信息查询","investment-finance","  "],"category":"investment-finance"}"#,
+        )
+        .await
+        .expect("meta payload");
+        let list = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        assert_eq!(
+            list.0["skills"][0]["categories"],
+            json!(["工具>信息查询", "investment-finance"])
+        );
+        assert_eq!(
+            list.0["catalogHash"].as_str(),
+            Some(baseline_hash.as_str()),
+            "补分类不能改 catalogHash"
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -2469,6 +2619,94 @@ quickPrompts = "[{\"zh\":\"示例问题\",\"en\":\"Example\"}]"
             .expect_err("no avatar"),
             ApiError::NotFound(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// 推荐位：按管理端配置顺序下发，只保留当前可见且启用的资源；不进 catalogHash。
+    #[tokio::test]
+    async fn skills_listing_ships_recommended_in_configured_order_without_touching_hash() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-recommended");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        for slug in ["docx", "deep-research", "hidden", "disabled"] {
+            let skill = resources::create(
+                &state.store,
+                DEFAULT_TENANT,
+                resources::KIND_SKILL,
+                slug,
+                slug,
+                "",
+                None,
+                "{}",
+                None,
+            )
+            .await
+            .expect("skill");
+            let zip = versions::build_test_zip("# test", &[]);
+            let version = versions::add_version(
+                &state.store,
+                &data_dir,
+                &skill.id,
+                "1.0.0",
+                &zip,
+                Some(&uid),
+            )
+            .await
+            .expect("version");
+            if slug != "hidden" {
+                grants::replace_grants(&state.store, &skill.id, &[Principal::All])
+                    .await
+                    .expect("grant");
+            }
+            versions::publish(&state.store, &skill.id, &version.id)
+                .await
+                .expect("publish");
+            // 发布会把资源置为启用；`disabled` 发布后再停用。
+            if slug == "disabled" {
+                resources::set_enabled(&state.store, &skill.id, false)
+                    .await
+                    .expect("disable");
+            }
+        }
+
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        // 未配置：顶层 recommended 为空数组。
+        let plain = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        assert_eq!(plain.0["recommended"], json!([]));
+        let baseline_hash = plain.0["catalogHash"].as_str().expect("hash").to_string();
+
+        crate::recommendations::set(
+            &state.store,
+            DEFAULT_TENANT,
+            crate::recommendations::KIND_SKILL,
+            &[
+                "deep-research".to_string(),
+                "missing".to_string(),
+                "hidden".to_string(),
+                "disabled".to_string(),
+                "docx".to_string(),
+            ],
+        )
+        .await
+        .expect("set recommendations");
+
+        let list = skills(State(state.clone()), headers).await.expect("list");
+        assert_eq!(list.0["recommended"], json!(["deep-research", "docx"]));
+        assert_eq!(
+            list.0["catalogHash"].as_str(),
+            Some(baseline_hash.as_str()),
+            "推荐位不能计入 catalogHash"
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

@@ -48,6 +48,8 @@ export interface PluginView {
   defaultInitPrompt?: PluginTag | null
   /** 专家自带技能摘要（只读，按名称排序；不进入常规技能列表）。 */
   skills?: PluginSkill[]
+  /** 专家分类 id（manifest `metadata.categoryId`，原文值）。 */
+  categoryId?: string | null
 }
 
 /** 插件作用域。`server` = 运维投放在 `{app_data}/server-plugins`，只读。 */
@@ -112,4 +114,6 @@ export interface OrgPluginPreview {
   defaultInitPrompt?: PluginTag | null
   skills: PluginSkill[]
   isExpert: boolean
+  /** 专家分类 id（manifest `metadata.categoryId`）。 */
+  categoryId?: string | null
 }

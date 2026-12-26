@@ -11,6 +11,7 @@
     "members": "Members",
     "roles": "Roles",
     "resources": "Resources",
+    "recommendations": "Recommendations",
     "usage": "Usage",
     "audit": "Audit",
     "releases": "App updates",
@@ -538,6 +539,23 @@
     "skill.version.upload": "Upload version",
     "skill.version.publish": "Publish version",
     "usage.quota": "Change quota"
+  },
+  "recommendations": {
+    "subtitle": "Configure the client's “Recommended skills / experts” order: everything listed is shown, in this order.",
+    "skillsTitle": "Recommended skills",
+    "skillsHint": "Add from skill resources; the order here is the client display order.",
+    "expertsTitle": "Recommended experts",
+    "expertsHint": "Add from plugin resources; the order here is the client display order.",
+    "pickPlaceholder": "Pick a resource to add",
+    "add": "Add",
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "remove": "Remove",
+    "empty": "No recommendations yet — the client hides the whole section.",
+    "save": "Save",
+    "saving": "Saving…",
+    "saved": "Recommendations saved",
+    "readonlyHint": "This account cannot edit recommendations (system:write) — read only."
   },
   "resources": {
     "title": "Resources",

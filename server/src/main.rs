@@ -1031,6 +1031,7 @@ async fn run() -> anyhow::Result<()> {
         )
         .route("/api/skills/:skill_id/avatar", get(skill_avatar))
         .route("/api/org/refresh", post(refresh_org_catalog))
+        .route("/api/org/recommendations", get(get_org_recommendations))
         .route("/api/skills/effective", get(get_effective_skill_ids))
         .route("/api/skills/external-probe", get(probe_external_skills))
         .route("/api/skills/import-external", post(import_external_skills))
@@ -1643,6 +1644,18 @@ async fn refresh_org_catalog(
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地目录缓存，不联网）。
+async fn get_org_recommendations(
+    State(state): State<ServerState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_platform_access(&state)?;
+    use pointer_core::skills::org_sync::{read_catalog_recommended, PackageKind};
+    Ok(Json(serde_json::json!({
+        "skills": read_catalog_recommended(PackageKind::Skill),
+        "experts": read_catalog_recommended(PackageKind::Plugin),
+    })))
 }
 
 /// 某 agent 的最终技能启用列表（与运行时 `build_plan` 同源）。

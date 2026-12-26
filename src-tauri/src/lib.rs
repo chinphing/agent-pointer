@@ -592,6 +592,7 @@ pub fn run() {
             commands::org_skill_install_status,
             commands::skill_org_avatar,
             commands::refresh_org_catalog,
+            commands::get_org_recommendations,
             commands::reload_skill_meta,
             commands::get_effective_skill_ids,
             commands::import_skill_zip,

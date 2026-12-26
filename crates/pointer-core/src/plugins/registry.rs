@@ -599,6 +599,9 @@ pub struct PluginView {
     pub avatar: Option<String>,
     /// 专家领域标签（WorkBuddy 转换包 metadata.tags），最多 3 个。
     pub tags: Vec<PluginTagView>,
+    /// 插件分类 id（manifest `metadata.categoryId`，值保持原文）；空串当缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
     /// 专家示例问题（WorkBuddy metadata.quickPrompts），最多 6 条。
     pub quick_prompts: Vec<PluginTagView>,
     /// 专家召唤时默认填入输入框的示例（WorkBuddy metadata.defaultInitPrompt）。
@@ -632,6 +635,7 @@ impl PluginView {
             avatar: plugin_avatar_path(&record.dir)
                 .map(|p| p.to_string_lossy().into_owned()),
             tags: plugin_tags(&record.manifest),
+            category_id: plugin_category_id(&record.manifest),
             quick_prompts: plugin_prompt_list(&record.manifest, "quickPrompts", 6),
             default_init_prompt: plugin_prompt_list(&record.manifest, "defaultInitPrompt", 1)
                 .into_iter()
@@ -750,6 +754,23 @@ pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 元素可能是 `{zh, en}` 或纯字符串。只取前 3 个用于卡片展示。
 pub(crate) fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
     plugin_prompt_list(manifest, "tags", 3)
+}
+
+/// 插件分类 id：manifest `metadata.categoryId`。
+///
+/// TOML 里可能是普通字符串，也可能是 JSON 转义过的字符串（`"\"工具\""`），两种都认；
+/// 空串 / 非字符串当缺省。
+pub(crate) fn plugin_category_id(manifest: &PluginManifest) -> Option<String> {
+    let raw = manifest.metadata.as_ref()?.get("categoryId")?;
+    let text = match raw {
+        serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(serde_json::Value::String(inner)) => inner,
+            _ => s.clone(),
+        },
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 pub(crate) fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Value> {
@@ -1263,6 +1284,52 @@ source = "workbuddy-expert"
             &AuthStore::default(),
         );
         assert!(!PluginView::from_record(&plain_record).is_expert);
+    }
+
+    #[test]
+    fn plugin_view_reads_category_id_from_manifest_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 普通字符串
+        let plain = format!("{VALID}\n[metadata]\ncategoryId = \"investment-finance\"\n");
+        let dir = write_plugin(tmp.path(), &plain);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let view = PluginView::from_record(&record);
+        assert_eq!(view.category_id.as_deref(), Some("investment-finance"));
+        let json = serde_json::to_string(&view).expect("serialize view");
+        assert!(json.contains("\"categoryId\":\"investment-finance\""), "{json}");
+
+        // TOML 里 JSON 转义过的字符串也认
+        let escaped = format!("{VALID}\n[metadata]\ncategoryId = \"\\\"工具>信息查询\\\"\"\n");
+        let dir = write_plugin(tmp.path(), &escaped);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        assert_eq!(
+            PluginView::from_record(&record).category_id.as_deref(),
+            Some("工具>信息查询")
+        );
+
+        // 空串 / 缺省：None，且不下发该字段
+        let empty = format!("{VALID}\n[metadata]\ncategoryId = \"  \"\n");
+        let dir = write_plugin(tmp.path(), &empty);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let view = PluginView::from_record(&record);
+        assert_eq!(view.category_id, None);
+        let json = serde_json::to_string(&view).expect("serialize view");
+        assert!(!json.contains("categoryId"), "{json}");
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub mod legal;
 pub mod oauth;
 pub mod password;
 pub mod rbac;
+pub mod recommendations;
 pub mod releases;
 pub mod resources;
 pub mod schema;

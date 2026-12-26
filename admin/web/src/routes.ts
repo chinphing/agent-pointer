@@ -165,6 +165,14 @@ export const ROUTES: AdminRoute[] = [
     order: 40,
   },
   {
+    path: '/admin/recommendations',
+    titleKey: 'nav.recommendations',
+    component: () => import('./pages/Recommendations.vue'),
+    perm: 'system:read',
+    section: 'console',
+    order: 45,
+  },
+  {
     path: '/admin/releases',
     titleKey: 'nav.releases',
     component: () => import('./pages/Releases.vue'),

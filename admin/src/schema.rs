@@ -15,7 +15,7 @@ use sqlx::{Any, Row};
 use crate::db::{now_ts, AdminStore, Backend};
 use crate::rbac;
 
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 pub const DEFAULT_TENANT: &str = "default";
 
 const DDL_V1: &[&str] = &[
@@ -404,6 +404,20 @@ const DDL_V21: &[&str] = &[
     "CREATE INDEX idx_oauth_device_expires ON oauth_device_codes(expires_at)",
 ];
 
+/// v22：推荐位配置（技能 / 专家）。
+///
+/// 每租户每类（`kind` = 资源 `kind`：`skill` / `plugin`）一行，存一份**有序** slug 列表。
+/// 客户端推荐区只按这份配置展示，不再有前端静态白名单。
+const DDL_V22: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS recommendations (
+        tenant_id  VARCHAR(64) NOT NULL DEFAULT 'default',
+        kind       VARCHAR(16) NOT NULL,
+        slugs_json TEXT$8000 NOT NULL,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (tenant_id, kind)
+    )",
+];
+
 const DDL_V16: &[&str] = &[
     "DROP TABLE IF EXISTS conversation_snapshots",
     "CREATE TABLE IF NOT EXISTS conversation_threads (
@@ -744,6 +758,16 @@ pub async fn migrate(store: &AdminStore) -> Result<()> {
                 .with_context(|| format!("apply admin schema v21: {}", first_line(stmt)))?;
         }
         write_version(store, 21).await?;
+    }
+
+    if read_version(store).await? < 22 {
+        for stmt in DDL_V22 {
+            store
+                .exec(&adapt(stmt, store.backend))
+                .await
+                .with_context(|| format!("apply admin schema v22: {}", first_line(stmt)))?;
+        }
+        write_version(store, 22).await?;
     }
 
     // 私有仓的迁移段：版本号从 9000 起，与开源仓的 1..n 互不干扰。

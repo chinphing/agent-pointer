@@ -11,6 +11,7 @@
     "members": "成员",
     "roles": "角色",
     "resources": "资源",
+    "recommendations": "推荐位",
     "usage": "用量",
     "audit": "审计",
     "releases": "应用更新",
@@ -538,6 +539,23 @@
     "skill.version.upload": "上传版本",
     "skill.version.publish": "发布版本",
     "usage.quota": "改配额"
+  },
+  "recommendations": {
+    "subtitle": "配置客户端「推荐技能 / 推荐专家」的展示顺序：配置几项就展示几项，按此顺序排列。",
+    "skillsTitle": "推荐技能",
+    "skillsHint": "从技能资源里添加；顺序即客户端展示顺序。",
+    "expertsTitle": "推荐专家",
+    "expertsHint": "从插件资源里添加；顺序即客户端展示顺序。",
+    "pickPlaceholder": "选择要添加的资源",
+    "add": "添加",
+    "moveUp": "上移",
+    "moveDown": "下移",
+    "remove": "移除",
+    "empty": "还没有推荐项，客户端推荐区会整段隐藏。",
+    "save": "保存",
+    "saving": "保存中…",
+    "saved": "推荐位已保存",
+    "readonlyHint": "当前账号没有修改推荐位的权限（system:write），只能查看。"
   },
   "resources": {
     "title": "资源",

@@ -6504,9 +6504,11 @@ mod active_main_task_board_tests {
                 library: "org".into(),
                 url: "/auth/partner/skills/travel/1.0.0/download".into(),
                 avatar_url: String::new(),
+                categories: Vec::new(),
                 preview: None,
             }],
             catalog_hash: "c1".into(),
+            recommended: Vec::new(),
         };
         std::fs::write(
             cache.join(".org_catalog.json"),

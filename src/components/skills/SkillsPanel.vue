@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Loader2, Plus } from 'lucide-vue-next'
+import { Plus } from 'lucide-vue-next'
 import PanelHeader from '../settings/PanelHeader.vue'
-import PanelGlyph from '../settings/PanelGlyph.vue'
 import PanelSearch from '../settings/PanelSearch.vue'
-import PanelTabs from '../settings/PanelTabs.vue'
+import SkillCard from './SkillCard.vue'
+import type { SkillCard as SkillCardModel } from './skillCard'
 import { skillMatchesAvailable, useSkillsStore } from '../../stores/skills'
-import { iconForAgentAvatar } from '../../lib/agentIcons'
 import { refreshOrgCatalog, skillOrgAvatarPath } from '../../lib/api'
 import { isTauriRuntime } from '../../lib/runtime'
 import { skillAvatarSrc, skillOrgAvatarSrc } from '../../lib/summonAvatars'
+import { skillCategoriesFor, skillCategoryLabel } from '../../lib/catalogCategories'
+import { useOrgRecommendationsStore } from '../../stores/orgRecommendations'
+import { usePinnedSkills } from '../../lib/pinned'
 import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
 
 const { t } = useI18n()
@@ -24,36 +26,35 @@ const AGENT_LABEL_KEYS: Record<(typeof AGENT_TAB_IDS)[number], string> = {
   computer: 'skills.agentComputer'
 }
 
+type EnabledFilter = 'all' | 'enabled' | 'disabled'
+
 const skills = useSkillsStore()
+const orgRecommendations = useOrgRecommendationsStore()
+const pinned = usePinnedSkills()
 const q = ref('')
 const importing = ref(false)
 const loading = ref(false)
 const importMessage = ref('')
 const selectedAgentId = ref<string>('general')
-/** Source filter: all / user / system / org / external */
-const sourceFilter = ref<string>('all')
+/** 分类筛选：`all` 或技能规范分类 id。 */
+const selectedCategory = ref<string>('all')
+/** 启用状态筛选：全部 / 已启用 / 未启用（与分类、搜索叠加）。 */
+const enabledFilter = ref<EnabledFilter>('all')
 
 const currentAgentId = computed(() => selectedAgentId.value)
 
 const agentTabs = computed(() =>
   AGENT_TAB_IDS.map(id => ({
     id,
-    label: t(AGENT_LABEL_KEYS[id]),
-    icon: iconForAgentAvatar(id)
+    label: t(AGENT_LABEL_KEYS[id])
   }))
 )
 
-const sourceFilters = computed(() =>
-  (
-    [
-      ['all', 'skills.sourceAll'],
-      ['user', 'skills.sourceUser'],
-      ['system', 'skills.sourceSystem'],
-      ['org', 'skills.sourceOrg'],
-      ['external', 'skills.sourceExternal']
-    ] as const
-  ).map(([id, key]) => ({ id, label: t(key) }))
-)
+const enabledFilterOptions = computed<{ id: EnabledFilter; label: string }[]>(() => [
+  { id: 'all', label: t('skills.filterAll') },
+  { id: 'enabled', label: t('skills.filterEnabled') },
+  { id: 'disabled', label: t('skills.filterDisabled') }
+])
 
 onMounted(async () => {
   // 启动时 App.vue 已把本地技能与企业目录拉进内存：进面板直接复用，不再全量刷新。
@@ -61,11 +62,15 @@ onMounted(async () => {
     if (!skills.effective[currentAgentId.value]) {
       await skills.loadEffectiveIds(currentAgentId.value)
     }
+    // 推荐位通常已随启动加载；单测 / 直接挂载时兜底拉一次。
+    void orgRecommendations.load()
     return
   }
   // 还没走过启动加载（如单测直接挂载）：退回全量刷新。
   // 先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。
   await refreshOrgCatalog().catch(() => {})
+  // 目录刷新后再读推荐位（读本地缓存，不联网）。
+  void orgRecommendations.load(true)
   await refreshSkills()
 })
 
@@ -103,15 +108,6 @@ function skillSource(skill: SkillDef): { label: string; kind: string; title: str
   }
 }
 
-function sourceClass(kind: string): string {
-  switch (kind) {
-    case 'org':
-      return 'bg-[#EEF5FF] text-[#1677FF]'
-    default:
-      return 'bg-[#F2F2F5] text-[#6E6E76]'
-  }
-}
-
 async function refreshSkills() {
   loading.value = true
   try {
@@ -129,28 +125,9 @@ function skillLabel(skill: SkillDef): string {
   return skill.displayName?.trim() || skill.name
 }
 
-const filtered = computed(() => {
-  const keyword = q.value.trim().toLowerCase()
-  return visibleSkills.value.filter(skill => {
-    if (sourceFilter.value !== 'all' && skillSource(skill).kind !== sourceFilter.value) return false
-    if (!keyword) return true
-    return (
-      skillLabel(skill).toLowerCase().includes(keyword) ||
-      skill.name.toLowerCase().includes(keyword) ||
-      skill.description.toLowerCase().includes(keyword) ||
-      skill.tags.join(' ').toLowerCase().includes(keyword)
-    )
-  })
-})
-
 function skillEnabled(skillId: string): boolean {
   return skills.enabledIdsForAgent(currentAgentId.value).includes(skillId)
 }
-
-/** 本地已安装的企业技能数（下方列表）；企业页签总数 = 已安装 + 可启用。 */
-const installedOrgCount = computed(
-  () => visibleSkills.value.filter(s => skillSource(s).kind === 'org').length
-)
 
 /**
  * 后端 `available` 可能短暂包含已落盘的技能（下载刚完成的那一帧）：
@@ -162,37 +139,11 @@ const visibleAvailable = computed(() =>
   )
 )
 
-/** 企业「可启用」（目录里还没下载）的技能只在「全部 / 企业」页签下渲染，计数与渲染保持一致。 */
-function sourceCount(id: string): number {
-  const availableCount = visibleAvailable.value.length
-  if (id === 'all') return visibleSkills.value.length + availableCount
-  if (id === 'org') return installedOrgCount.value + availableCount
-  return visibleSkills.value.filter(s => skillSource(s).kind === id).length
-}
-
-const sourceTabs = computed(() =>
-  sourceFilters.value.map(f => ({ id: f.id, label: f.label, count: sourceCount(f.id) }))
-)
-
 function toggleSkill(skill: SkillDef) {
   skills.toggleForAgent(currentAgentId.value, skill.id)
 }
 
 // ── 可启用（企业目录里有、还没下载）──
-
-/** 未下载的技能没有标签/工具名，只有目录元数据；按来源与搜索词过滤。 */
-const filteredAvailable = computed(() => {
-  if (sourceFilter.value !== 'all' && sourceFilter.value !== 'org') return []
-  const keyword = q.value.trim().toLowerCase()
-  return visibleAvailable.value.filter(item => {
-    if (!keyword) return true
-    return (
-      item.name.toLowerCase().includes(keyword) ||
-      item.slug.toLowerCase().includes(keyword) ||
-      item.description.toLowerCase().includes(keyword)
-    )
-  })
-})
 
 /** 企业技能头像本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
 const orgAvatars = ref<Record<string, string>>({})
@@ -236,15 +187,6 @@ watch(
   }
 )
 
-// 只为当前可见的「可启用」卡片解析头像。
-watch(
-  filteredAvailable,
-  items => {
-    for (const item of items) void resolveOrgAvatar(item.slug)
-  },
-  { immediate: true }
-)
-
 function availableEnabled(item: AvailableOrgSkill): boolean {
   return skills.availableEnabled(currentAgentId.value, item)
 }
@@ -262,84 +204,191 @@ async function toggleAvailable(item: AvailableOrgSkill) {
   }
 }
 
-// ── 统一列表：已安装 + 可启用（企业目录），按「用户可见名称」稳定排序 ──
-
-interface SkillCard {
-  /** 稳定 key：`kind:id`，同名的排序兜底，也用作 v-for key。 */
-  key: string
-  kind: 'installed' | 'available'
-  id: string
-  /** 用户可见名称（已安装 = displayName/name；可启用 = 目录显示名/slug）。 */
-  label: string
-  description: string
-  descriptionTitle: string
-  enabled: boolean
-  /** 可启用项正在下载：switch 禁用并显示旋转指示。 */
-  busy: boolean
-  avatarSrc: string | null
-  skill?: SkillDef
-  item?: AvailableOrgSkill
-}
+// ── 统一列表：已安装 + 可启用（企业目录），按「置顶优先 + 用户可见名称」排序 ──
 
 /** 可见名称排序：自然序 + 忽略大小写/变音，中英文都按用户看到的名称排。 */
 const labelCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
-function compareCards(a: SkillCard, b: SkillCard): number {
-  return labelCollator.compare(a.label, b.label) || a.key.localeCompare(b.key)
+/** 已安装技能的目录 slug（落盘目录名优先，其次包内 name）；分类与置顶都以它为稳定键。 */
+function installedSlug(skill: SkillDef): string {
+  const dir = (skill.source ?? '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .pop() ?? ''
+  return dir.trim() || skill.name.trim() || skill.id
 }
 
-/**
- * 已安装与可启用合并成一张列表：两边的排序键都是「可见名称」，
- * 所以启用/下载完成后条目从可启用变成已安装，位置保持不变。
- */
-const unifiedSkills = computed<SkillCard[]>(() => {
-  const cards: SkillCard[] = []
-  for (const skill of filtered.value) {
+/** 已安装技能的分类：后端 `categories` 优先，其次按目录 slug / 包名查兜底表。 */
+function installedCategories(skill: SkillDef): string[] {
+  const slug = installedSlug(skill)
+  const fromSlug = skillCategoriesFor(slug, skill.categories)
+  if (fromSlug.length) return fromSlug
+  if (slug !== skill.name) return skillCategoriesFor(skill.name, skill.categories)
+  return []
+}
+
+/** 全部卡片（未按搜索 / 分类 / 启用状态过滤）：分类计数与推荐区都基于它。 */
+const allSkillCards = computed<SkillCardModel[]>(() => {
+  const cards: SkillCardModel[] = []
+  for (const skill of visibleSkills.value) {
     const label = skillLabel(skill)
     cards.push({
       key: `installed:${skill.id}`,
       kind: 'installed',
       id: skill.id,
+      pinId: installedSlug(skill),
       label,
       description: skill.description,
       descriptionTitle: `${skillSource(skill).label} · ${skill.description}`,
+      categories: installedCategories(skill),
       enabled: skillEnabled(skill.id),
       busy: false,
       avatarSrc: skillAvatarSrc(skill.id, skill.avatar),
       skill
     })
   }
-  for (const item of filteredAvailable.value) {
+  for (const item of visibleAvailable.value) {
     const label = item.name.trim() || item.slug
     const description = item.description || item.slug
     cards.push({
       key: `available:${item.id}`,
       kind: 'available',
       id: item.id,
+      pinId: item.slug.trim() || item.id,
       label,
       description,
       descriptionTitle: description,
+      categories: skillCategoriesFor(item.slug, item.categories),
       enabled: availableEnabled(item),
       busy: availableBusy(item),
       avatarSrc: orgSkillAvatarSrc(item),
       item
     })
   }
-  return cards.sort(compareCards)
+  return cards
 })
 
+// 只为「可启用」卡片解析头像。
+watch(
+  () => allSkillCards.value.filter(card => card.kind === 'available'),
+  items => {
+    for (const card of items) {
+      if (card.item) void resolveOrgAvatar(card.item.slug)
+    }
+  },
+  { immediate: true }
+)
+
+const keyword = computed(() => q.value.trim().toLowerCase())
+
+function matchesKeyword(card: SkillCardModel): boolean {
+  const k = keyword.value
+  if (!k) return true
+  if (card.label.toLowerCase().includes(k) || card.description.toLowerCase().includes(k)) return true
+  if (card.skill) {
+    const skill = card.skill
+    return (
+      skill.name.toLowerCase().includes(k) ||
+      skill.description.toLowerCase().includes(k) ||
+      skill.tags.join(' ').toLowerCase().includes(k)
+    )
+  }
+  if (card.item) return card.item.slug.toLowerCase().includes(k)
+  return false
+}
+
+function matchesCategory(card: SkillCardModel): boolean {
+  return selectedCategory.value === 'all' || card.categories.includes(selectedCategory.value)
+}
+
+function matchesEnabled(card: SkillCardModel): boolean {
+  if (enabledFilter.value === 'all') return true
+  return enabledFilter.value === 'enabled' ? card.enabled : !card.enabled
+}
+
+function isCardPinned(card: SkillCardModel): boolean {
+  return pinned.isPinned(card.pinId)
+}
+
+function compareCards(a: SkillCardModel, b: SkillCardModel): number {
+  const aPinned = isCardPinned(a)
+  const bPinned = isCardPinned(b)
+  if (aPinned !== bPinned) return aPinned ? -1 : 1
+  return labelCollator.compare(a.label, b.label) || a.key.localeCompare(b.key)
+}
+
+/** 分类芯片：全部 + 有技能的分类（按数量降序）。 */
+const categoryChips = computed(() => {
+  const counts = new Map<string, number>()
+  for (const card of allSkillCards.value) {
+    for (const id of card.categories) counts.set(id, (counts.get(id) ?? 0) + 1)
+  }
+  const rest = [...counts.entries()]
+    .map(([id, count]) => ({ id, label: skillCategoryLabel(id), count }))
+    .sort((a, b) => b.count - a.count || labelCollator.compare(a.label, b.label))
+  return [{ id: 'all', label: t('skills.filterAll'), count: allSkillCards.value.length }, ...rest]
+})
+
+// 选中分类不再存在（数据刷新 / 技能被删）时回退「全部」。
+watch(
+  categoryChips,
+  chips => {
+    if (selectedCategory.value === 'all') return
+    if (!chips.some(chip => chip.id === selectedCategory.value)) selectedCategory.value = 'all'
+  },
+  { immediate: true }
+)
+
+const unifiedSkills = computed<SkillCardModel[]>(() =>
+  allSkillCards.value
+    .filter(card => matchesKeyword(card) && matchesCategory(card) && matchesEnabled(card))
+    .sort(compareCards)
+)
+
+/** 推荐池：按管理端配置顺序匹配当前可见卡片（配置几项就展示几项）。 */
+const recommendedPool = computed<SkillCardModel[]>(() => {
+  const bySlug = new Map<string, SkillCardModel>()
+  for (const card of allSkillCards.value) {
+    if (!bySlug.has(card.pinId)) bySlug.set(card.pinId, card)
+  }
+  const seen = new Set<string>()
+  const out: SkillCardModel[] = []
+  for (const slug of orgRecommendations.skills) {
+    const card = bySlug.get(slug)
+    if (card && !seen.has(card.pinId)) {
+      seen.add(card.pinId)
+      out.push(card)
+    }
+  }
+  return out
+})
+
+/** 推荐区只在「无搜索、分类=全部、启用=全部」且池非空时展示。 */
+const showRecommended = computed(
+  () =>
+    !keyword.value &&
+    selectedCategory.value === 'all' &&
+    enabledFilter.value === 'all' &&
+    recommendedPool.value.length > 0
+)
+
 /** 已安装卡片整卡可点（切换启用）；可启用卡片要下载安装包，只允许点 switch，避免误触。 */
-function onCardClick(card: SkillCard) {
+function onCardClick(card: SkillCardModel) {
   if (card.kind !== 'installed') return
   if (card.skill) toggleSkill(card.skill)
 }
 
-function onSwitchClick(card: SkillCard) {
+function onSwitchClick(card: SkillCardModel) {
   if (card.kind === 'installed') {
     if (card.skill) toggleSkill(card.skill)
     return
   }
   if (card.item) void toggleAvailable(card.item)
+}
+
+function onPinClick(card: SkillCardModel) {
+  pinned.togglePin(card.pinId)
 }
 
 async function onImportFile(event: Event) {
@@ -372,6 +421,21 @@ async function onImportFile(event: Event) {
 <template>
   <div class="space-y-5">
     <PanelHeader :title="t('skills.title')" :subtitle="t('skills.subtitle')">
+      <div class="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[hsl(var(--code-bg))] p-1">
+        <button
+          v-for="tab in agentTabs"
+          :key="tab.id"
+          type="button"
+          class="inline-flex h-8 items-center rounded-lg px-4 text-[13px] font-medium transition-colors cursor-pointer"
+          :class="selectedAgentId === tab.id
+            ? 'bg-card text-foreground shadow-sm'
+            : 'text-muted hover:text-foreground'"
+          :aria-pressed="selectedAgentId === tab.id"
+          @click="selectedAgentId = tab.id"
+        >
+          <span>{{ tab.label }}</span>
+        </button>
+      </div>
       <PanelSearch v-model="q" :placeholder="t('skills.searchPlaceholder')" />
       <label
         class="relative inline-flex h-9 shrink-0 items-center gap-1.5 overflow-hidden rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity"
@@ -397,73 +461,79 @@ async function onImportFile(event: Event) {
       {{ importMessage }}
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="min-w-0 flex-1">
-        <PanelTabs v-model="sourceFilter" :tabs="sourceTabs" />
+    <!-- 分类芯片（横向滚动）+ 右侧固定启用筛选 -->
+    <div class="flex items-center gap-3">
+      <div class="scrollbar-hide flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+        <button
+          v-for="chip in categoryChips"
+          :key="chip.id"
+          type="button"
+          class="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition-colors cursor-pointer"
+          :class="selectedCategory === chip.id
+            ? 'bg-[#1677FF] text-white'
+            : 'bg-[hsl(var(--code-bg))] text-muted hover:text-foreground'"
+          :aria-pressed="selectedCategory === chip.id"
+          :data-category-chip="chip.id"
+          @click="selectedCategory = chip.id"
+        >
+          <span>{{ chip.label }}</span>
+          <span class="tabular-nums text-[11.5px] opacity-70">{{ chip.count }}</span>
+        </button>
       </div>
       <div class="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[hsl(var(--code-bg))] p-1">
         <button
-          v-for="tab in agentTabs"
-          :key="tab.id"
+          v-for="opt in enabledFilterOptions"
+          :key="opt.id"
           type="button"
-          class="inline-flex h-8 items-center gap-1.5 rounded-lg px-4 text-[13px] font-medium transition-colors cursor-pointer"
-          :class="selectedAgentId === tab.id
+          class="inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium transition-colors cursor-pointer"
+          :class="enabledFilter === opt.id
             ? 'bg-card text-foreground shadow-sm'
             : 'text-muted hover:text-foreground'"
-          :aria-pressed="selectedAgentId === tab.id"
-          @click="selectedAgentId = tab.id"
+          :aria-pressed="enabledFilter === opt.id"
+          :data-enabled-filter="opt.id"
+          @click="enabledFilter = opt.id"
         >
-          <component :is="tab.icon" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>{{ tab.label }}</span>
+          {{ opt.label }}
         </button>
       </div>
     </div>
 
+    <!-- 推荐技能：仅无搜索 / 分类=全部 / 启用=全部时展示 -->
+    <div v-if="showRecommended" class="space-y-3" data-recommended-skills>
+      <div class="flex items-center justify-between gap-3">
+        <h3 class="text-[13px] font-semibold text-foreground">{{ t('skills.recommendedTitle') }}</h3>
+      </div>
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <SkillCard
+          v-for="card in recommendedPool"
+          :key="`recommended:${card.key}`"
+          :card="card"
+          :pinned="isCardPinned(card)"
+          recommended
+          @toggle="onSwitchClick"
+          @pin="onPinClick"
+        />
+      </div>
+    </div>
+
+    <!-- 列表分区标题：左侧「全部技能」，右侧置顶排序说明 -->
+    <div class="flex items-center justify-between gap-3" data-skills-list-header>
+      <h3 class="text-[13px] font-semibold text-foreground">{{ t('skills.allTitle') }}</h3>
+      <span class="text-[12px] text-muted">{{ t('skills.pinnedFirst') }}</span>
+    </div>
+
     <div v-if="loading" class="py-12 text-center text-sm text-muted">{{ t('skills.refreshing') }}</div>
-    <!-- 已安装 + 企业目录可启用合并为一张列表：同一排序键（可见名称）、同一种滑块开关。 -->
+    <!-- 已安装 + 企业目录可启用合并为一张列表：同一排序键（置顶优先 + 可见名称）、同一种滑块开关。 -->
     <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-      <div
+      <SkillCard
         v-for="card in unifiedSkills"
         :key="card.key"
-        :data-skill-card="card.kind === 'installed' ? card.id : undefined"
-        :data-available-skill-card="card.kind === 'available' ? card.id : undefined"
-        :role="card.kind === 'installed' ? 'button' : undefined"
-        :tabindex="card.kind === 'installed' ? 0 : undefined"
-        class="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:bg-hover/40"
-        :class="card.kind === 'installed' ? 'cursor-pointer' : ''"
-        @click="onCardClick(card)"
-        @keydown.enter.prevent="onCardClick(card)"
-      >
-        <PanelGlyph :name="card.label" :seed="card.id" size="sm" :src="card.avatarSrc" />
-        <div class="min-w-0 flex-1">
-          <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="card.label">{{ card.label }}</p>
-          <p class="mt-0.5 truncate text-[11.5px] leading-4 text-muted" :title="card.descriptionTitle">
-            {{ card.description }}
-          </p>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          class="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-          :class="card.enabled ? 'bg-[#1677FF]' : 'bg-[#E5E5EA]'"
-          :aria-checked="card.enabled"
-          :aria-busy="card.busy ? 'true' : undefined"
-          :aria-label="card.label"
-          :disabled="card.busy"
-          @click.stop="onSwitchClick(card)"
-        >
-          <Loader2
-            v-if="card.busy"
-            class="absolute inset-0 m-auto h-3 w-3 animate-spin text-white"
-            aria-hidden="true"
-          />
-          <span
-            v-else
-            class="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform"
-            :class="card.enabled ? 'translate-x-[18px]' : 'translate-x-[2px]'"
-          />
-        </button>
-      </div>
+        :card="card"
+        :pinned="isCardPinned(card)"
+        @card="onCardClick"
+        @toggle="onSwitchClick"
+        @pin="onPinClick"
+      />
       <div v-if="!unifiedSkills.length" class="py-12 text-center text-sm text-muted lg:col-span-3">
         {{ t('skills.noMatch') }}
       </div>

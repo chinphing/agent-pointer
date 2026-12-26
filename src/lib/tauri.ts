@@ -395,6 +395,13 @@ export async function refreshOrgCatalog(): Promise<void> {
   await invoke('refresh_org_catalog')
 }
 
+/** 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地缓存，不联网）。 */
+export async function getOrgRecommendations(): Promise<
+  import('../types/chat').OrgRecommendations
+> {
+  return await invoke<import('../types/chat').OrgRecommendations>('get_org_recommendations')
+}
+
 export async function importSkillZip(file: File): Promise<SkillImportResult> {
   const data = Array.from(new Uint8Array(await file.arrayBuffer()))
   return await invoke<SkillImportResult>('import_skill_zip', { zipData: data })

@@ -618,6 +618,10 @@ pub struct RemoteSkill {
     /// 空串表示没有头像；不进目录哈希，旧缓存缺这个字段也能正常反序列化。
     #[serde(default, rename = "avatarUrl")]
     pub avatar_url: String,
+    /// 技能分类（控制面从资源 payload 下发，值保持原文）。
+    /// 不进目录哈希，旧缓存缺这个字段也能正常反序列化。
+    #[serde(default)]
+    pub categories: Vec<String>,
     /// 插件详情预览（控制面发布时解析好随目录下发）；旧缓存/旧控制面缺省为 None。
     /// 不进目录哈希：补预览字段不触发客户端重同步。
     #[serde(default)]
@@ -646,6 +650,10 @@ pub struct Catalog {
     pub skills: Vec<RemoteSkill>,
     #[serde(default, rename = "catalogHash")]
     pub catalog_hash: String,
+    /// 管理端配置的推荐位 slug（有序）。未配置 / 老控制面 = 空。
+    /// 不进 `catalog_hash`，也不影响包同步。
+    #[serde(default)]
+    pub recommended: Vec<String>,
 }
 
 /// 未下载企业插件详情里的中英标签 / 提示词。
@@ -684,6 +692,9 @@ pub struct OrgPluginPreview {
     pub skills: Vec<OrgPluginPreviewSkill>,
     #[serde(default)]
     pub is_expert: bool,
+    /// 插件分类 id（manifest `metadata.categoryId`，值保持原文）；旧缓存缺省为 None。
+    #[serde(default)]
+    pub category_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1109,6 +1120,40 @@ pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
     }
 }
 
+fn read_catalog_recommended_at(root: &Path) -> Vec<String> {
+    let Ok(raw) = cache_io().read_to_string(&root.join(CATALOG_CACHE)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Catalog>(&raw)
+        .map(|c| c.recommended)
+        .unwrap_or_default()
+}
+
+/// 读上次同步下来的推荐位 slug（有序，不联网）。未同步 / 老控制面 → 空。
+///
+/// 技能读 org 缓存（`user-skills-dist` 只放 user 库条目，推荐位以 org 缓存为准，
+/// 缺失时再兜底读 user 缓存）。
+pub fn read_catalog_recommended(kind: PackageKind) -> Vec<String> {
+    match kind {
+        PackageKind::Plugin => match kind.cache_root() {
+            Ok(root) => read_catalog_recommended_at(&root),
+            Err(_) => Vec::new(),
+        },
+        PackageKind::Skill => {
+            if let Ok(root) = external::org_skills_cache_dir() {
+                let list = read_catalog_recommended_at(&root);
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+            match user_skills_dist_cache_dir() {
+                Ok(root) => read_catalog_recommended_at(&root),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+}
+
 /// 企业下发包头像缓存根：`{app_data}/org-marketplace/avatars/{skills|plugins}`。
 ///
 /// 刻意不放在 `org-skills` / `org-plugins` / `user-skills-dist` 下面——那三个目录
@@ -1198,6 +1243,9 @@ pub struct AvailableOrgSkill {
     /// 市场头像地址（目录条目原样透传）；空串表示没有头像。
     #[serde(default, rename = "avatarUrl")]
     pub avatar_url: String,
+    /// 技能分类（目录条目原样透传）；缺省为空数组。
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 /// 某个平台技能键（slug / 显示名 / 包内 name）当前的落盘状态（下载轮询用）。
@@ -1260,6 +1308,12 @@ pub fn available_from_catalog(
                 size_bytes: item.size_bytes,
                 default_enabled,
                 avatar_url: item.avatar_url.trim().to_string(),
+                categories: item
+                    .categories
+                    .iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect(),
             }
         })
         .collect()
@@ -1330,10 +1384,12 @@ fn split_skill_catalog(catalog: &Catalog) -> (Catalog, Catalog) {
     let mut org = Catalog {
         catalog_hash: catalog.catalog_hash.clone(),
         skills: Vec::new(),
+        recommended: catalog.recommended.clone(),
     };
     let mut user = Catalog {
         catalog_hash: catalog.catalog_hash.clone(),
         skills: Vec::new(),
+        recommended: catalog.recommended.clone(),
     };
     for skill in &catalog.skills {
         if skill.is_user_library() {
@@ -1694,6 +1750,7 @@ fn parse_plugin_preview(bytes: &[u8]) -> Result<OrgPluginPreview> {
         default_init_prompt,
         skills,
         is_expert,
+        category_id: crate::plugins::registry::plugin_category_id(&manifest),
     })
 }
 
@@ -2017,6 +2074,7 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
         library: "org".to_string(),
         url: format!("/auth/partner/skills/{slug}/1.0.0/download"),
         avatar_url: String::new(),
+        categories: Vec::new(),
         preview: None,
     }
 }
@@ -2032,6 +2090,7 @@ mod tests {
         Catalog {
             skills,
             catalog_hash: "c".into(),
+            recommended: Vec::new(),
         }
     }
 
@@ -2503,6 +2562,27 @@ expertType = "agent"
     }
 
     #[test]
+    fn available_from_catalog_passes_skill_categories() {
+        let mut item = remote("alpha", "h-a");
+        item.categories = vec![
+            " 工具>信息查询 ".into(),
+            "  ".into(),
+            "investment-finance".into(),
+        ];
+        let list = available_from_catalog(vec![item], &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            list[0].categories,
+            vec!["工具>信息查询", "investment-finance"]
+        );
+
+        // 旧目录缓存没有 categories 字段：照常反序列化成空数组。
+        let legacy: RemoteSkill =
+            serde_json::from_str(r#"{"slug":"old","version":"1.0.0","hash":"h","url":"/x"}"#)
+                .expect("legacy catalog entry");
+        assert!(legacy.categories.is_empty());
+    }
+
+    #[test]
     fn available_from_catalog_empty_catalog_is_empty() {
         let list = available_from_catalog(Vec::new(), &HashSet::new(), &HashSet::new());
         assert!(list.is_empty());
@@ -2601,6 +2681,46 @@ expertType = "agent"
         assert_eq!(user_c.skills.len(), 1);
         assert_eq!(user_c.skills[0].slug, "notes");
         assert!(user_c.skills[0].is_user_library());
+    }
+
+    /// 推荐位随目录缓存落盘并透传到 org/user 两份目录；读取按 kind 区分；
+    /// 老控制面（没有 recommended 字段）解析为空列表。
+    #[test]
+    fn recommended_roundtrips_through_catalog_cache_and_split() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let legacy: Catalog =
+            serde_json::from_str(r#"{"skills":[],"catalogHash":"h"}"#).expect("legacy catalog");
+        assert!(legacy.recommended.is_empty());
+
+        let mut org = remote("travel", "h1");
+        org.library = "org".into();
+        let mut user = remote("notes", "h2");
+        user.library = "user".into();
+        let mut catalog = catalog_with(vec![org, user]);
+        catalog.recommended = vec!["notes".into(), "travel".into()];
+
+        let (org_c, user_c) = split_skill_catalog(&catalog);
+        assert_eq!(org_c.recommended, catalog.recommended);
+        assert_eq!(user_c.recommended, catalog.recommended);
+
+        write_metadata_cache(PackageKind::Skill, &catalog).expect("write skill metadata");
+        assert_eq!(
+            read_catalog_recommended(PackageKind::Skill),
+            vec!["notes".to_string(), "travel".to_string()]
+        );
+        assert!(read_catalog_recommended(PackageKind::Plugin).is_empty());
+
+        let mut plugin_catalog = catalog_with(vec![]);
+        plugin_catalog.recommended = vec!["workbuddy.ui-designer".into()];
+        write_metadata_cache(PackageKind::Plugin, &plugin_catalog)
+            .expect("write plugin metadata");
+        assert_eq!(
+            read_catalog_recommended(PackageKind::Plugin),
+            vec!["workbuddy.ui-designer".to_string()]
+        );
     }
 
     /// 只刷元数据的写入：技能落 org/user 两份目录 + 各自 policy，插件落插件目录。

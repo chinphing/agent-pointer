@@ -172,6 +172,34 @@ async fn download_to_conversation(
     Ok(saved)
 }
 
+/// DashScope 图片接口只认 `<width>*<height>`；工具参数允许 `1K/2K/4K`
+/// 这类档位别名（见工具 schema），这里统一折算成像素尺寸。
+fn dashscope_image_size_from_size(size: &str) -> Option<String> {
+    let raw = size.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "1k" => return Some("1024*1024".into()),
+        "2k" => return Some("2048*2048".into()),
+        // qwen-image 系列上限为总像素 2048*2048，4K 档按上限折算。
+        "4k" => return Some("2048*2048".into()),
+        _ => {}
+    }
+    let normalized = raw.replace(['x', 'X', '×'], "*");
+    let (w, h) = normalized.split_once('*')?;
+    let w = w.trim();
+    let h = h.trim();
+    if !w.is_empty()
+        && !h.is_empty()
+        && w.chars().all(|c| c.is_ascii_digit())
+        && h.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!("{w}*{h}"));
+    }
+    None
+}
+
 fn dashscope_resolution_from_size(size: Option<&str>) -> String {
     let s = size.unwrap_or("720P").trim().to_ascii_uppercase();
     if s.contains("1080") {
@@ -261,7 +289,11 @@ pub async fn generate_image_dashscope(
         "watermark": false,
         "thinking_mode": true,
     });
-    if let Some(size) = req.size.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(size) = req
+        .size
+        .as_deref()
+        .and_then(dashscope_image_size_from_size)
+    {
         parameters["size"] = json!(size);
     }
     let body = json!({
@@ -416,4 +448,25 @@ pub async fn generate_video_dashscope(
         provider: cfg.provider_id.clone(),
         usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dashscope_image_size_from_size;
+
+    #[test]
+    fn image_size_accepts_k_aliases() {
+        assert_eq!(dashscope_image_size_from_size("1K").as_deref(), Some("1024*1024"));
+        assert_eq!(dashscope_image_size_from_size("2K").as_deref(), Some("2048*2048"));
+        assert_eq!(dashscope_image_size_from_size("4k").as_deref(), Some("2048*2048"));
+    }
+
+    #[test]
+    fn image_size_normalizes_pixel_formats() {
+        assert_eq!(dashscope_image_size_from_size("2048*2048").as_deref(), Some("2048*2048"));
+        assert_eq!(dashscope_image_size_from_size("1328x1328").as_deref(), Some("1328*1328"));
+        assert_eq!(dashscope_image_size_from_size(" 1024 × 768 ").as_deref(), Some("1024*768"));
+        assert_eq!(dashscope_image_size_from_size("square"), None);
+        assert_eq!(dashscope_image_size_from_size(""), None);
+    }
 }

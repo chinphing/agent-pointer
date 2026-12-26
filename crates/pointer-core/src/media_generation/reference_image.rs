@@ -5,6 +5,14 @@ use base64::Engine;
 
 const MAX_REF_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// 内联图片 data URL（`data:image/png;base64,...`）。
+///
+/// 注意与用户卷存储键区分：附件/生成图路径形如 `data:attachments/<会话>/x.png`，
+/// 同样以 `data:` 开头，但它必须读本地文件转 base64，不能原样发给云端。
+fn is_inline_image_data_url(raw: &str) -> bool {
+    raw.starts_with("data:image/")
+}
+
 /// Turn tool `image` / `imageUrl` into a value cloud APIs accept (HTTP(S) or `data:` URL).
 pub fn resolve_reference_image_for_api(raw: &str) -> Result<String> {
     resolve_reference_image_for_api_in_env(raw, None)
@@ -25,7 +33,7 @@ pub fn resolve_reference_image_for_api_in_env(
     }
     if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
-        || trimmed.starts_with("data:")
+        || is_inline_image_data_url(trimmed)
     {
         return Ok(trimmed.to_string());
     }
@@ -69,6 +77,24 @@ mod tests {
     fn passes_through_https() {
         let u = "https://example.com/a.png";
         assert_eq!(resolve_reference_image_for_api(u).unwrap(), u);
+    }
+
+    #[test]
+    fn passes_through_inline_image_data_url() {
+        let u = "data:image/png;base64,AAAA";
+        assert_eq!(resolve_reference_image_for_api(u).unwrap(), u);
+    }
+
+    #[test]
+    fn storage_rel_key_is_not_treated_as_data_url() {
+        // `data:attachments/...` 是用户卷存储键，不是内联 data URL：应走本地读取，
+        // 不存在时报读取错误，而不是原样透传给云端。
+        let err = resolve_reference_image_for_api("data:attachments/no-such-conv/x.png")
+            .expect_err("storage rel key must be resolved locally");
+        assert!(
+            err.to_string().contains("read reference image"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

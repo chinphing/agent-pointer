@@ -7,7 +7,7 @@ schema:
       description: What to generate
     size:
       type: string
-      description: "1K, 2K, 4K or provider-specific (Seedream: 2K)"
+      description: "1K, 2K, 4K, or width*height (e.g. 2048*2048); provider-specific values also accepted"
     image:
       type: string
       description: "Reference — http(s) URL, data URL, or local path (~/…, absolute, cwd-relative)"

@@ -729,6 +729,7 @@
     },
     "platformDefault": "平台默认",
     "platformDefaultWithModel": "平台默认（{model}）",
+    "mediaGenUnavailable": "已保存：{model}（当前不可用）",
     "overridden": "已覆盖",
     "desktop": {
       "heading": "桌面自动化",

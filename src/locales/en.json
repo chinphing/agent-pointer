@@ -729,6 +729,7 @@
     },
     "platformDefault": "Platform default",
     "platformDefaultWithModel": "Platform default ({model})",
+    "mediaGenUnavailable": "Saved: {model} (unavailable)",
     "overridden": "Overridden",
     "desktop": {
       "heading": "Desktop automation",

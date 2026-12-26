@@ -9,6 +9,7 @@ import { CircleHelp, Code, Film, Gauge, Image as ImageIcon, Monitor, SlidersHori
 import { composerAgentLabel } from '../../../lib/agentUi'
 import { isSameTierRef, platformMediaGenerationDefault } from '../../../lib/platformTierDefaults'
 import { resolveModelRef } from '../../../lib/modelCatalog'
+import { mediaGenOptionValue, mediaGenUnavailableOption } from '../../../lib/mediaGenerationOptions'
 import SceneTierModelsModal from '../SceneTierModelsModal.vue'
 import { thinkingIntensityOptions, patchTierThinkingIntensity, tierThinkingIntensityValue } from '../../../lib/thinkingIntensity'
 import type { ThinkingIntensity } from '../../../lib/thinkingIntensity'
@@ -107,6 +108,7 @@ const videoGenDefaultLabel = computed(() => mediaGenDefaultLabel('video'))
 const imageGenOverridden = computed(() => mediaGenOverridden('imageGeneration', 'image'))
 const videoGenOverridden = computed(() => mediaGenOverridden('videoGeneration', 'video'))
 
+
 const {
   PERFORMANCE_MODE_HELP,
   MEDIA_MODE_USER_ROWS,
@@ -129,6 +131,19 @@ const {
   patchWebSearchLlm,
   userCodingRules
 } = props.form
+
+const imageGenUnavailable = computed(() =>
+  mediaGenUnavailableOption(
+    mediaImageGenerationModel.value,
+    s.imageGenerationModels.map(item => mediaGenOptionValue(item.providerId, item.model))
+  )
+)
+const videoGenUnavailable = computed(() =>
+  mediaGenUnavailableOption(
+    mediaVideoGenerationModel.value,
+    s.videoGenerationModels.map(item => mediaGenOptionValue(item.providerId, item.model))
+  )
+)
 
 /** 媒体理解的候选模型：音频走转写模型，图片/视频走视觉模型。 */
 function mediaOptions(kind: 'image' | 'audio' | 'video') {
@@ -604,6 +619,11 @@ const MEDIA_THINKING_OPTIONS = computed(() => thinkingIntensityOptions())
                     :key="'img-gen-' + item.providerId + ':' + item.model"
                     :value="item.providerId + ':' + item.model"
                   >{{ item.providerName }} / {{ item.model }}</option>
+                  <option
+                    v-if="imageGenUnavailable"
+                    :key="'img-gen-stale-' + imageGenUnavailable.value"
+                    :value="imageGenUnavailable.value"
+                  >{{ t('settings.mediaGenUnavailable', { model: imageGenUnavailable.model }) }}</option>
                 </select>
               </div>
             </div>
@@ -629,6 +649,11 @@ const MEDIA_THINKING_OPTIONS = computed(() => thinkingIntensityOptions())
                     :key="'vid-gen-' + item.providerId + ':' + item.model"
                     :value="item.providerId + ':' + item.model"
                   >{{ item.providerName }} / {{ item.model }}</option>
+                  <option
+                    v-if="videoGenUnavailable"
+                    :key="'vid-gen-stale-' + videoGenUnavailable.value"
+                    :value="videoGenUnavailable.value"
+                  >{{ t('settings.mediaGenUnavailable', { model: videoGenUnavailable.model }) }}</option>
                 </select>
               </div>
             </div>

@@ -6,6 +6,17 @@ import { useI18n } from 'vue-i18n'
 import { api, errText } from '../api'
 import { humanSize, when } from '../lib/format'
 import { canViewVersions, nextPatchVersion } from '../lib/resourceVersions'
+import {
+  addRecommendation,
+  emptyRecommendations,
+  isRecommendable,
+  moveRecommendation,
+  normalizeRecommendations,
+  recommendationList,
+  recommendIndex,
+  removeRecommendation,
+  type RecommendationConfig,
+} from '../lib/recommendations'
 import { can } from '../store'
 import TierMatrix from '../components/TierMatrix.vue'
 import ResourceDrawer from '../components/ResourceDrawer.vue'
@@ -117,6 +128,13 @@ const detailFor = ref<any>(null)
 // 行内「更多」菜单（把授权/版本/看密钥/停用/删除收起来，避免一排六个按钮挤成竖排）
 const menuFor = ref<string | null>(null)
 
+// 推荐位：技能 / 插件各一份有序 slug 清单，数组顺序即客户端展示顺序。
+// 直接挂在资源列表上：改一次就 PUT 一次，没有单独的保存按钮。
+const recs = ref<RecommendationConfig>(emptyRecommendations())
+const recLoading = ref(false)
+const recSaving = ref(false)
+const recError = ref('')
+
 /** 模型所属服务商的显示名。查 providers 而不是 items —— 模型页里 items 全是模型。 */
 function providerName(row: any) {
   const p = providers.value.find((r: any) => r.id === row.parentId)
@@ -190,12 +208,84 @@ const versionDomain = computed(() => {
 const canVersionWrite = computed(() => can(`${versionDomain.value}:write`))
 const canVersionPublish = computed(() => can(`${versionDomain.value}:publish`))
 
+// 推荐位只对技能 / 插件有意义；读要 system:read，写要 system:write。
+const canReadRecs = computed(() => can('system:read'))
+const canWriteRecs = computed(() => can('system:write'))
+const showRecs = computed(() => isRecommendable(kind.value) && canReadRecs.value)
+const recSlugs = computed(() =>
+  isRecommendable(kind.value) ? recommendationList(recs.value, kind.value) : []
+)
+
+/** 这一行当前是第几个推荐项；未推荐返回 0。 */
+function recIndexOf(row: any): number {
+  return recommendIndex(recs.value, row?.kind || kind.value, row?.slug || '')
+}
+
+/** 推荐顺序条上的展示名：资源列表里查得到就用名称（slug），查不到（已删）退回 slug。 */
+function recLabel(slug: string): string {
+  const row = items.value.find((r: any) => r.slug === slug)
+  return row?.name && row.name !== slug ? `${row.name}（${slug}）` : slug
+}
+
+/** 一次推荐改动：先乐观更新，PUT 成功后以后端返回为准，失败回滚并提示。 */
+async function saveRecs(next: RecommendationConfig) {
+  if (recSaving.value) return
+  const prev = recs.value
+  recs.value = next
+  recSaving.value = true
+  recError.value = ''
+  try {
+    const res = await api.put('/api/admin/recommendations', {
+      skills: next.skills,
+      experts: next.experts,
+    })
+    recs.value = normalizeRecommendations(res)
+    flashNotice(t('resources.recSaved'))
+  } catch (e) {
+    recs.value = prev
+    recError.value = errText(e)
+  } finally {
+    recSaving.value = false
+  }
+}
+
+/** 行内「设为推荐 / 取消推荐」。 */
+function toggleRecommend(row: any) {
+  if (!canWriteRecs.value || !row?.slug) return
+  const rowKind = row.kind || kind.value
+  const next =
+    recIndexOf(row) > 0
+      ? removeRecommendation(recs.value, rowKind, row.slug)
+      : addRecommendation(recs.value, rowKind, row.slug)
+  if (next !== recs.value) saveRecs(next)
+}
+
+function moveRec(slug: string, delta: number) {
+  if (!canWriteRecs.value) return
+  const next = moveRecommendation(recs.value, kind.value, slug, delta)
+  if (next !== recs.value) saveRecs(next)
+}
+
+function removeRec(slug: string) {
+  if (!canWriteRecs.value) return
+  const next = removeRecommendation(recs.value, kind.value, slug)
+  if (next !== recs.value) saveRecs(next)
+}
+
 async function load() {
   loading.value = true
   error.value = ''
+  recError.value = ''
+  const wantRecs = isRecommendable(kind.value) && canReadRecs.value
+  if (wantRecs) recLoading.value = true
   try {
-    const res = await api.get(`/api/admin/resources?kind=${kind.value}`)
+    // 推荐列表与资源列表并行拉；推荐读不到（无 system:read / 接口异常）不该拖垮资源列表
+    const [res, recRes] = await Promise.all([
+      api.get(`/api/admin/resources?kind=${kind.value}`),
+      wantRecs ? api.get('/api/admin/recommendations').catch(() => null) : Promise.resolve(null),
+    ])
     items.value = res.items
+    if (recRes) recs.value = normalizeRecommendations(recRes)
     // 模型页要按服务商筛；档位矩阵要选模型——两处都需要额外的列表
     if (kind.value === 'tier_profile' || kind.value === 'model') {
       const [m, p] = await Promise.all([
@@ -209,6 +299,7 @@ async function load() {
     error.value = errText(e)
   } finally {
     loading.value = false
+    recLoading.value = false
   }
 }
 
@@ -605,6 +696,47 @@ onMounted(async () => {
     </button>
   </div>
 
+  <!-- 推荐位：技能 / 插件列表上方的紧凑顺序条，只列已推荐项，改一次存一次 -->
+  <div v-if="showRecs" class="rec-bar" style="margin-top: 16px" data-rec-bar>
+    <span class="rec-bar-title small">{{ t('resources.recBarTitle') }}</span>
+    <span v-if="recLoading" class="small muted">{{ t('common.loading') }}</span>
+    <span v-else-if="!recSlugs.length" class="small muted">{{ t('resources.recBarEmpty') }}</span>
+    <ol v-else class="rec-bar-list">
+      <li v-for="(slug, index) in recSlugs" :key="slug" class="rec-chip" :data-rec-chip="slug">
+        <span class="rec-chip-index">#{{ index + 1 }}</span>
+        <span class="rec-chip-name" :title="recLabel(slug)">{{ recLabel(slug) }}</span>
+        <template v-if="canWriteRecs">
+          <button
+            class="tiny"
+            :disabled="recSaving || index === 0"
+            :title="t('resources.recMoveUp')"
+            :aria-label="t('resources.recMoveUp')"
+            :data-rec-up="slug"
+            @click="moveRec(slug, -1)"
+          >↑</button>
+          <button
+            class="tiny"
+            :disabled="recSaving || index === recSlugs.length - 1"
+            :title="t('resources.recMoveDown')"
+            :aria-label="t('resources.recMoveDown')"
+            :data-rec-down="slug"
+            @click="moveRec(slug, 1)"
+          >↓</button>
+          <button
+            class="tiny"
+            :disabled="recSaving"
+            :title="t('resources.recRemove')"
+            :aria-label="t('resources.recRemove')"
+            :data-rec-remove="slug"
+            @click="removeRec(slug)"
+          >✕</button>
+        </template>
+      </li>
+    </ol>
+    <span v-if="!canWriteRecs" class="small muted">{{ t('resources.recReadonlyHint') }}</span>
+  </div>
+  <div v-if="recError" class="err" style="margin-top: 8px">{{ recError }}</div>
+
   <!-- 档位映射用矩阵编辑器，不走通用表格（设计图 08/09） -->
   <TierMatrix
     v-if="kind === 'tier_profile'"
@@ -655,6 +787,11 @@ onMounted(async () => {
           <td class="mono">{{ row.slug }}</td>
           <td>
             {{ row.name }}
+            <span
+              v-if="recIndexOf(row) > 0"
+              class="tag rec-tag"
+              :data-rec-badge="row.slug"
+            >{{ t('resources.recBadge', { n: recIndexOf(row) }) }}</span>
             <div v-if="row.kind === 'model' && providerName(row)" class="small muted">
               来自 {{ providerName(row) }}
             </div>
@@ -679,6 +816,11 @@ onMounted(async () => {
               <div class="more-wrap">
                 <button class="tiny" @click.stop="toggleMenu(row.id)">{{ t('resources.more') }}</button>
                 <div v-if="menuFor === row.id" class="more-menu" @click.stop>
+                  <button
+                    v-if="showRecs && canWriteRecs"
+                    :data-rec-toggle="row.slug"
+                    @click="closeMenu(); toggleRecommend(row)"
+                  >{{ recIndexOf(row) > 0 ? t('resources.recRemoveAction') : t('resources.recAdd') }}</button>
                   <button v-if="canWrite" @click="closeMenu(); openGrants(row)">{{ t('resources.grants') }}</button>
                   <button v-if="canViewVersions(row.kind, can)" @click="closeMenu(); openVersions(row)">
                     版本历史
@@ -1045,4 +1187,38 @@ onMounted(async () => {
 }
 .more-menu button:hover { background: var(--panel-alt); }
 .more-menu button.danger { color: var(--danger); }
+
+.rec-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-alt);
+}
+.rec-bar-title { color: var(--muted); white-space: nowrap; }
+.rec-bar-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rec-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 280px;
+  padding: 2px 6px 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+}
+.rec-chip-index { font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
+.rec-chip-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rec-chip button { padding: 1px 5px; line-height: 1.4; }
+.rec-tag { margin-left: 6px; }
 </style>

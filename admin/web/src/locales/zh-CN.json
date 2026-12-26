@@ -11,7 +11,6 @@
     "members": "成员",
     "roles": "角色",
     "resources": "资源",
-    "recommendations": "推荐位",
     "usage": "用量",
     "audit": "审计",
     "releases": "应用更新",
@@ -540,23 +539,6 @@
     "skill.version.publish": "发布版本",
     "usage.quota": "改配额"
   },
-  "recommendations": {
-    "subtitle": "配置客户端「推荐技能 / 推荐专家」的展示顺序：配置几项就展示几项，按此顺序排列。",
-    "skillsTitle": "推荐技能",
-    "skillsHint": "从技能资源里添加；顺序即客户端展示顺序。",
-    "expertsTitle": "推荐专家",
-    "expertsHint": "从插件资源里添加；顺序即客户端展示顺序。",
-    "pickPlaceholder": "选择要添加的资源",
-    "add": "添加",
-    "moveUp": "上移",
-    "moveDown": "下移",
-    "remove": "移除",
-    "empty": "还没有推荐项，客户端推荐区会整段隐藏。",
-    "save": "保存",
-    "saving": "保存中…",
-    "saved": "推荐位已保存",
-    "readonlyHint": "当前账号没有修改推荐位的权限（system:write），只能查看。"
-  },
   "resources": {
     "title": "资源",
     "subtitle": "服务商 / 模型 / 技能 / 插件 / 档位映射共用一套存储与授权。",
@@ -594,7 +576,6 @@
     "activation": "启用策略",
     "activationOptional": "optional — 员工自己决定（默认）",
     "activationDefaultOn": "default_on — 下发后默认启用，员工可关",
-
     "activationHintConnector": "连接器设为 default_on 时，客户端下载后会自动启用；OAuth / CLI 登录仍需用户完成。",
     "library": "落盘库",
     "libraryOrg": "org — 企业共享（只读）",
@@ -671,7 +652,17 @@
     "secretCurrent": "当前密钥",
     "secretMaskHint": "密钥不能包含 • 占位符，请整段替换",
     "secretHint": "整段替换即可更换；清空后保存即删除。",
-    "secretHintNew": "填好可点下面「测试连接并获取模型」验证。"
+    "secretHintNew": "填好可点下面「测试连接并获取模型」验证。",
+    "recBarTitle": "当前推荐顺序",
+    "recBarEmpty": "还没有推荐项，客户端推荐区会整段隐藏。",
+    "recBadge": "推荐 #{n}",
+    "recAdd": "设为推荐",
+    "recRemoveAction": "取消推荐",
+    "recMoveUp": "上移",
+    "recMoveDown": "下移",
+    "recRemove": "移除",
+    "recSaved": "推荐位已保存",
+    "recReadonlyHint": "当前账号没有修改推荐位的权限（system:write），只能查看。"
   },
   "common2": {},
   "topbar": {

@@ -11,7 +11,6 @@
     "members": "Members",
     "roles": "Roles",
     "resources": "Resources",
-    "recommendations": "Recommendations",
     "usage": "Usage",
     "audit": "Audit",
     "releases": "App updates",
@@ -540,23 +539,6 @@
     "skill.version.publish": "Publish version",
     "usage.quota": "Change quota"
   },
-  "recommendations": {
-    "subtitle": "Configure the client's “Recommended skills / experts” order: everything listed is shown, in this order.",
-    "skillsTitle": "Recommended skills",
-    "skillsHint": "Add from skill resources; the order here is the client display order.",
-    "expertsTitle": "Recommended experts",
-    "expertsHint": "Add from plugin resources; the order here is the client display order.",
-    "pickPlaceholder": "Pick a resource to add",
-    "add": "Add",
-    "moveUp": "Move up",
-    "moveDown": "Move down",
-    "remove": "Remove",
-    "empty": "No recommendations yet — the client hides the whole section.",
-    "save": "Save",
-    "saving": "Saving…",
-    "saved": "Recommendations saved",
-    "readonlyHint": "This account cannot edit recommendations (system:write) — read only."
-  },
   "resources": {
     "title": "Resources",
     "subtitle": "Providers / models / skills / plugins / tier profiles share one store and one grant model.",
@@ -594,7 +576,6 @@
     "activation": "Activation",
     "activationOptional": "optional — employees decide (default)",
     "activationDefaultOn": "default_on — enabled by default, employees can turn it off",
-
     "activationHintConnector": "Connectors set to default_on are enabled automatically after download; OAuth / CLI sign-in is still completed by the user.",
     "library": "Library",
     "libraryOrg": "org — shared enterprise (read-only)",
@@ -671,7 +652,17 @@
     "secretCurrent": "Current key",
     "secretMaskHint": "Key must not contain • placeholders — replace the whole value",
     "secretHint": "Replace the whole value to rotate; clearing and saving deletes it.",
-    "secretHintNew": "Fill it in, then use “Test connection” below to verify."
+    "secretHintNew": "Fill it in, then use “Test connection” below to verify.",
+    "recBarTitle": "Current recommendation order",
+    "recBarEmpty": "No recommendations yet — the client hides the whole section.",
+    "recBadge": "Recommended #{n}",
+    "recAdd": "Recommend",
+    "recRemoveAction": "Unrecommend",
+    "recMoveUp": "Move up",
+    "recMoveDown": "Move down",
+    "recRemove": "Remove",
+    "recSaved": "Recommendations saved",
+    "recReadonlyHint": "This account cannot edit recommendations (system:write) — read only."
   },
   "common2": {},
   "topbar": {

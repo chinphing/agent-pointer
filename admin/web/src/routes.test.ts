@@ -7,7 +7,6 @@ const CONSOLE_PATHS = [
   '/admin/members',
   '/admin/roles',
   '/admin/resources',
-  '/admin/recommendations',
   '/admin/releases',
   '/admin/usage',
   '/admin/billing',

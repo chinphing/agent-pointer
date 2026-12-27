@@ -138,6 +138,14 @@ function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
   return found as HTMLButtonElement
 }
 
+function originCheckboxOf(host: HTMLElement): HTMLInputElement {
+  const label = [...host.querySelectorAll('label')].find(l =>
+    (l.textContent ?? '').includes('在原会话中续跑')
+  )
+  expect(label, '找不到原会话续跑复选框').toBeTruthy()
+  return label!.querySelector('input[type="checkbox"]') as HTMLInputElement
+}
+
 function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
   el.value = value
   el.dispatchEvent(new Event('input'))
@@ -430,7 +438,7 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
 })
 
 describe('AutomationSettingsPanel origin 续跑', () => {
-  it('从当前会话创建时默认绑定 origin，并与 IM 通道一起提交', async () => {
+  it('从当前会话创建时默认不勾选 origin，勾选后默认当前会话并与 IM 通道一起提交', async () => {
     apiState.listCronDeliveryTargets.mockResolvedValueOnce([
       {
         deliver: 'feishu',
@@ -453,10 +461,11 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     setNativeValue(nameInput, '原会话任务')
     setNativeValue(promptInput, '继续上次的话题')
 
-    const originLabel = [...host.querySelectorAll('label')].find(l =>
-      (l.textContent ?? '').includes('在原会话中续跑')
-    ) as HTMLElement
-    const originCheckbox = originLabel.querySelector('input[type="checkbox"]') as HTMLInputElement
+    const originCheckbox = originCheckboxOf(host)
+    expect(originCheckbox.checked).toBe(false)
+    expect(host.querySelector('[data-testid="create-origin-trigger"]')).toBeNull()
+    originCheckbox.click()
+    await settle()
     expect(originCheckbox.checked).toBe(true)
     const originTrigger = host.querySelector('[data-testid="create-origin-trigger"]') as HTMLButtonElement
     expect(originTrigger).toBeTruthy()
@@ -501,6 +510,8 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     setNativeValue(nameInput, '换会话任务')
     setNativeValue(promptInput, '在另一个会话继续')
 
+    originCheckboxOf(host).click()
+    await settle()
     const originTrigger = host.querySelector('[data-testid="create-origin-trigger"]') as HTMLButtonElement
     expect(originTrigger).toBeTruthy()
     expect(originTrigger.textContent?.trim()).toBe('当前会话')
@@ -540,6 +551,8 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     await settle()
     buttonByText(host, '新建').click()
     await settle()
+    originCheckboxOf(host).click()
+    await settle()
 
     const originTrigger = host.querySelector('[data-testid="create-origin-trigger"]') as HTMLButtonElement
     originTrigger.click()
@@ -565,6 +578,8 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     await settle()
     buttonByText(host, '新建').click()
     await settle()
+    originCheckboxOf(host).click()
+    await settle()
 
     const originTrigger = host.querySelector('[data-testid="create-origin-trigger"]') as HTMLButtonElement
     originTrigger.click()
@@ -579,6 +594,8 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     const host = mountPanel()
     await settle()
     buttonByText(host, '新建').click()
+    await settle()
+    originCheckboxOf(host).click()
     await settle()
 
     const originTrigger = host.querySelector('[data-testid="create-origin-trigger"]') as HTMLButtonElement

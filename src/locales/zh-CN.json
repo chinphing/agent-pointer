@@ -1381,6 +1381,7 @@
       "atTime": "每天 {time}",
       "once": "一次：{when}",
       "custom": "自定义：{expr}",
+      "customMode": "自定义",
       "onceIn": "{amount} {unit}后执行一次",
       "onceAt": "指定时间执行一次：{when}",
       "everyMinute": "每分钟执行",

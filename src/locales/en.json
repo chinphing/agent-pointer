@@ -1381,6 +1381,7 @@
       "atTime": "Daily at {time}",
       "once": "Once: {when}",
       "custom": "Custom: {expr}",
+      "customMode": "Custom",
       "onceIn": "Once after {amount} {unit}",
       "onceAt": "Once at: {when}",
       "everyMinute": "Every minute",

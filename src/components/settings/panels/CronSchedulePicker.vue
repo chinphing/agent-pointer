@@ -95,7 +95,7 @@ const modeOptions = computed(() => [
   { value: 'dailyAt' as CronMode, label: t('settings.cron.dailyAt') },
   { value: 'weeklyAt' as CronMode, label: t('settings.cron.weeklyAt') },
   { value: 'monthlyAt' as CronMode, label: t('settings.cron.monthlyAt') },
-  { value: 'custom' as CronMode, label: t('settings.cron.custom') }
+  { value: 'custom' as CronMode, label: t('settings.cron.customMode') }
 ])
 
 function setMode(m: CronMode) {
@@ -151,8 +151,8 @@ function pad(n: number): string {
 
 <template>
   <div class="space-y-2">
-    <!-- Repeat mode + inline params on one row. flex-wrap keeps it graceful on
-         narrow widths. Custom mode has no inline params (raw input below). -->
+    <!-- Repeat mode + inline params + preview on one row. flex-wrap keeps it
+         graceful on narrow widths. -->
     <div class="flex items-center gap-2 flex-wrap">
       <span class="text-[11px] text-muted w-10 shrink-0">{{ t('settings.cron.schedule') }}</span>
       <select
@@ -203,28 +203,28 @@ function pad(n: number): string {
         <span class="text-[11px] text-muted">{{ t('settings.cron.dayOfMonth') }}</span>
         <input v-model="timeOfDay" type="time" class="input-base w-28" />
       </template>
+
+      <template v-else-if="preset.mode === 'custom'">
+        <input
+          v-model="rawExpr"
+          class="input-base font-mono w-44 shrink-0"
+          :placeholder="t('settings.cron.cronPlaceholder')"
+          :title="t('settings.cron.cronHint')"
+        />
+      </template>
+
+      <!-- Preview footer: Chinese schedule summary + raw cron (hover title). -->
+      <div
+        class="flex min-w-0 flex-1 items-center gap-1.5 text-[11px]"
+        :title="buildCron(preset)"
+      >
+        <span class="text-muted shrink-0">{{ t('settings.cron.preview') }}</span>
+        <span class="text-foreground truncate">{{ describeCron(buildCron(preset)) }}</span>
+        <span class="text-muted/50 shrink-0">·</span>
+        <span class="text-muted/70 font-mono truncate">{{ buildCron(preset) }}</span>
+      </div>
     </div>
 
-    <!-- Custom: raw expression on its own row. -->
-    <div v-if="preset.mode === 'custom'" class="space-y-1">
-      <input
-        v-model="rawExpr"
-        class="input-base font-mono w-full"
-        :placeholder="t('settings.cron.cronPlaceholder')"
-      />
-      <p class="text-[11px] text-muted">{{ t('settings.cron.cronHint') }}</p>
-    </div>
-
-    <!-- Preview footer: Chinese schedule summary + raw cron (hover title). -->
-    <div
-      class="flex items-center gap-1.5 text-[11px] pt-2 mt-1 border-t border-border/60 min-w-0"
-      :title="buildCron(preset)"
-    >
-      <span class="text-muted shrink-0">{{ t('settings.cron.preview') }}</span>
-      <span class="text-foreground truncate">{{ describeCron(buildCron(preset)) }}</span>
-      <span class="text-muted/50 shrink-0">·</span>
-      <span class="text-muted/70 font-mono truncate">{{ buildCron(preset) }}</span>
-    </div>
   </div>
 </template>
 

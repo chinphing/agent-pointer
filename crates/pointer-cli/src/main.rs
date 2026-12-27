@@ -594,6 +594,7 @@ async fn run_async(args: RunArgs) -> Result<i32> {
     };
 
     let request = TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(conversation_id.clone()),

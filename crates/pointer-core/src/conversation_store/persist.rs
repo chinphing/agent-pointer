@@ -589,6 +589,7 @@ pub fn load_all_from_conn(conn: &Connection) -> Result<Vec<Conversation>> {
          FROM conversations
          WHERE id NOT LIKE 'cron:%'
            AND id NOT LIKE 'webhook:%'
+           AND id NOT LIKE 'cronjob-%'
          ORDER BY is_pinned DESC, updated_at_ms DESC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -2206,7 +2207,7 @@ pub fn load_project_metas_from_conn(
                 workspace_inherit_disabled, lead_agent_id, performance_mode,
                 session_user_id, is_pinned
          FROM conversations
-         WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%'
+         WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'cronjob-%'
            AND project_id = ?3
            AND (?6 IS NULL OR session_user_id = ?6)
            AND (?1 IS NULL
@@ -2275,6 +2276,7 @@ pub fn load_metas_from_conn(
          FROM conversations
          WHERE id NOT LIKE 'cron:%'
            AND id NOT LIKE 'webhook:%'
+           AND id NOT LIKE 'cronjob-%'
            AND (?5 IS NULL OR session_user_id = ?5)
            AND (?1 IS NULL
              OR is_pinned < ?4

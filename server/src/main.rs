@@ -4855,6 +4855,7 @@ fn send_chat_trigger_request(
     headers: &HeaderMap,
 ) -> TriggerRequest {
     TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(payload.conversation_id),
@@ -5541,6 +5542,7 @@ async fn webhook_ingress(
     let deliver =
         pointer_core::dispatcher::apply_deliver_string(&mut trigger_meta, body.deliver.as_deref());
     let req = TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: body.idempotency_key,
         conversation_id: Some(conversation_id.clone()),
@@ -5643,6 +5645,17 @@ struct CreateCronJobBody {
     /// None = no override: every firing follows the agent default chain.
     #[serde(default, rename = "performanceMode")]
     performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Blank / None = no expert for the
+    /// job's runs (never falls back to the conversation's own summons).
+    #[serde(default, rename = "expertId")]
+    expert_id: Option<String>,
+    /// Optional task-level skill ids (normalized: trimmed / non-empty / deduped).
+    #[serde(default, rename = "skillIds")]
+    skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Each entry must carry a `storageRelPath`
+    /// uploaded into the job's own `cronjob-{id}` attachment conversation.
+    #[serde(default)]
+    attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 fn default_true() -> bool {
@@ -5763,7 +5776,27 @@ async fn create_cron_job(
         return Err(ApiError(anyhow::anyhow!(e)));
     }
     let performance_mode = parse_cron_performance_mode(body.performance_mode.as_deref())?;
+    let expert_id = body
+        .expert_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let skill_ids = pointer_core::conversation_store::cron_jobs::normalize_skill_ids(
+        body.skill_ids.as_deref().unwrap_or(&[]),
+    );
+    let attachments = body.attachments.unwrap_or_default();
+    if let Err(e) =
+        pointer_core::media::manager::validate_cron_job_attachments(&body.id, &attachments)
+    {
+        return Err(ApiError(anyhow::anyhow!(
+            "invalid cron job attachments: {e}"
+        )));
+    }
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
+        expert_id: expert_id.as_deref(),
+        skill_ids: &skill_ids,
+        attachments: &attachments,
         id: &body.id,
         label: &body.label,
         cron_expr: &cron_expr,
@@ -5840,6 +5873,18 @@ struct UpdateCronJobBody {
     /// a tier name to change it, or omit the field to leave it untouched.
     #[serde(default, rename = "performanceMode")]
     performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Pass empty string to clear it, or
+    /// omit the field to leave it unchanged.
+    #[serde(default, rename = "expertId")]
+    expert_id: Option<String>,
+    /// Optional task-level skill ids. Pass `[]` to clear, or omit the field to
+    /// leave them unchanged.
+    #[serde(default, rename = "skillIds")]
+    skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Pass `[]` to clear (files / `attachments`
+    /// rows are never deleted), or omit the field to leave them unchanged.
+    #[serde(default)]
+    attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 /// `GET /api/cron-jobs/delivery-targets` — home-channel targets for the UI dropdown.
@@ -5897,14 +5942,35 @@ async fn update_cron_job(
             format!("cron job not found: {job_id}"),
         ));
     };
+    // Task-level expert / skill summons: `Some("")` / `Some([])` clears,
+    // `None` leaves the stored value untouched.
+    let expert_update = body.expert_id.as_deref().map(|s| s.trim().to_string());
+    let skill_update = body
+        .skill_ids
+        .as_deref()
+        .map(pointer_core::conversation_store::cron_jobs::normalize_skill_ids);
+    if let Some(attachments) = body.attachments.as_deref() {
+        if let Err(e) = pointer_core::media::manager::validate_cron_job_attachments(&job_id, attachments)
+        {
+            return Err(ApiError(anyhow::anyhow!(
+                "invalid cron job attachments: {e}"
+            )));
+        }
+    }
     if body.label.is_some()
         || body.prompt_text.is_some()
         || body.lead_agent_id.is_some()
         || body.schedule.is_some()
         || body.cron_expr.is_some()
+        || expert_update.is_some()
+        || skill_update.is_some()
+        || body.attachments.is_some()
     {
         let schedule = body.schedule.as_deref().or(body.cron_expr.as_deref());
         let fields = pointer_core::conversation_store::cron_jobs::UpdateCronJob {
+            expert_id: expert_update.as_deref(),
+            skill_ids: skill_update.as_deref(),
+            attachments: body.attachments.as_deref(),
             label: body.label.as_deref(),
             prompt_text: body.prompt_text.as_deref(),
             lead_agent_id: body.lead_agent_id.as_deref(),
@@ -7133,6 +7199,7 @@ impl IntoResponse for ApiError {
         if msg.contains("invalid_capture_rel_path")
             || msg.contains("invalid user settings payload")
             || msg.contains("invalid performanceMode")
+            || msg.contains("invalid cron job attachments")
         {
             return (StatusCode::BAD_REQUEST, msg).into_response();
         }

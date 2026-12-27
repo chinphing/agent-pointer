@@ -72,6 +72,24 @@ job: `fast` (cheapest / quickest), `standard` (default balance), `expert`
 Omit it to follow the agent's default tier (the same chain sub-agents use).
 Any other value is rejected.
 
+EXPERT / SKILLS (optional)
+
+Pass **expert_id** to run every firing with a specific expert plugin, and
+**skill_ids** to summon extra skills for the job's turns:
+
+  cron_job(
+    action="create",
+    prompt_text="Review the weekly metrics and flag anomalies",
+    schedule="weekly@1@9:30",
+    expert_id="com.example.analyst",
+    skill_ids=["weekly-report"]
+  )
+
+The job's own config is the only source for its turns: it overrides whatever
+expert / skills the conversation itself has summoned for the duration of the
+run, and never changes the conversation's own summons. Omit both = no expert
+and no extra skills for the run.
+
 SCHEDULE FORMAT
 
 One-shot (local timezone; fires once then soft-completes):

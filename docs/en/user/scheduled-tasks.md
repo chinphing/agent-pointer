@@ -26,13 +26,32 @@ The `cron_job` tool in chat supports five actions: **create / list / enable / di
 
 **Settings → Automation → Scheduled tasks → New**
 
+The form runs top to bottom: name, composer, schedule, delivery options.
+
 | Field | Description |
 | --- | --- |
 | **Name** | The name shown in the list, for example "Daily digest" |
-| **Agent** | Which executing agent runs it (General / Vibe coding / Computer use); General by default |
-| **Trigger prompt** | The prompt sent to the agent on every trigger. **This is the body of the job** — spell out what to do and how to report |
+| **Composer** | The body of the job: prompt plus expert / skills / mode / attachments — see "The composer" below |
 | **Schedule** | Pick the frequency with the selector below |
+| **Continue in original chat** | When ticked, every run continues in the chat where the job was created, keeping prior context; can be combined with IM push |
 | **Push to IM** | When ticked, multi-select from bound channels; leave it unticked to keep the result in the chat only |
+
+### The composer
+
+The composer is a compact chat input: write the trigger prompt on top, and use the row of buttons underneath to attach an expert, skills, a mode and attachments.
+
+| Element | Description |
+| --- | --- |
+| **Trigger prompt** | The prompt sent to the agent on every trigger. **This is the body of the job** — spell out what to do and how to report |
+| **Expert** | Optional task-level expert plugin (add menu → Experts). Once chosen, every run carries that expert, overriding the expert summoned in the chat; leave it unset to use the executing agent |
+| **Skills** | Optional, several allowed (add menu → Skills, or just type `/`). Chosen skills show as chips above the input and are enabled on every run |
+| **Agent / expert button** | Without an expert it shows the current executing agent; click to switch (General / Vibe coding / Computer use), General by default. With an expert it shows the expert's name, hover to remove |
+| **Mode** | Model tier: **Follow default** (use the executing agent's default tier) / Fast / Standard / Expert |
+| **Attachments** | Optional, several allowed (add menu → Upload file, or the attach button on the right). Uploaded once at setup and injected on every run |
+
+Typing `/` in the prompt opens the skill menu: keep typing to filter, use `↑` / `↓` to move, and `Enter` or `Tab` adds the skill as a chip — `/skillId` is never left in the prompt. After closing with `Esc`, continuing to type the same `/...` does not reopen it; clearing the input, blurring and focusing again, or typing a new `/` after whitespace brings it back.
+
+> Attachments are uploaded at setup into the job's own folder (`cronjob-{job id}`) and sent on every run. Deleting the job or removing an attachment only drops the reference — the uploaded files are **not** deleted.
 
 The schedule selector covers the vast majority of cases; you never hand-write an expression:
 
@@ -72,12 +91,12 @@ Each row, top to bottom:
 | Position | Content |
 | --- | --- |
 | Toggle on the left | Tooltip "Enabled (click to disable)" / "Disabled (click to enable)" |
-| Main line | `Name · Agent · Schedule`, plus the delivery channel when push is ticked |
+| Main line | `Name · Agent · Schedule`, plus the delivery channel when push is ticked; when the job has an expert, the Agent slot shows the expert's name and only falls back to the executing agent when there is none |
 | Right side | "Next {time}" |
 | Actions | "Edit task" (expand details and edit form), "View chat", delete |
 | Error | On a delivery failure, an extra line "Delivery failed: {reason}" |
 
-Clicking "Edit task" expands the full details and edit form inline: name, agent, tier, trigger prompt, schedule, delivery channels, plus task ID, creation time, next/last run, current chat, and last delivery error. Saving takes effect immediately; changing the schedule recomputes the next run time. Completed one-shot tasks keep the schedule read-only (other fields stay editable).
+Clicking "Edit task" expands the full details and edit form inline: name, the composer (prompt, expert, skills, mode, attachments), schedule, whether it continues in the original chat, delivery channels, plus task ID, creation time, next/last run, current chat, and last delivery error. Saving takes effect immediately; changing the schedule recomputes the next run time. Completed one-shot tasks keep the schedule read-only (other fields stay editable).
 
 Deleting takes **two steps**: click the bin once and the button turns red with the title "Confirm delete" and a "Cancel" beside it; click again to actually delete.
 

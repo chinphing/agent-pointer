@@ -12,6 +12,8 @@ describe('composer add menu', () => {
   const composer = source('./Composer.vue')
   const menu = source('./ComposerAddMenu.vue')
   const chip = source('./SummonChip.vue')
+  const slashMenu = source('./ComposerSlashMenu.vue')
+  const catalogs = source('../../composables/useSummonCatalogs.ts')
   const api = source('../../lib/api.ts')
   const web = source('../../lib/web.ts')
   const tauri = source('../../lib/tauri.ts')
@@ -263,21 +265,29 @@ describe('composer add menu', () => {
   it('composer passes the skill seed and avatar to the skill chip and uses PanelGlyph in the slash menu', () => {
     expect(composer).toContain(':seed="skill.id"')
     expect(composer).toContain(':avatar-src="skill.avatarSrc"')
-    expect(composer).toContain('skillAvatarSrc(local.id, local.avatar)')
-    expect(composer).toContain('skillOrgAvatarSrc(available.slug, orgSkillAvatars.value[available.slug])')
-    expect(composer).toContain('<PanelGlyph')
-    expect(composer).toContain(':seed="s.id"')
-    expect(composer).not.toContain('skillAvatarInitial')
-    expect(composer).not.toContain('skillAvatarStyle')
+    // chip 头像解析在共享目录 composable 里
+    expect(catalogs).toContain('skillAvatarSrc(local.id, local.avatar)')
+    expect(catalogs).toContain('skillOrgAvatarSrc(available.slug, orgSkillAvatars.value[available.slug])')
+    // 斜杠菜单抽成共享组件，仍用 PanelGlyph（seed 用技能 id）
+    expect(slashMenu).toContain('<PanelGlyph')
+    expect(slashMenu).toContain(':seed="s.id"')
+    for (const src of [composer, catalogs, slashMenu]) {
+      expect(src).not.toContain('skillAvatarInitial')
+      expect(src).not.toContain('skillAvatarStyle')
+    }
   })
 
   it('lists uninstalled platform skills and experts in the add menu and enables them on click', () => {
-    expect(composer).toContain('summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)')
-    expect(composer).toContain('summonExpertsFromOrgPlugins(orgExpertPlugins.value')
-    expect(composer).toContain('pluginsStore.install(org.slug)')
-    expect(composer).toContain('enableAvailableAndWait(selectedWorkerId.value')
-    expect(composer).toContain('orgPluginAvatarPath(item.slug)')
-    expect(composer).toContain('skillOrgAvatarPath(item.slug)')
+    // 目录拼装（本地 + 企业）与头像本地缓存在共享 composable 里
+    expect(catalogs).toContain('summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)')
+    expect(catalogs).toContain('summonExpertsFromOrgPlugins(orgExpertPlugins.value')
+    expect(catalogs).toContain('pluginsStore.install(slug)')
+    expect(catalogs).toContain('skillsStore.enableAvailableAndWait(agentId, item)')
+    expect(catalogs).toContain('orgPluginAvatarPath(item.slug)')
+    expect(catalogs).toContain('skillOrgAvatarPath(item.slug)')
+    // Composer 通过 composable 暴露的能力启用 / 安装
+    expect(composer).toContain('enableAvailableSummonSkill(selectedWorkerId.value, available)')
+    expect(composer).toContain('installOrgExpert(org.slug)')
     expect(menu).toContain('skillOrgAvatarSrc(entry.orgSlug, entry.avatar)')
     expect(menu).toContain('orgPluginAvatarSrc(entry.orgSlug, entry.avatar)')
     expect(menu).not.toContain("t('chat.addMenuNotEnabled')")
@@ -325,11 +335,11 @@ describe('composer add menu', () => {
     // 预热：登录态就绪即开始加载专家目录，首次打开加号菜单即可显示专家最近记录
     expect(composer).toContain('watch(\n  needsPlatformLogin,')
     expect(composer).toContain('if (!needsLogin) void ensureExpertsLoaded()')
-    // 并发去重：预热与打开菜单同时触发时复用在途 promise
-    expect(composer).toContain('if (expertsLoadPromise) return expertsLoadPromise')
+    // 并发去重：预热与打开菜单同时触发时复用在途 promise（共享 composable 内）
+    expect(catalogs).toContain('if (expertsLoadPromise) return expertsLoadPromise')
     // 复用共享 store：加载失败时 loaded 不置位，后续仍可重试
-    const start = composer.indexOf('function ensureExpertsLoaded')
-    const body = composer.slice(start, composer.indexOf('async function ensureConnectorsLoaded', start))
+    const start = catalogs.indexOf('function ensureExpertsLoaded')
+    const body = catalogs.slice(start, catalogs.indexOf('function ensureSkillsLoaded', start))
     expect(body).toContain('pluginsStore.load()')
     expect(body).not.toContain('listPlugins()')
     expect(body).not.toContain('listOrgPlugins()')

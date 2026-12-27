@@ -445,6 +445,64 @@ impl AttachmentManager {
         self.find_for_conversation(conversation_id, id)
     }
 
+    /// Fallback lookup for `media_understand` `attachmentId` inside a cron job
+    /// run: the attachment may be owned by the job's dedicated
+    /// `cronjob-{job_id}` conversation while the turn runs in the job's origin
+    /// conversation or its `cron:{job_id}:{date}` session.
+    ///
+    /// Access checks (all must hold):
+    /// - the row exists and its owner conversation is `cronjob-{job_id}`;
+    /// - that job exists and runs in the current conversation (origin, stable
+    ///   `cron:{job_id}` key, or its daily session);
+    /// - when both sides carry a user id, the attachment owner matches the
+    ///   conversation's `session_user_id`.
+    pub fn find_by_id_for_cron_runtime(
+        &self,
+        conversation_id: &str,
+        attachment_id: &str,
+    ) -> Result<Option<MediaAttachment>> {
+        let Some(id) = normalize_id(attachment_id) else {
+            return Ok(None);
+        };
+        let conv = conversation_id.trim();
+        if conv.is_empty() {
+            return Ok(None);
+        }
+        let Some(record) = self.store.attachments_get(&id)? else {
+            return Ok(None);
+        };
+        let Some(job_id) = record
+            .owner_conversation_id
+            .strip_prefix("cronjob-")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(job) = self.store.cron_jobs_get(job_id)? else {
+            return Ok(None);
+        };
+        let origin_bound = job
+            .origin_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|origin| origin == conv);
+        let job_runs_here = origin_bound
+            || job.conversation_id == conv
+            || job.current_session_id.as_deref() == Some(conv)
+            || conv == format!("cron:{job_id}")
+            || conv.starts_with(&format!("cron:{job_id}:"));
+        if !job_runs_here {
+            return Ok(None);
+        }
+        let owner_uid = record.owner_user_id.trim();
+        let conv_uid = self.store.session_user_id(conv).unwrap_or_default();
+        if !owner_uid.is_empty() && !conv_uid.trim().is_empty() && owner_uid != conv_uid.trim() {
+            return Ok(None);
+        }
+        Ok(Some(self.to_media_attachment(&record)))
+    }
+
     /// Find the most recent attachment matching a `pointer-media://` ref (or a
     /// bare display name).
     ///
@@ -557,6 +615,50 @@ impl AttachmentManager {
             created_at_ms: now_ms(),
         }))
     }
+}
+
+/// Validate the `attachments` payload of a cron job create / update request.
+///
+/// Every attachment must carry a non-empty `storageRelPath` that resolves to a
+/// stored attachment owned by the job's dedicated `cronjob-{job_id}`
+/// conversation (that is the conversation uploads use for task attachments).
+/// Errors name the offending entry so the API caller can surface them verbatim.
+pub fn validate_cron_job_attachments(
+    job_id: &str,
+    attachments: &[MediaAttachment],
+) -> Result<()> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let manager = AttachmentManager::new()?;
+    let owner_conv = crate::conversation_store::cron_jobs::attachment_conversation_id(job_id);
+    for (idx, att) in attachments.iter().enumerate() {
+        let label = if att.file_name.trim().is_empty() {
+            format!("attachments[{idx}]")
+        } else {
+            format!("attachments[{idx}] ({})", att.file_name.trim())
+        };
+        let Some(rel) = att
+            .storage_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            anyhow::bail!("{label}: storageRelPath is required");
+        };
+        let Some(found) = manager.find_by_media_ref(&owner_conv, rel)? else {
+            anyhow::bail!("{label}: attachment not found in {owner_conv}: {rel}");
+        };
+        // `find_by_media_ref` is visible to the whole owner user; pin the row
+        // to this job's own conversation.
+        let belongs = manager
+            .get(&found.id)?
+            .is_some_and(|record| record.owner_conversation_id == owner_conv);
+        if !belongs {
+            anyhow::bail!("{label}: attachment does not belong to {owner_conv}: {rel}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -845,5 +947,55 @@ mod tests {
             .find_for_conversation(conv, &record.id)
             .expect("lookup own")
             .is_some());
+    }
+
+    #[test]
+    fn validate_cron_job_attachments_requires_job_owned_storage() {
+        let _data = isolate_app_data_dir();
+        let job_conv = crate::conversation_store::cron_jobs::attachment_conversation_id("job-val");
+        let rel = crate::media::save_attachment_bytes(&job_conv, "ignored", b"data", "doc.txt")
+            .expect("save");
+        let id = crate::media::store::short_attachment_id_from_sandbox_rel(&rel).expect("id");
+        let att = MediaAttachment {
+            id,
+            kind: "document".into(),
+            mime_type: "text/plain".into(),
+            file_name: "doc.txt".into(),
+            size_bytes: 4,
+            storage_rel_path: Some(rel.clone()),
+            content_base64: None,
+            derived_text: None,
+            local_abs_path: None,
+            remote_url: None,
+            oss_object_key: None,
+        };
+        validate_cron_job_attachments("job-val", std::slice::from_ref(&att)).expect("valid");
+
+        // storageRelPath is required.
+        let mut no_rel = att.clone();
+        no_rel.storage_rel_path = Some("   ".into());
+        let err = validate_cron_job_attachments("job-val", &[no_rel])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("storageRelPath is required"), "{err}");
+
+        // Unknown ref is rejected with the owning conversation named.
+        let mut unknown = att.clone();
+        unknown.storage_rel_path = Some("data:attachments/0000/ffffffffffff_none.txt".into());
+        let err = validate_cron_job_attachments("job-val", &[unknown])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found in cronjob-job-val"), "{err}");
+
+        // An attachment owned by another conversation cannot be attached.
+        let other_rel =
+            crate::media::save_attachment_bytes("cronjob-other", "ignored", b"x", "o.txt")
+                .expect("save other");
+        let mut foreign = att.clone();
+        foreign.storage_rel_path = Some(other_rel);
+        let err = validate_cron_job_attachments("job-val", &[foreign])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found in cronjob-job-val"), "{err}");
     }
 }

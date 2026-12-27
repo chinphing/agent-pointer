@@ -521,13 +521,22 @@ async fn run_chat_turn(
     // 会话级召唤：按会话把专家插件的 skills / agents 加载到**本回合专用**的
     // registry（fork 基表，不改全局注册表与插件启用状态）；没召唤时清掉该会话
     // 的 skill / agent overlay，避免跨回合 / 跨会话泄漏。
-    let turn_summons = state.apply_session_summons(
+    //
+    // `req.turn_summons`（cron 任务配置）是回合级 override：此时不读 / 不消费 /
+    // 不写会话 summons，进入前快照原 overlay；回合结束（成功 / 错误 / 取消 /
+    // panic）由 guard 的 Drop 还原 overlay 并释放不再使用的专家运行时。
+    let mut turn_summons = state.apply_session_summons(
         conversation_id,
         &session_user_id,
         session_skills.clone(),
         session_agents.clone(),
         &turn_env,
+        req.turn_summons.as_ref(),
     );
+    let _turn_summons_override_guard = turn_summons
+        .override_snapshot
+        .take()
+        .map(|snapshot| crate::chat_service::app_state::TurnSummonsOverrideGuard::new(state.clone(), snapshot));
     let session_skills = turn_summons.skills.clone();
     let session_agents = turn_summons.agents.clone();
     // 这里**不要**再进 `SessionWorkDirGuard` / `SessionUserIdGuard` /

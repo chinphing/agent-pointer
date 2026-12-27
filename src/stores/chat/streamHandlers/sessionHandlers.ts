@@ -472,7 +472,10 @@ export function handleDone(ctx: StreamHandlerContext, e: Done) {
       // the strip the moment it appears. It lives until the next turn starts.
       if (e.toolRoundsUsedTotal != null) conv.toolRoundsUsed = e.toolRoundsUsedTotal
       ctx.persistAppend(convId)
-      if (convId.startsWith('cron:') || convId.startsWith('webhook:')) {
+      if (
+        (convId.startsWith('cron:') || convId.startsWith('webhook:')) &&
+        !convId.startsWith('cronjob-')
+      ) {
         ctx.refreshConversationMessages(convId)
       }
     }

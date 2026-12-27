@@ -2149,7 +2149,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
     {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT trim(session_user_id) FROM conversations
-             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'",
+             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'",
         )?;
         for uid in stmt.query_map([], |row| row.get::<_, String>(0))? {
             uids.insert(uid?);
@@ -2182,7 +2182,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
         {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT trim(workspace_root) FROM conversations
-                 WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'
+                 WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'
                    AND trim(session_user_id) = ?1
                    AND trim(workspace_root) != '' AND trim(workspace_root) != ?2",
             )?;
@@ -2203,7 +2203,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
 
         assigned_total += conn.execute(
             "UPDATE conversations SET project_id = ?1
-             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'
+             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'
                AND trim(session_user_id) = ?3
                AND (trim(workspace_root) = '' OR trim(workspace_root) = ?2)",
             params![default_id, default_root, uid],
@@ -2215,7 +2215,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
                  AND p.workspace_root = trim(conversations.workspace_root)
                LIMIT 1
              )
-             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'
+             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'
                AND trim(session_user_id) = ?1
                AND trim(workspace_root) != '' AND trim(workspace_root) != ?2",
             params![uid, default_root],
@@ -2233,7 +2233,7 @@ fn reconcile_defaults_for_known_users(conn: &Connection) -> Result<()> {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT trim(session_user_id) FROM conversations
              WHERE trim(session_user_id) != ''
-               AND id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'",
+               AND id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'",
         )?;
         for uid in stmt.query_map([], |row| row.get::<_, String>(0))? {
             uids.insert(uid?);

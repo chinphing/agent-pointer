@@ -1432,6 +1432,8 @@
       "performanceModeHint": "每次触发使用的模型档位；跟随默认时按智能体的默认档位运行。",
       "prompt": "触发提示词",
       "promptPlaceholder": "每次触发时发送给智能体的提示词",
+      "attachmentsNotReady": "附件尚未上传完成或上传失败，请等待上传完成、重试或移除失败附件后再提交。",
+      "attachmentVideoDesktopUnsupported": "桌面端暂不支持为定时任务添加视频附件。",
       "create": "创建",
       "webhook": "Webhook 调用",
       "webhookHelp": "Webhook 说明",

@@ -646,6 +646,7 @@ mod tests {
 
     fn req(lane: &str, source: TriggerSource) -> TriggerRequest {
         TriggerRequest {
+            turn_summons: None,
             run_id: Some(format!("run-{lane}-{}", uuid::Uuid::new_v4())),
             idempotency_key: None,
             conversation_id: Some(lane.to_string()),

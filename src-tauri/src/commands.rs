@@ -531,6 +531,7 @@ pub async fn save_turn_file_changes(
 /// trigger source stays consistent with HTTP / webhook / cron paths.
 pub(crate) fn trigger_request_from_payload(payload: SendChatPayload) -> TriggerRequest {
     TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(payload.conversation_id),
@@ -2172,6 +2173,17 @@ pub struct CreateCronJobArgs {
     /// None = no override: every firing follows the agent default chain.
     #[serde(default)]
     pub performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Blank / None = no expert for the
+    /// job's runs (never falls back to the conversation's own summons).
+    #[serde(default)]
+    pub expert_id: Option<String>,
+    /// Optional task-level skill ids (normalized: trimmed / non-empty / deduped).
+    #[serde(default)]
+    pub skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Each entry must carry a `storageRelPath`
+    /// uploaded into the job's own `cronjob-{id}` attachment conversation.
+    #[serde(default)]
+    pub attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 fn default_true() -> bool {
@@ -2275,7 +2287,22 @@ pub fn create_cron_job(
         &channel_cfg,
     )?;
     let performance_mode = parse_cron_performance_mode(args.performance_mode.as_deref())?;
+    let expert_id = args
+        .expert_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let skill_ids = pointer_core::conversation_store::cron_jobs::normalize_skill_ids(
+        args.skill_ids.as_deref().unwrap_or(&[]),
+    );
+    let attachments = args.attachments.unwrap_or_default();
+    pointer_core::media::manager::validate_cron_job_attachments(&args.id, &attachments)
+        .map_err(|e| e.to_string())?;
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
+        expert_id: expert_id.as_deref(),
+        skill_ids: &skill_ids,
+        attachments: &attachments,
         id: &args.id,
         label: &args.label,
         cron_expr: &cron_expr,
@@ -2343,6 +2370,18 @@ pub struct UpdateCronJobArgs {
     /// Optional per-job model tier. Pass empty string to clear the override,
     /// a tier name to change it, or omit the field to leave it untouched.
     pub performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Pass empty string to clear it, or
+    /// omit the field to leave it unchanged.
+    #[serde(default)]
+    pub expert_id: Option<String>,
+    /// Optional task-level skill ids. Pass `[]` to clear, or omit the field to
+    /// leave them unchanged.
+    #[serde(default)]
+    pub skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Pass `[]` to clear (files / `attachments`
+    /// rows are never deleted), or omit the field to leave them unchanged.
+    #[serde(default)]
+    pub attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 #[tauri::command]
@@ -2357,14 +2396,31 @@ pub fn update_cron_job(
         .cron_jobs_get(&job_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("cron job not found: {job_id}"))?;
+    // Task-level expert / skill summons: `Some("")` / `Some([])` clears,
+    // `None` leaves the stored value untouched.
+    let expert_update = args.expert_id.as_deref().map(|s| s.trim().to_string());
+    let skill_update = args
+        .skill_ids
+        .as_deref()
+        .map(pointer_core::conversation_store::cron_jobs::normalize_skill_ids);
+    if let Some(attachments) = args.attachments.as_deref() {
+        pointer_core::media::manager::validate_cron_job_attachments(&job_id, attachments)
+            .map_err(|e| e.to_string())?;
+    }
     if args.label.is_some()
         || args.prompt_text.is_some()
         || args.lead_agent_id.is_some()
         || args.schedule.is_some()
         || args.cron_expr.is_some()
+        || expert_update.is_some()
+        || skill_update.is_some()
+        || args.attachments.is_some()
     {
         let schedule = args.schedule.as_deref().or(args.cron_expr.as_deref());
         let fields = pointer_core::conversation_store::cron_jobs::UpdateCronJob {
+            expert_id: expert_update.as_deref(),
+            skill_ids: skill_update.as_deref(),
+            attachments: args.attachments.as_deref(),
             label: args.label.as_deref(),
             prompt_text: args.prompt_text.as_deref(),
             lead_agent_id: args.lead_agent_id.as_deref(),

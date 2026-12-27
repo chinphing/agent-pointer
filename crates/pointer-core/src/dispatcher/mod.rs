@@ -687,6 +687,7 @@ impl RunDispatcher {
             Some(req.trigger_source),
             im_auto_deliver,
             Some(run_id.clone()),
+            req.turn_summons,
         ));
         let result = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
             Ok(result) => result,
@@ -1125,6 +1126,7 @@ impl RunDispatcher {
         internal_label: impl Into<String>,
     ) -> anyhow::Result<RunHandle> {
         let req = TriggerRequest {
+            turn_summons: None,
             run_id: None,
             idempotency_key: None,
             conversation_id: Some(conversation_id),
@@ -1189,6 +1191,7 @@ mod origin_stamp_tests {
         let mut trigger_meta = TriggerMeta::empty();
         trigger_meta.internal_label = label.map(str::to_string);
         TriggerRequest {
+            turn_summons: None,
             run_id: None,
             idempotency_key: None,
             conversation_id: Some("c1".into()),

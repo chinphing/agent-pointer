@@ -12,6 +12,8 @@ import AttachmentFileIcon from './AttachmentFileIcon.vue'
 
 const props = defineProps<{
   attachment: ComposerAttachment
+  /** 会话 id：Web 端视频预览走会话媒体接口时需要。 */
+  conversationId?: string
 }>()
 
 defineEmits<{
@@ -39,7 +41,7 @@ async function refreshVideoPreview() {
   if (resolvedPreview.value) return
   const seq = ++previewSeq
   const url =
-    (await resolveVideoPreviewUrl(att)) ??
+    (await resolveVideoPreviewUrl(att, props.conversationId)) ??
     (att.localSourcePath ? await videoPreviewUrlFromLocalPath(att.localSourcePath) : null)
   if (seq !== previewSeq) {
     // A newer request (or a watch reset) superseded this one; drop its stale result.

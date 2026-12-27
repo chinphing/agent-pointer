@@ -773,6 +773,50 @@ pub struct TurnSummons {
     pub skill_ids: Vec<String>,
     /// 用户本回合显式引用的技能（chip / `/技能`），只注入正文 + 启用工具，不进技能索引。
     pub explicit_skill_ids: Vec<String>,
+    /// 回合级 summons override 进入前的快照（仅 override 回合为 `Some`）。
+    /// 调用方把它交给 [`TurnSummonsOverrideGuard`]，回合结束（成功 / 错误 /
+    /// 取消）时由 guard 的 `Drop` 还原原 overlay 并释放临时运行时。
+    pub override_snapshot: Option<TurnSummonsOverrideSnapshot>,
+}
+
+/// 回合级 summons override 进入前的快照。
+///
+/// 记录该会话原来的 skill / agent overlay、临时召唤登记表里的旧值，以及本次
+/// override 的专家 id；由 [`AppState::restore_turn_summons_override`] 消费。
+pub struct TurnSummonsOverrideSnapshot {
+    conversation_id: String,
+    skill_overlay: Option<Arc<SkillRegistry>>,
+    agent_overlay: Option<Arc<crate::agents::AgentRegistry>>,
+    previous_override: Option<SessionSummons>,
+    registered_override: bool,
+    expert_id: Option<String>,
+}
+
+/// 回合级 summons override 的还原 guard。
+///
+/// 回合结束（正常返回、错误、取消导致 future 被 drop、panic 展开）时自动恢复
+/// 进入 override 前的 skill / agent overlay，移除临时召唤登记，并释放不再被
+/// 任何会话召唤 / 未全局启用的专家插件运行时。
+pub struct TurnSummonsOverrideGuard {
+    state: Arc<AppState>,
+    snapshot: Option<TurnSummonsOverrideSnapshot>,
+}
+
+impl TurnSummonsOverrideGuard {
+    pub fn new(state: Arc<AppState>, snapshot: TurnSummonsOverrideSnapshot) -> Self {
+        Self {
+            state,
+            snapshot: Some(snapshot),
+        }
+    }
+}
+
+impl Drop for TurnSummonsOverrideGuard {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.state.restore_turn_summons_override(snapshot);
+        }
+    }
 }
 
 impl TurnSummons {
@@ -808,6 +852,10 @@ pub struct AppState {
     /// 专家选择落库到 `conversations.summon_expert_id`，内存未命中时懒加载；
     /// 技能引用只在内存（一次性）。
     pub session_summons: Mutex<HashMap<String, SessionSummons>>,
+    /// 回合级召唤 override（cron 任务配置等）：conversation_id → 本回合生效的
+    /// override。只在回合内存在，不落库、不读 / 写 `session_summons`；仅用于
+    /// `summoned_expert_ids()` 在回合内保持 override 专家的插件运行时。
+    pub turn_summons_overrides: Mutex<HashMap<String, SessionSummons>>,
     pub computer_state: Arc<crate::agents::computer::ComputerState>,
     pub platform_auth: SharedPlatformAuth,
     pub platform_config: SharedPlatformConfig,
@@ -1010,6 +1058,7 @@ impl AppState {
             skill_store,
             agent_store,
             session_summons: Mutex::new(HashMap::new()),
+            turn_summons_overrides: Mutex::new(HashMap::new()),
             computer_state,
             platform_auth,
             platform_config,
@@ -1238,6 +1287,13 @@ impl AppState {
     /// - `expert_id` / `expert_name` 记录被召唤的专家（插件 id / 展示名），未召唤为 `None`。
     /// - 召唤时确保该插件的 sidecar / MCP 工具已注册可用（即使插件未全局启用）。
     /// - 注入技能 = 插件技能 + 本回合引用的 `skill_ids`（取出即清，下一轮恢复默认）。
+    ///
+    /// `override_summons`：回合级召唤 override（cron 任务配置等）。`Some` 时它是
+    /// 本回合召唤的唯一事实源 —— 不读 / 不消费 / 不写会话的 `session_summons`；
+    /// 进入前快照该会话原 overlay（写入 `TurnSummons::override_snapshot`，由
+    /// [`TurnSummonsOverrideGuard`] 在回合结束时还原），并把 override 专家临时
+    /// 登记进 `turn_summons_overrides` 以保持插件运行时。空 override 等价
+    /// 「本回合不召唤专家」，走 fallback（清 overlay），但不会碰会话 summons。
     pub fn apply_session_summons(
         &self,
         conversation_id: &str,
@@ -1245,31 +1301,50 @@ impl AppState {
         base_skills: Arc<SkillRegistry>,
         base_agents: Arc<crate::agents::AgentRegistry>,
         env: &Arc<dyn crate::env::Environment>,
+        override_summons: Option<&SessionSummons>,
     ) -> TurnSummons {
-        let summons = self.session_summons(conversation_id);
-        let turn_skill_ids = self.take_session_skill_ids(conversation_id);
-        let fallback = |skills: Arc<SkillRegistry>, agents: Arc<crate::agents::AgentRegistry>| {
-            self.skill_store.clear_conversation_overlay(conversation_id);
-            self.agent_store.clear_conversation_overlay(conversation_id);
-            TurnSummons {
-                skills,
-                agents,
+        let (summons, turn_skill_ids, override_snapshot) = match override_summons {
+            Some(ov) => {
+                let normalized = ov.clone().normalized();
+                let snapshot = self.begin_turn_summons_override(conversation_id, &normalized);
+                let explicit = normalized.skill_ids.clone();
+                (normalized, explicit, Some(snapshot))
+            }
+            None => (
+                self.session_summons(conversation_id),
+                self.take_session_skill_ids(conversation_id),
+                None,
+            ),
+        };
+        let Some(expert_id) = summons.expert_id.clone() else {
+            self.clear_summons_overlays(conversation_id);
+            return TurnSummons {
+                skills: base_skills,
+                agents: base_agents,
                 lead_agent_id: None,
                 expert_id: None,
                 expert_name: None,
                 skill_ids: Vec::new(),
-                explicit_skill_ids: turn_skill_ids.clone(),
-            }
-        };
-        let Some(expert_id) = summons.expert_id.clone() else {
-            return fallback(base_skills, base_agents);
+                explicit_skill_ids: turn_skill_ids,
+                override_snapshot,
+            };
         };
         let scope = self.plugin_scope();
         let Some(record) = self.plugins.get(&scope, &expert_id) else {
             log::warn!(
                 "session summons: expert plugin {expert_id} not found conversation_id={conversation_id} scope={scope}"
             );
-            return fallback(base_skills, base_agents);
+            self.clear_summons_overlays(conversation_id);
+            return TurnSummons {
+                skills: base_skills,
+                agents: base_agents,
+                lead_agent_id: None,
+                expert_id: None,
+                expert_name: None,
+                skill_ids: Vec::new(),
+                explicit_skill_ids: turn_skill_ids,
+                override_snapshot,
+            };
         };
         let skills = Arc::new(base_skills.fork());
         let agents = Arc::new(base_agents.fork());
@@ -1315,6 +1390,66 @@ impl AppState {
             expert_name,
             skill_ids,
             explicit_skill_ids: turn_skill_ids,
+            override_snapshot,
+        }
+    }
+
+    /// 清掉该会话的 skill / agent overlay（无专家召唤时回落用户基表）。
+    fn clear_summons_overlays(&self, conversation_id: &str) {
+        self.skill_store.clear_conversation_overlay(conversation_id);
+        self.agent_store.clear_conversation_overlay(conversation_id);
+    }
+
+    /// 进入回合级 summons override：快照该会话原 overlay，登记临时召唤。
+    fn begin_turn_summons_override(
+        &self,
+        conversation_id: &str,
+        summons: &SessionSummons,
+    ) -> TurnSummonsOverrideSnapshot {
+        let cid = conversation_id.trim();
+        let skill_overlay = self.skill_store.conversation_overlay(cid);
+        let agent_overlay = self.agent_store.conversation_overlay(cid);
+        let registered_override = !cid.is_empty() && !summons.is_empty();
+        let previous_override = if registered_override {
+            self.turn_summons_overrides
+                .lock()
+                .insert(cid.to_string(), summons.clone())
+        } else {
+            None
+        };
+        TurnSummonsOverrideSnapshot {
+            conversation_id: cid.to_string(),
+            skill_overlay,
+            agent_overlay,
+            previous_override,
+            registered_override,
+            expert_id: summons.expert_id.clone(),
+        }
+    }
+
+    /// 还原回合级 summons override：恢复进入前的 skill / agent overlay，移除临时
+    /// 召唤登记，并按「无会话召唤且未全局启用」释放专家插件运行时。
+    pub fn restore_turn_summons_override(&self, snapshot: TurnSummonsOverrideSnapshot) {
+        let cid = snapshot.conversation_id.as_str();
+        if !cid.is_empty() {
+            self.skill_store
+                .restore_conversation_overlay(cid, snapshot.skill_overlay);
+            self.agent_store
+                .restore_conversation_overlay(cid, snapshot.agent_overlay);
+            if snapshot.registered_override {
+                let mut g = self.turn_summons_overrides.lock();
+                match snapshot.previous_override {
+                    Some(prev) => {
+                        g.insert(cid.to_string(), prev);
+                    }
+                    None => {
+                        g.remove(cid);
+                    }
+                }
+            }
+        }
+        if let Some(expert_id) = snapshot.expert_id.as_deref() {
+            self.release_summon_plugin_runtime_if_unused(expert_id);
         }
     }
 
@@ -1335,12 +1470,27 @@ impl AppState {
     }
 
     /// 内存中当前被召唤的专家插件 id 集合（多个会话可能召唤同一插件）。
+    ///
+    /// 含会话级召唤（`session_summons`）与回合级 override 的临时登记
+    /// （`turn_summons_overrides`），后者只在 override 回合内存在。
     pub fn summoned_expert_ids(&self) -> HashSet<String> {
-        self.session_summons
+        let mut ids: HashSet<String> = self
+            .session_summons
             .lock()
             .values()
             .filter_map(|entry| entry.expert_id.clone())
-            .collect()
+            .collect();
+        for entry in self.turn_summons_overrides.lock().values() {
+            if let Some(id) = entry
+                .expert_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                ids.insert(id.to_string());
+            }
+        }
+        ids
     }
 
     /// 会话召唤专家时，确保该插件的 sidecar / MCP 工具运行时可用。
@@ -5367,6 +5517,7 @@ mod active_main_task_board_tests {
             base_skills.clone(),
             base_agents.clone(),
             &env,
+            None,
         );
 
         // 专家默认继承 general：lead 是 base id，其下是「base + 专家层」lead 视图。
@@ -5468,6 +5619,7 @@ mod active_main_task_board_tests {
             base_skills.clone(),
             base_agents.clone(),
             &env,
+            None,
         );
         assert!(applied.lead_agent_id.is_none());
         assert!(applied.expert_id.is_none());
@@ -5631,6 +5783,7 @@ mod active_main_task_board_tests {
             state.skills(),
             state.agents(),
             &env,
+            None,
         );
         assert!(applied.skills.get("demo-skill").is_some());
         assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
@@ -7336,6 +7489,214 @@ mod active_main_task_board_tests {
             "同一文件的两种写法必须落到同一把锁"
         );
         assert!(from_stored.is_absolute(), "{}", from_stored.display());
+    }
+
+    /// 准备一个专家插件（含 demo-skill / demo-agent / demo_hello 工具）并扫描。
+    fn write_expert_plugin_fixture(state: &AppState, env: &Arc<dyn crate::env::Environment>, plugin_id: &str) {
+        let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
+        let dir = crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+            .expect("write example plugin");
+        let manifest_path = dir.join("pointer-plugin.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .expect("read manifest")
+            .replace(
+                "description = \"P1 验收示例插件\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+            );
+        std::fs::write(&manifest_path, manifest).expect("write expert manifest");
+        state.plugins.scan_bound().expect("scan");
+    }
+
+    /// 回合级 override（cron 任务配置）是唯一事实源：不读 / 不消费 / 不写会话
+    /// summons；override 专家临时登记进 `summoned_expert_ids`；回合结束还原
+    /// overlay 并释放运行时。
+    #[test]
+    fn turn_summons_override_does_not_pollute_session_summons() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugin_id = "com.example.turn-override-expert";
+        write_expert_plugin_fixture(&state, &env, plugin_id);
+
+        let conv = "conv-turn-override";
+        state.set_session_summons(
+            conv,
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some("session.expert".into()),
+                skill_ids: vec!["session-skill".into()],
+            },
+        );
+        let applied = state.apply_session_summons(
+            conv,
+            crate::platform_auth::LOCAL_USER_ID,
+            state.skills(),
+            state.agents(),
+            &env,
+            Some(&crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec![" job-skill ".into(), "job-skill".into()],
+            }),
+        );
+
+        // override 生效：专家来自任务配置，显式技能来自 override（规范化去重）。
+        assert_eq!(applied.expert_id.as_deref(), Some(plugin_id));
+        assert_eq!(applied.lead_agent_id.as_deref(), Some("general"));
+        assert_eq!(applied.explicit_skill_ids, vec!["job-skill".to_string()]);
+        assert!(applied.skills.get("demo-skill").is_some());
+        assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
+        // 临时登记：summoned_expert_ids 同时含 override 专家与会话召唤专家。
+        let summoned = state.summoned_expert_ids();
+        assert!(summoned.contains(plugin_id));
+        assert!(summoned.contains("session.expert"));
+        // 会话 summons 未被读取 / 消费 / 改写。
+        let session = state.session_summons(conv);
+        assert_eq!(session.expert_id.as_deref(), Some("session.expert"));
+        assert_eq!(session.skill_ids, vec!["session-skill".to_string()]);
+        // overlay 写入的是 override 专家的技能。
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        assert!(state
+            .skill_store
+            .for_conversation(uid, conv)
+            .get("demo-skill")
+            .is_some());
+        // 召唤即加载 override 专家的 sidecar 工具。
+        assert!(state.tools.get_def("demo_hello").is_some());
+
+        // 回合结束：还原 overlay + 注销临时登记 + 释放专家运行时。
+        let snapshot = applied.override_snapshot.expect("override snapshot");
+        state.restore_turn_summons_override(snapshot);
+        assert!(state.skill_store.conversation_overlay(conv).is_none());
+        assert!(state.agent_store.conversation_overlay(conv).is_none());
+        assert!(state.turn_summons_overrides.lock().is_empty());
+        assert!(!state.summoned_expert_ids().contains(plugin_id));
+        assert!(state.summoned_expert_ids().contains("session.expert"));
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "override 专家运行时应在回合结束后释放"
+        );
+        // 会话 summons 仍未被消费。
+        let session = state.session_summons(conv);
+        assert_eq!(session.expert_id.as_deref(), Some("session.expert"));
+        assert_eq!(session.skill_ids, vec!["session-skill".to_string()]);
+    }
+
+    /// 空 override：不召唤专家（即使会话 summon 了专家），也不读取 / 消费会话 summons。
+    #[test]
+    fn turn_summons_override_empty_ignores_session_summons() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugin_id = "com.example.turn-empty-expert";
+        write_expert_plugin_fixture(&state, &env, plugin_id);
+
+        let conv = "conv-turn-empty";
+        state.set_session_summons(
+            conv,
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec!["session-skill".into()],
+            },
+        );
+        let applied = state.apply_session_summons(
+            conv,
+            crate::platform_auth::LOCAL_USER_ID,
+            state.skills(),
+            state.agents(),
+            &env,
+            Some(&crate::chat_service::app_state::SessionSummons::default()),
+        );
+        assert!(applied.expert_id.is_none());
+        assert!(applied.lead_agent_id.is_none());
+        assert!(applied.explicit_skill_ids.is_empty());
+        assert!(applied.skills.get("demo-skill").is_none());
+        assert!(applied.override_snapshot.is_some());
+        assert!(state.skill_store.conversation_overlay(conv).is_none());
+        assert!(state.agent_store.conversation_overlay(conv).is_none());
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "空 override 不应激活专家运行时"
+        );
+        assert!(
+            state.turn_summons_overrides.lock().is_empty(),
+            "空 override 不登记临时召唤"
+        );
+        // 会话 summons 原样保留（专家选择 + 一次性技能引用都未被消费）。
+        let session = state.session_summons(conv);
+        assert_eq!(session.expert_id.as_deref(), Some(plugin_id));
+        assert_eq!(session.skill_ids, vec!["session-skill".to_string()]);
+    }
+
+    /// 回合结束（guard Drop）恢复进入 override 前的会话 overlay。
+    #[test]
+    fn turn_summons_override_guard_restores_previous_overlay() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = std::sync::Arc::new(AppState::new());
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugin_id = "com.example.turn-guard-expert";
+        write_expert_plugin_fixture(&state, &env, plugin_id);
+
+        let conv = "conv-turn-guard";
+        state.set_session_summons(
+            conv,
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec![],
+            },
+        );
+        let session_applied = state.apply_session_summons(
+            conv,
+            crate::platform_auth::LOCAL_USER_ID,
+            state.skills(),
+            state.agents(),
+            &env,
+            None,
+        );
+        let session_overlay = state
+            .skill_store
+            .conversation_overlay(conv)
+            .expect("session overlay installed");
+        assert!(std::sync::Arc::ptr_eq(
+            &session_overlay,
+            &session_applied.skills
+        ));
+
+        // override 回合（空 override）→ 回合内 overlay 被清。
+        let applied = state.apply_session_summons(
+            conv,
+            crate::platform_auth::LOCAL_USER_ID,
+            state.skills(),
+            state.agents(),
+            &env,
+            Some(&crate::chat_service::app_state::SessionSummons::default()),
+        );
+        assert!(state.skill_store.conversation_overlay(conv).is_none());
+        assert!(state.agent_store.conversation_overlay(conv).is_none());
+
+        // guard Drop = 回合结束（成功 / 错误 / 取消都走这里）：恢复原 overlay。
+        let guard = crate::chat_service::app_state::TurnSummonsOverrideGuard::new(
+            state.clone(),
+            applied.override_snapshot.expect("override snapshot"),
+        );
+        drop(guard);
+        let restored = state
+            .skill_store
+            .conversation_overlay(conv)
+            .expect("session overlay restored");
+        assert!(std::sync::Arc::ptr_eq(&restored, &session_overlay));
+        assert!(state
+            .agent_store
+            .conversation_overlay(conv)
+            .is_some());
+        assert!(state.turn_summons_overrides.lock().is_empty());
     }
 }
 
@@ -9320,6 +9681,7 @@ mod connector_tests {
             Some(other.dir.to_string_lossy().as_ref())
         );
     }
+
 }
 
 impl Default for AppState {

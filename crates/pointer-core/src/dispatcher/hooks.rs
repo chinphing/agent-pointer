@@ -608,6 +608,7 @@ mod tests {
 
     fn sample_req() -> TriggerRequest {
         TriggerRequest {
+            turn_summons: None,
             run_id: None,
             idempotency_key: None,
             conversation_id: Some("c1".into()),

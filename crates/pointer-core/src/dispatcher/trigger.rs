@@ -213,6 +213,11 @@ pub struct TriggerRequest {
     /// 没有 HTTP 上下文的触发源（cron / webhook / IM）保持 `None`。
     #[serde(skip, default)]
     pub access_host: Option<String>,
+    /// 回合级召唤 override（cron 任务配置）：`Some` 时是本回合专家 / 技能引用的
+    /// 唯一事实源，不读 / 不消费 / 不写会话 `session_summons`；回合结束由 guard
+    /// 还原会话 overlay 并释放不再使用的专家运行时（见 `apply_session_summons`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_summons: Option<crate::chat_service::app_state::SessionSummons>,
 }
 
 /// Immediate response from [`crate::dispatcher::RunDispatcher::dispatch`].

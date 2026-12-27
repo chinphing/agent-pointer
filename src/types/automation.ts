@@ -4,6 +4,8 @@
  * `pointer-core` (`CronJobView` / `WebhookConfigView`).
  */
 
+import type { MediaAttachment } from './chat'
+
 export interface CronJob {
   id: string
   label: string
@@ -40,6 +42,12 @@ export interface CronJob {
    * override: each run follows the agent default chain.
    */
   performanceMode?: string | null
+  /** Task-level expert plugin id; null / empty = no expert. */
+  expertId?: string | null
+  /** Task-level skill ids. */
+  skillIds?: string[]
+  /** Task attachments uploaded into the job's own `cronjob-{id}` conversation. */
+  attachments?: MediaAttachment[]
 }
 
 export interface CreateCronJobInput {
@@ -60,6 +68,12 @@ export interface CreateCronJobInput {
   originConversationId?: string | null
   /** Optional per-job model tier. Empty / null = follow the agent default. */
   performanceMode?: string | null
+  /** Optional task-level expert plugin id; empty string clears it. */
+  expertId?: string | null
+  /** Optional task-level skill ids; empty array clears them. */
+  skillIds?: string[]
+  /** Optional task attachments (each needs a `storageRelPath`); empty array clears. */
+  attachments?: MediaAttachment[]
 }
 
 export interface UpdateCronJobInput {
@@ -78,6 +92,12 @@ export interface UpdateCronJobInput {
   originConversationId?: string | null
   /** Optional per-job model tier. Pass empty string to clear the override. */
   performanceMode?: string | null
+  /** Optional task-level expert plugin id; pass empty string to clear. */
+  expertId?: string | null
+  /** Optional task-level skill ids; pass `[]` to clear. */
+  skillIds?: string[]
+  /** Optional task attachments; pass `[]` to clear (files are never deleted). */
+  attachments?: MediaAttachment[]
 }
 
 /** One channel deliver option from `GET /api/cron-jobs/delivery-targets`. */

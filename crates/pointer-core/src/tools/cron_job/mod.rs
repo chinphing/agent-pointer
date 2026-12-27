@@ -87,6 +87,15 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
                         "type": "string",
                         "enum": ["fast", "standard", "expert"],
                         "description": "Optional model tier for this job's runs (create): fast = cheapest/fastest, standard = default balance, expert = strongest reasoning. Omit to follow the agent's default tier. Applies to every firing of the job."
+                    },
+                    "expert_id": {
+                        "type": "string",
+                        "description": "Optional expert plugin id for this job's runs (create). Applies only to the job's own turns; it does not change the conversation's own expert summon."
+                    },
+                    "skill_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional skill ids summoned on every firing of this job (create). Omit / empty = no extra skills."
                     }
                 }
             }))
@@ -246,6 +255,26 @@ fn create_job(
         None => None,
     };
 
+    // Task-level expert / skill summons. They ride on each firing as a one-turn
+    // override (never touch the conversation's own `session_summons`).
+    let expert_id = args
+        .get("expert_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let skill_ids = cron_jobs::normalize_skill_ids(
+        &args
+            .get("skill_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+
     let job_id = gen_job_id();
     let job_id_ref = job_id.as_str();
     let label_ref = label.as_str();
@@ -254,6 +283,9 @@ fn create_job(
     let origin_ref = origin_conversation_id.as_deref();
 
     let new = NewCronJob {
+        expert_id: expert_id.as_deref(),
+        skill_ids: &skill_ids,
+        attachments: &[],
         id: job_id_ref,
         label: label_ref,
         cron_expr: &cron_expr,
@@ -757,5 +789,74 @@ mod tests {
             store.cron_jobs_list_all().unwrap().is_empty(),
             "a rejected tier must not create a job"
         );
+    }
+
+    #[test]
+    fn create_with_expert_and_skills_persists_and_lists_them() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let out = dispatch(
+            &store,
+            "",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Review metrics",
+                "schedule": "daily@9:00",
+                "expert_id": "  com.example.analyst  ",
+                "skill_ids": ["weekly-report", " weekly-report ", "", "charts"]
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let id = v["job"]["id"].as_str().unwrap().to_string();
+        let rec = store.cron_jobs_get(&id).unwrap().unwrap();
+        assert_eq!(rec.expert_id.as_deref(), Some("com.example.analyst"));
+        assert_eq!(
+            rec.skill_ids,
+            vec!["weekly-report".to_string(), "charts".to_string()]
+        );
+        // View serializes camelCase and carries the new fields.
+        assert_eq!(
+            v["job"]["expertId"].as_str(),
+            Some("com.example.analyst")
+        );
+        assert_eq!(
+            v["job"]["skillIds"],
+            json!(["weekly-report", "charts"])
+        );
+        assert_eq!(v["job"]["attachments"], json!([]));
+
+        // `list` exposes the same view fields.
+        let listed = dispatch(&store, "", "test-owner", &json!({"action": "list"})).unwrap();
+        let lv: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(
+            lv["jobs"][0]["job"]["expertId"].as_str(),
+            Some("com.example.analyst")
+        );
+        assert_eq!(
+            lv["jobs"][0]["job"]["skillIds"],
+            json!(["weekly-report", "charts"])
+        );
+
+        // Omitting both keeps the job plain (no expert, no skills).
+        let plain_out = dispatch(
+            &store,
+            "",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Plain job",
+                "schedule": "daily@9:00"
+            }),
+        )
+        .unwrap();
+        let pv: Value = serde_json::from_str(&plain_out).unwrap();
+        let plain_id = pv["job"]["id"].as_str().unwrap();
+        let plain = store.cron_jobs_get(plain_id).unwrap().unwrap();
+        assert!(plain.expert_id.is_none());
+        assert!(plain.skill_ids.is_empty());
     }
 }

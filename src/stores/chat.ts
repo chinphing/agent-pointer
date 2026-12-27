@@ -1710,6 +1710,8 @@ export const useChatStore = defineStore('chat', () => {
 
   /** Ensure an automation session shell exists when stream events target the active view. */
   function ensureCronStreamConversation(conversationId: string) {
+    // `cronjob-{id}` conversations only own job attachment files — never a chat shell.
+    if (conversationId.startsWith('cronjob-')) return
     if (!conversationId.startsWith('cron:') && !conversationId.startsWith('webhook:')) return
     if (currentId.value !== conversationId) return
     if (conversations.value.some(c => c.id === conversationId)) return

@@ -1,22 +1,18 @@
 <script setup lang="ts">
 import { ref, computed, inject, onMounted, onUnmounted, nextTick, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { Component } from 'vue'
 import { storeToRefs } from 'pinia'
-import { Check, ChevronDown, Gauge, Plus, Rocket, Send, Settings2, Sparkles, Square, X, Zap } from 'lucide-vue-next'
+import { Plus, Send, Square } from 'lucide-vue-next'
 import { useChatStore } from '../../stores/chat'
 import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { useSettingsStore } from '../../stores/settings'
-import { useSkillsStore } from '../../stores/skills'
-import { usePluginsStore } from '../../stores/plugins'
 import PlatformLoginActions from '../auth/PlatformLoginActions.vue'
 import { resolveAgentUi, resolveLeadAgentUi, composerAgentLabel } from '../../lib/agentUi'
 import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
 import { hasAnyProviderKey } from '../../lib/providerKeys'
 import { sessionSummonsRevision } from '../../lib/sessionSummonsSync'
 import { ensureAgentsCatalog, refreshAgentsCatalog, useAgentsCatalog } from '../../composables/useAgentUi'
-import type { AgentDef, AvailableOrgSkill, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
-import type { OrgPluginView } from '../../types/plugin'
+import type { AgentDef, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
 import {
   authorizeConnector,
@@ -31,8 +27,6 @@ import {
   listConnectorMarket,
   listConnectors,
   installConnectorFromMarket,
-  orgPluginAvatarPath,
-  skillOrgAvatarPath,
   saveChatAttachment,
   setComputerConversationMonitor,
   setConversationSummons,
@@ -94,8 +88,10 @@ import ComputerScreenPickerModal from './ComputerScreenPickerModal.vue'
 import { resolveSendMonitorId } from '../../lib/computerMonitorLayout'
 import AttachmentChip from './AttachmentChip.vue'
 import ComposerAddMenu from './ComposerAddMenu.vue'
+import ComposerExpertButton from './ComposerExpertButton.vue'
+import ComposerModeButton from './ComposerModeButton.vue'
+import ComposerSlashMenu from './ComposerSlashMenu.vue'
 import SummonChip from './SummonChip.vue'
-import PanelGlyph from '../settings/PanelGlyph.vue'
 import MacosComputerPermissionsModal from './MacosComputerPermissionsModal.vue'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
 import { resolveComposerPlaceholder } from '../../lib/webBranding'
@@ -117,27 +113,18 @@ import {
   composerTextareaFrameHtml,
   readComposerTextareaFramePaint
 } from '../../lib/composerTextareaFrame'
-import {
-  clampSlashMenuIndex,
-  detectSlashTrigger,
-  filterSlashSkills,
-  moveSlashMenuIndex,
-  type SlashMenuSkill,
-  type SlashTrigger
-} from '../../lib/composerSlashMenu'
+import { useComposerSlashMenu } from '../../composables/useComposerSlashMenu'
+import { useSummonCatalogs } from '../../composables/useSummonCatalogs'
+import { PERFORMANCE_MODE_ICONS } from '../../lib/performanceModeUi'
 import {
   fromSessionSummons,
   localizedPrompt,
   normalizeSummonSelection,
   readSummonUsage,
   recordSummonUsage,
-  summonExpertsFromOrgPlugins,
-  summonExpertsFromPlugins,
-  summonSkillsFromCatalog,
   toSessionSummons,
   type SummonUsage
 } from '../../lib/summonCatalog'
-import { expertAvatarSrc, skillAvatarSrc, skillOrgAvatarSrc } from '../../lib/summonAvatars'
 import {
   PERF_ACTIVITY_COMPOSER_INPUT,
   PERF_ACTIVITY_COMPOSER_RESIZE,
@@ -163,8 +150,6 @@ const { t, locale } = useI18n()
 const chat = useChatStore()
 const platformAuth = usePlatformAuthStore()
 const settings = useSettingsStore()
-const skillsStore = useSkillsStore()
-const pluginsStore = usePluginsStore()
 const { composerPrefill, composerText, composerAttachments, generating, currentOutboundQueue } = storeToRefs(chat)
 
 const tokenQuotaBlocked = computed(() => platformAuth.tokenQuotaExhausted)
@@ -187,11 +172,10 @@ const composerPlaceholder = computed(() => {
 })
 
 const composing = ref(false)
-const showAgentPicker = ref(false)
 const textareaFrameRef = ref<HTMLIFrameElement | null>(null)
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
-const agentBtnRef = ref<HTMLButtonElement | null>(null)
-const agentPickerRef = ref<HTMLDivElement | null>(null)
+const expertButtonRef = ref<InstanceType<typeof ComposerExpertButton> | null>(null)
+const modeButtonRef = ref<InstanceType<typeof ComposerModeButton> | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const composerDropZoneRef = ref<HTMLDivElement | null>(null)
 const attachmentHint = ref<string | null>(null)
@@ -243,10 +227,6 @@ const selectedWorker = computed(() => {
 })
 
 const selectedWorkerId = computed(() => selectedWorker.value?.id?.trim() || DEFAULT_LEAD_AGENT_ID)
-
-function isLeadAgentSelected(agentId: string): boolean {
-  return sessionLeadAgentId.value === agentId
-}
 
 const showComputerMonitorPicker = computed(
   () => leadUi.value.showComputerMonitorPicker
@@ -316,9 +296,6 @@ async function onOpenBilling() {
 
 // ── 模式设置（快速/标准/高级）──
 const openSettings = inject(OpenSettingsKey, undefined)
-const modePickerOpen = ref(false)
-const modePickerButtonRef = ref<HTMLButtonElement | null>(null)
-const modePickerRef = ref<HTMLDivElement | null>(null)
 
 const performanceMode = computed(() => {
   const convMode = chat.current?.performanceMode
@@ -326,22 +303,10 @@ const performanceMode = computed(() => {
   return settings.getAgentPerformanceMode(sessionLeadAgentId.value)
 })
 
-/** 模式档位图标：快速 ⚡ / 标准 仪表 / 高级 火箭 */
-const PERFORMANCE_MODE_ICONS: Record<PerformanceMode, Component> = {
-  fast: Zap,
-  standard: Gauge,
-  expert: Rocket
-}
-
-const performanceModeIcon = computed(() => PERFORMANCE_MODE_ICONS[performanceMode.value])
-
-const performanceModeLabel = computed(
-  () => t(`chat.mode${performanceMode.value === 'fast' ? 'Fast' : performanceMode.value === 'expert' ? 'Expert' : 'Standard'}`)
-)
-
-function selectMode(mode: PerformanceMode) {
+function selectMode(mode: PerformanceMode | '') {
+  // 聊天 Composer 不提供「跟随默认」档位（includeDefault 关闭），空档位直接忽略。
+  if (mode === '') return
   chat.setConversationPerformanceMode(mode)
-  modePickerOpen.value = false
 }
 
 /** 移动端加号菜单里的执行智能体选项（与底部工具栏同一个 workers 列表）。 */
@@ -363,7 +328,6 @@ const addMenuModeOptions = computed(() =>
 )
 
 function openAgentSettings() {
-  modePickerOpen.value = false
   openSettings?.('assistant')
 }
 
@@ -423,72 +387,11 @@ async function stopAndSendNow() {
   }
 }
 
-// ── 输入框 `/` 技能菜单 ──
-
-const slashTrigger = ref<SlashTrigger | null>(null)
-const slashActiveIndex = ref(0)
-const slashMenuSkills = computed(() =>
-  filterSlashSkills(skillsStore.skills, slashTrigger.value?.query ?? '')
-)
-
-function slashTriggerKey(trigger: SlashTrigger | null): string {
-  return trigger ? `${trigger.start}:${trigger.end}:${trigger.query}` : ''
-}
-
-function refreshSlashTrigger() {
-  const el = textareaRef.value
-  const next = el ? detectSlashTrigger(el.value, el.selectionStart ?? el.value.length) : null
-  if (slashTriggerKey(next) !== slashTriggerKey(slashTrigger.value)) {
-    slashActiveIndex.value = 0
-  }
-  slashTrigger.value = next
-  if (next) showAddMenu.value = false
-  if (next && !skillsStore.loaded) void skillsStore.load()
-  if (next) void ensureExpertsLoaded()
-}
-
-function closeSlashMenu() {
-  slashTrigger.value = null
-  slashActiveIndex.value = 0
-}
-
-function applySlashSkill(skill: SlashMenuSkill) {
-  const trigger = slashTrigger.value
-  if (!trigger) return
-  const el = textareaRef.value
-  const current = el?.value ?? composerText.value
-  const before = current.slice(0, trigger.start)
-  const after = current.slice(trigger.end)
-  const nextText = before + after
-  const caret = before.length
-  composerText.value = nextText
-  if (el) {
-    el.value = nextText
-    el.focus()
-    el.setSelectionRange(caret, caret)
-  }
-  closeSlashMenu()
-  addSummonSkill(skill.id)
-  nextTick(() => autoResize())
-}
-
 // ── 输入框加号菜单：技能 / 专家召唤 ──
 
 const showAddMenu = ref(false)
 const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
 const addMenuUsage = ref<SummonUsage>(readSummonUsage())
-const {
-  plugins: expertPlugins,
-  availableOrgPlugins: orgExpertPlugins,
-  installing: orgExpertInstallingSlug,
-  loaded: expertsLoaded
-} = storeToRefs(pluginsStore)
-/** 企业专家插件头像本地缓存（slug → 本地路径）。 */
-const orgExpertAvatars = ref<Record<string, string>>({})
-const orgExpertAvatarPending = new Set<string>()
-/** 平台未启用技能头像本地缓存（slug → 本地路径）。 */
-const orgSkillAvatars = ref<Record<string, string>>({})
-const orgSkillAvatarPending = new Set<string>()
 const connectors = ref<ConnectorView[]>([])
 /** 本地已安装连接器（合并市场目录前的原始列表）。 */
 const localConnectors = ref<ConnectorView[]>([])
@@ -531,59 +434,27 @@ let summonsEditSeq = 0
 let summonsWriteChain: Promise<unknown> = Promise.resolve()
 let summonsWriteTargetId: string | null = null
 
-function slashSkillAvatar(s: SlashMenuSkill): string | null {
-  if (!s.pluginId) return null
-  const plugin = expertPlugins.value.find(p => p.pluginId === s.pluginId)
-  return expertAvatarSrc(s.pluginId, plugin?.avatar ?? null)
-}
+// 专家 / 技能目录（技能 + 本地专家 + 企业目录专家、平台头像缓存、下载等待）抽到共享 composable，
+// 聊天 Composer 与后续 CronJobComposer 共用；选择状态仍由本组件维护。
+const summonCatalogs = useSummonCatalogs({
+  selectedSkillIds: () => summonSkillIds.value,
+  selectedExpertId: () => summonExpertId.value
+})
+const {
+  skillsStore,
+  expertPlugins,
+  orgExpertPlugins,
+  orgExpertInstallingSlug,
+  ensureExpertsLoaded,
+  summonSkillCatalog,
+  summonExpertCatalog,
+  summonChipSkills,
+  summonExpertChip,
+  slashSkillAvatar,
+  enableAvailableSummonSkill,
+  installOrgExpert
+} = summonCatalogs
 
-const summonSkillCatalog = computed(() => {
-  const items = summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)
-  return items.map(item => {
-    const pending = item.needsEnable ? skillsStore.isDownloading(item.id) : item.pending
-    if (!item.orgSlug || !item.avatarUrl) return pending === item.pending ? item : { ...item, pending }
-    return {
-      ...item,
-      avatar: orgSkillAvatars.value[item.orgSlug] ?? item.avatar,
-      pending
-    }
-  })
-})
-const summonExpertCatalog = computed(() => {
-  const local = summonExpertsFromPlugins(expertPlugins.value)
-  const pending = new Set<string>()
-  if (orgExpertInstallingSlug.value) pending.add(orgExpertInstallingSlug.value)
-  const remote = summonExpertsFromOrgPlugins(orgExpertPlugins.value, pending).map(item => ({
-    ...item,
-    avatar: item.orgSlug ? orgExpertAvatars.value[item.orgSlug] : item.avatar
-  }))
-  const seen = new Set(local.map(item => item.id))
-  return [...local, ...remote.filter(item => !seen.has(item.id))]
-})
-const summonChipSkills = computed(() =>
-  summonSkillIds.value.map(id => {
-    const local = skillsStore.skills.find(s => s.id === id)
-    const available = skillsStore.available.find(item => item.id === id)
-    let avatarSrc: string | null = null
-    if (local?.avatar) {
-      avatarSrc = skillAvatarSrc(local.id, local.avatar)
-    } else if (available && (available.avatarUrl ?? '').trim()) {
-      avatarSrc = skillOrgAvatarSrc(available.slug, orgSkillAvatars.value[available.slug])
-    }
-    return {
-      id,
-      name: local?.displayName?.trim() || local?.name || available?.name || id,
-      avatarSrc
-    }
-  })
-)
-const summonExpertChip = computed(() => {
-  const id = summonExpertId.value
-  if (!id) return null
-  const found = expertPlugins.value.find(p => p.pluginId === id)
-  const agent = agents.value.find(a => a.pluginId === id)
-  return { id, name: found?.name || agent?.name || id, avatar: found?.avatar ?? null }
-})
 /** 附件行 chip：专家已移到智能体按钮位，这里只反映技能 chip。 */
 const hasSummonChips = computed(() => summonChipSkills.value.length > 0)
 /** 发送前是否需要落库召唤状态（技能或专家）。 */
@@ -591,76 +462,28 @@ const hasSummonSelection = computed(
   () => summonChipSkills.value.length > 0 || summonExpertChip.value !== null
 )
 
-const expertButtonAvatarBroken = ref(false)
-watch(
-  () => summonExpertChip.value?.id,
-  () => {
-    expertButtonAvatarBroken.value = false
-  }
-)
-const expertButtonAvatarSrc = computed(() => {
-  const chip = summonExpertChip.value
-  if (!chip || expertButtonAvatarBroken.value) return null
-  return expertAvatarSrc(chip.id, chip.avatar)
+// ── 输入框 `/` 技能菜单 ──
+
+const slashMenu = useComposerSlashMenu({
+  skills: () => skillsStore.skills,
+  getTextarea: () => textareaRef.value,
+  getText: () => composerText.value,
+  setText: text => {
+    composerText.value = text
+  },
+  onSelectSkill: skill => addSummonSkill(skill.id),
+  onOpen: () => {
+    showAddMenu.value = false
+    summonCatalogs.ensureSkillsLoaded()
+    void ensureExpertsLoaded()
+  },
+  onApplied: () => nextTick(() => autoResize())
 })
-
-let expertsLoadPromise: Promise<void> | null = null
-
-async function resolveOrgExpertAvatar(item: OrgPluginView) {
-  if (!isTauriRuntime() || !(item.avatarUrl ?? '').trim()) return
-  if (orgExpertAvatars.value[item.slug] || orgExpertAvatarPending.has(item.slug)) return
-  orgExpertAvatarPending.add(item.slug)
-  try {
-    const path = await orgPluginAvatarPath(item.slug)
-    if (path) orgExpertAvatars.value = { ...orgExpertAvatars.value, [item.slug]: path }
-  } catch {
-    // 失败回退 Sparkles，下次打开面板再试。
-  } finally {
-    orgExpertAvatarPending.delete(item.slug)
-  }
-}
-
-async function resolveOrgSkillAvatar(item: AvailableOrgSkill) {
-  if (!isTauriRuntime() || !(item.avatarUrl ?? '').trim()) return
-  if (orgSkillAvatars.value[item.slug] || orgSkillAvatarPending.has(item.slug)) return
-  orgSkillAvatarPending.add(item.slug)
-  try {
-    const path = await skillOrgAvatarPath(item.slug)
-    if (path) orgSkillAvatars.value = { ...orgSkillAvatars.value, [item.slug]: path }
-  } catch {
-    // 失败回退首字占位，下次目录刷新再试。
-  } finally {
-    orgSkillAvatarPending.delete(item.slug)
-  }
-}
-
-watch(
-  orgExpertPlugins,
-  items => {
-    orgExpertAvatars.value = {}
-    for (const item of items) void resolveOrgExpertAvatar(item)
-  },
-  { immediate: true }
-)
-
-watch(
-  () => skillsStore.available.map(item => `${item.slug}@${item.version}@${item.avatarUrl ?? ''}`).join('|'),
-  () => {
-    orgSkillAvatars.value = {}
-    for (const item of skillsStore.available) void resolveOrgSkillAvatar(item)
-  },
-  { immediate: true }
-)
-
-function ensureExpertsLoaded(): Promise<void> {
-  if (expertsLoaded.value) return Promise.resolve()
-  // 预热与打开菜单可能同时触发：复用在途请求，避免重复打 /api/plugins。
-  if (expertsLoadPromise) return expertsLoadPromise
-  expertsLoadPromise = pluginsStore.load().finally(() => {
-    expertsLoadPromise = null
-  })
-  return expertsLoadPromise
-}
+const {
+  trigger: slashTrigger,
+  activeIndex: slashActiveIndex,
+  options: slashMenuSkills
+} = slashMenu
 
 function syncConnectors() {
   connectors.value = mergeConnectorsWithMarket(
@@ -718,8 +541,7 @@ function ensureConnectorsLoaded(): Promise<void> {
 }
 
 function ensureSummonCatalogLoaded() {
-  if (!skillsStore.loaded) void skillsStore.load()
-  void ensureExpertsLoaded()
+  summonCatalogs.ensureSummonCatalogLoaded()
   void ensureConnectorsLoaded()
 }
 
@@ -735,9 +557,9 @@ watch(
 
 function openAddMenu() {
   showAddMenu.value = true
-  showAgentPicker.value = false
-  modePickerOpen.value = false
-  closeSlashMenu()
+  expertButtonRef.value?.close()
+  modeButtonRef.value?.close()
+  slashMenu.close()
   ensureSummonCatalogLoaded()
 }
 
@@ -847,7 +669,7 @@ async function selectSummonSkill(id: string) {
   if (available) {
     const name = summonSkillCatalog.value.find(item => item.id === id)?.name || available.name || id
     try {
-      const resolved = await skillsStore.enableAvailableAndWait(selectedWorkerId.value, available)
+      const resolved = await enableAvailableSummonSkill(selectedWorkerId.value, available)
       if (!resolved) {
         console.error('[composer] platform skill download timed out', id)
         chat.showUiToast(t('chat.addMenuSkillEnableTimeout', { name }), 'error')
@@ -952,7 +774,7 @@ async function selectSummonExpert(id: string) {
     if (orgExpertInstallingSlug.value) return
     const name = summonExpertCatalog.value.find(item => item.id === id)?.name || org.name || org.slug
     try {
-      const installed = await pluginsStore.install(org.slug)
+      const installed = await installOrgExpert(org.slug)
       if (!installed) {
         console.error('[composer] installed org expert not found', org.slug)
         chat.showUiToast(t('chat.addMenuExpertInstallFailed', { name }), 'error')
@@ -1089,34 +911,8 @@ function onKeydown(e: KeyboardEvent) {
       return
     }
   }
-  if (slashTrigger.value) {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      closeSlashMenu()
-      return
-    }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      const count = slashMenuSkills.value.length
-      if (count > 0) {
-        slashActiveIndex.value = moveSlashMenuIndex(
-          slashActiveIndex.value,
-          e.key === 'ArrowDown' ? 1 : -1,
-          count
-        )
-      }
-      return
-    }
-    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
-      const options = slashMenuSkills.value
-      const chosen = options[clampSlashMenuIndex(slashActiveIndex.value, options.length)]
-      if (chosen) {
-        e.preventDefault()
-        applySlashSkill(chosen)
-        return
-      }
-    }
-  }
+  // `/` 技能菜单：上下键移动、Enter/Tab 应用、Esc 关闭并压制本次输入。
+  if (slashMenu.handleKeydown(e)) return
   if (e.key !== 'Enter' || e.shiftKey) return
 
   // Cursor: Cmd/Ctrl+Enter → stop current turn and send immediately.
@@ -2091,9 +1887,14 @@ function onCompositionEnd() {
 
 function selectWorkerAgent(agent: AgentDef) {
   chat.setConversationAgent(agent.id)
-  showAgentPicker.value = false
   // 手动切换执行智能体：清掉专家召唤（显式选的技能 chip 保留）。
   if (summonExpertId.value) clearSummonExpert()
+}
+
+/** 底部工具栏专家按钮里切换执行智能体（组件内部负责关闭下拉）。 */
+function onExpertButtonSelectAgent(id: string) {
+  const agent = workers.value.find(w => w.id === id)
+  if (agent) selectWorkerAgent(agent)
 }
 
 let composerResizeRaf: number | null = null
@@ -2201,7 +2002,7 @@ function onComposerInput() {
   }
   try {
     autoResize()
-    refreshSlashTrigger()
+    slashMenu.refresh()
   } finally {
     if (perf) {
       endPerfActivity(PERF_ACTIVITY_COMPOSER_INPUT)
@@ -2214,7 +2015,15 @@ function onComposerCursorMove(event: Event) {
   const key = (event as KeyboardEvent).key
   if (key === 'Escape' || key === 'Enter' || key === 'Tab') return
   if (composing.value) return
-  refreshSlashTrigger()
+  slashMenu.refresh()
+}
+
+/**
+ * 输入框失焦 / 重新聚焦：解除 Esc 压制，同一个 `/...` 输入重新聚焦后可再次弹出菜单。
+ * （菜单本身不因失焦关闭：点击底部工具栏按钮时不应让菜单闪退。）
+ */
+function onComposerFocusChange() {
+  slashMenu.resetSuppression()
 }
 
 /**
@@ -2362,25 +2171,13 @@ function setupTextareaBoxObserver() {
 
 function handleClickOutside(e: MouseEvent) {
   const target = e.target as HTMLElement
-  if (showAgentPicker.value && agentBtnRef.value && agentPickerRef.value) {
-    if (!agentBtnRef.value.contains(target) && !agentPickerRef.value.contains(target)) {
-      showAgentPicker.value = false
-    }
-  }
-  if (modePickerOpen.value && modePickerButtonRef.value && modePickerRef.value) {
-    if (
-      !modePickerButtonRef.value.contains(target) &&
-      !modePickerRef.value.contains(target)
-    ) {
-      modePickerOpen.value = false
-    }
-  }
+  // 专家按钮 / 模式按钮的下拉由组件自己监听 document click 关闭。
   if (
     slashTrigger.value &&
     composerDropZoneRef.value &&
     !composerDropZoneRef.value.contains(target)
   ) {
-    closeSlashMenu()
+    slashMenu.close()
   }
   const inComposerInput =
     target === textareaFrameRef.value || textareaFrameRef.value?.contains(target)
@@ -2399,11 +2196,8 @@ function handleDocumentKeydown(e: KeyboardEvent) {
     e.preventDefault()
     showAddMenu.value = false
   }
-  if (modePickerOpen.value) {
-    e.preventDefault()
-    modePickerOpen.value = false
-  }
-  if (slashTrigger.value) closeSlashMenu()
+  if (modeButtonRef.value?.close()) e.preventDefault()
+  if (slashTrigger.value) slashMenu.dismiss()
 }
 
 let textareaFrameReady = false
@@ -2450,8 +2244,8 @@ function onFrameDrop(event: Event) {
 }
 
 function onFramePointerDown() {
-  showAgentPicker.value = false
-  modePickerOpen.value = false
+  expertButtonRef.value?.close()
+  modeButtonRef.value?.close()
   // Keep the add menu open while the user types in the composer: the menu
   // reuses the composer text as its search query.
 }
@@ -2534,6 +2328,8 @@ function openComposerTextareaFrame() {
   listenOnTextareaFrame(el, 'pointerdown', onFramePointerDown)
   listenOnTextareaFrame(el, 'keyup', onComposerCursorMove)
   listenOnTextareaFrame(el, 'click', onComposerCursorMove)
+  listenOnTextareaFrame(el, 'focus', onComposerFocusChange)
+  listenOnTextareaFrame(el, 'blur', onComposerFocusChange)
   const frameDoc = el.ownerDocument
   listenOnTextareaFrame(frameDoc, 'dragenter', onFrameDragEnter)
   listenOnTextareaFrame(frameDoc, 'dragover', onFrameDragOver)
@@ -2564,7 +2360,7 @@ watch(composerText, (value) => {
   const el = textareaRef.value
   if (el && el.value !== value) {
     el.value = value
-    closeSlashMenu()
+    slashMenu.close()
   }
   nextTick(autoResize)
 })
@@ -2695,47 +2491,13 @@ onUnmounted(() => {
           :accept="CHAT_ATTACHMENT_ACCEPT"
           @change="onAttachmentFiles"
         />
-        <div
+        <ComposerSlashMenu
           v-if="slashTrigger"
-          class="composer-dropdown composer-dropdown--up composer-slash-menu flex flex-col"
-          role="listbox"
-          :aria-label="t('chat.slashSkills')"
-        >
-          <div class="px-2 py-1.5 border-b border-border">
-            <div class="text-[11px] text-muted font-medium whitespace-nowrap">{{ t('chat.slashSkills') }}</div>
-          </div>
-          <div class="p-1 space-y-0.5 max-h-60 overflow-y-auto">
-            <button
-              v-for="(s, idx) in slashMenuSkills"
-              :key="s.id"
-              type="button"
-              class="composer-dropdown-item composer-dropdown-item--compact cursor-pointer"
-              :class="idx === slashActiveIndex ? 'composer-dropdown-item-active' : ''"
-              role="option"
-              :aria-selected="idx === slashActiveIndex"
-              @mouseenter="slashActiveIndex = idx"
-              @mousedown.prevent
-              @click="applySlashSkill(s)"
-            >
-              <PanelGlyph
-                size="xs"
-                :name="s.name || s.id"
-                :seed="s.id"
-                :src="slashSkillAvatar(s)"
-              />
-              <span class="font-medium whitespace-nowrap">/{{ s.id }}</span>
-              <span
-                v-if="s.pluginId"
-                class="shrink-0 rounded bg-hover px-1 py-0.5 text-[10px] text-muted whitespace-nowrap"
-              >{{ t('chat.slashPluginTag') }}</span>
-              <span class="min-w-0 flex-1 truncate text-muted">{{ s.description || s.name }}</span>
-            </button>
-            <div
-              v-if="slashMenuSkills.length === 0"
-              class="px-2 py-2 text-[11px] text-muted"
-            >{{ t('chat.slashNoMatch') }}</div>
-          </div>
-        </div>
+          v-model:active-index="slashActiveIndex"
+          :skills="slashMenuSkills"
+          :resolve-avatar="slashSkillAvatar"
+          @select="slashMenu.applySkill"
+        />
         <ComposerAddMenu
           v-if="showAddMenu"
           ref="addMenuRef"
@@ -2772,6 +2534,7 @@ onUnmounted(() => {
             v-for="att in composerAttachments"
             :key="att.id"
             :attachment="att"
+            :conversation-id="chat.current?.id"
             @remove="removePendingAttachment(att.id)"
             @cancel="cancelComposerAttachmentUpload(att.id)"
             @retry="retryComposerAttachmentUpload(att.id)"
@@ -2828,119 +2591,25 @@ onUnmounted(() => {
               >
                 <Plus class="w-4 h-4 shrink-0 text-muted" />
               </button>
-              <div class="relative">
-                <div class="group relative inline-flex items-center">
-                  <button
-                    ref="agentBtnRef"
-                    type="button"
-                    class="composer-agent-trigger cursor-pointer"
-                    :title="summonExpertChip?.name"
-                    @click="showAgentPicker = !showAgentPicker"
-                  >
-                    <template v-if="summonExpertChip">
-                      <img
-                        v-if="expertButtonAvatarSrc"
-                        :src="expertButtonAvatarSrc"
-                        alt=""
-                        class="w-4 h-4 shrink-0 rounded-full object-cover"
-                        draggable="false"
-                        @error="expertButtonAvatarBroken = true"
-                      />
-                      <Sparkles v-else class="w-4 h-4 shrink-0 text-muted" />
-                      <span class="whitespace-nowrap">{{ summonExpertChip.name }}</span>
-                    </template>
-                    <template v-else>
-                      <component :is="currentAgentIcon" class="w-4 h-4 shrink-0 text-muted" />
-                      <span class="whitespace-nowrap">{{ currentAgentLabel }}</span>
-                    </template>
-                    <ChevronDown
-                      class="w-3.5 h-3.5 shrink-0 text-muted transition-opacity"
-                      :class="summonExpertChip ? 'group-hover:opacity-0' : ''"
-                    />
-                  </button>
-                  <button
-                    v-if="summonExpertChip"
-                    type="button"
-                    class="absolute right-1 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-muted opacity-0 pointer-events-none transition-opacity hover:bg-hover hover:text-foreground group-hover:opacity-100 group-hover:pointer-events-auto cursor-pointer"
-                    :aria-label="t('chat.addMenuRemove')"
-                    :title="t('chat.addMenuRemove')"
-                    @click.stop="clearSummonExpert"
-                  >
-                    <X class="h-3.5 w-3.5" />
-                  </button>
-                </div>
+              <ComposerExpertButton
+                ref="expertButtonRef"
+                :expert="summonExpertChip"
+                :agent-icon="currentAgentIcon"
+                :agent-label="currentAgentLabel"
+                :workers="addMenuAgentOptions"
+                :selected-agent-id="sessionLeadAgentId"
+                :placement="props.placement"
+                @select-agent="onExpertButtonSelectAgent"
+                @clear-expert="clearSummonExpert"
+              />
 
-                <div
-                  v-if="showAgentPicker"
-                  ref="agentPickerRef"
-                  class="composer-dropdown composer-dropdown--fit"
-                  :class="props.placement === 'inline' ? 'composer-dropdown--down' : 'composer-dropdown--up'"
-                >
-                  <div class="px-2 py-1.5 border-b border-border">
-                    <div class="text-[11px] text-muted font-medium whitespace-nowrap">{{ t('chat.executionAgent') }}</div>
-                  </div>
-                  <div class="p-1 space-y-0.5 max-h-60 overflow-y-auto">
-                    <button
-                      v-for="w in workers"
-                      :key="w.id"
-                      type="button"
-                      class="composer-dropdown-item composer-dropdown-item--compact cursor-pointer"
-                      :class="isLeadAgentSelected(w.id) ? 'composer-dropdown-item-active' : ''"
-                      @click="selectWorkerAgent(w)"
-                    >
-                      <component :is="iconForAgent(w, settings.settings)" class="w-3.5 h-3.5 shrink-0" />
-                      <span class="whitespace-nowrap">{{ composerAgentLabel(w, settings.settings) }}</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="relative flex min-w-0 items-center">
-                <button
-                  ref="modePickerButtonRef"
-                  type="button"
-                  class="composer-agent-trigger"
-                  :title="t('chat.modeSettingsTitle')"
-                  @click="modePickerOpen = !modePickerOpen"
-                >
-                  <component :is="performanceModeIcon" class="w-4 h-4 shrink-0 text-muted" />
-                  <span class="whitespace-nowrap">{{ performanceModeLabel }}</span>
-                  <ChevronDown class="w-3.5 h-3.5 shrink-0 text-muted" />
-                </button>
-                <div
-                  v-if="modePickerOpen"
-                  ref="modePickerRef"
-                  class="composer-dropdown composer-mode-dropdown flex flex-col"
-                  :class="props.placement === 'inline' ? 'composer-dropdown--down' : 'composer-dropdown--up'"
-                >
-                  <!-- 右上角快速入口：进入智能体设置页设置模型 -->
-                  <div class="flex items-center justify-between gap-2 px-2 py-1.5 border-b border-border">
-                    <div class="text-[11px] text-muted font-medium whitespace-nowrap">{{ t('chat.mode') }}</div>
-                    <button
-                      type="button"
-                      class="inline-flex items-center gap-1 rounded p-1 text-muted hover:bg-hover hover:text-foreground cursor-pointer transition-colors"
-                      :title="t('chat.modelSettings')"
-                      @click="openAgentSettings"
-                    >
-                      <Settings2 class="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <div class="p-1 space-y-0.5">
-                    <button
-                      v-for="m in PERFORMANCE_MODE_OPTIONS"
-                      :key="m.value"
-                      type="button"
-                      class="composer-dropdown-item composer-dropdown-item--compact cursor-pointer"
-                      :class="m.value === performanceMode ? 'composer-dropdown-item-active' : ''"
-                      @click="selectMode(m.value)"
-                    >
-                      <component :is="PERFORMANCE_MODE_ICONS[m.value]" class="w-3.5 h-3.5 shrink-0" />
-                      <span class="flex-1 whitespace-nowrap">{{ t(m.value === 'fast' ? 'chat.modeFast' : m.value === 'expert' ? 'chat.modeExpert' : 'chat.modeStandard') }}</span>
-                      <Check v-if="m.value === performanceMode" class="h-3.5 w-3.5 shrink-0 text-muted" />
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <ComposerModeButton
+                ref="modeButtonRef"
+                :mode="performanceMode"
+                :placement="props.placement"
+                @select="selectMode"
+                @open-settings="openAgentSettings"
+              />
             </div>
 
             <button
@@ -2982,9 +2651,5 @@ onUnmounted(() => {
 <style scoped>
 .composer-project-dropdown {
   width: min(200px, calc(100vw - 2rem));
-}
-.composer-slash-menu {
-  left: 0.5rem;
-  right: 0.5rem;
 }
 </style>

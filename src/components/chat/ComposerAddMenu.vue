@@ -45,24 +45,33 @@ interface AddMenuModeOption {
   icon: Component
 }
 
-const props = defineProps<{
-  skills: readonly SummonItem[]
-  experts: readonly SummonItem[]
-  connectors: readonly ConnectorView[]
-  connectorsLoading?: boolean
-  connectorBusyId?: string | null
-  connectorAuthPending?: Readonly<Record<string, boolean>>
-  connectorAuthPhase?: Readonly<Record<string, ConnectorAuthPhase>>
-  usage: SummonUsage
-  selectedSkillIds: readonly string[]
-  selectedExpertId: string | null
-  /** 移动端左侧菜单的「执行智能体」可选项；桌面端底部已有独立选择器。 */
-  agentOptions?: readonly AddMenuAgentOption[]
-  selectedAgentId?: string
-  /** 移动端左侧菜单的「模式」可选项。 */
-  modeOptions?: readonly AddMenuModeOption[]
-  selectedMode?: PerformanceMode
-}>()
+const props = withDefaults(
+  defineProps<{
+    skills: readonly SummonItem[]
+    experts: readonly SummonItem[]
+    connectors: readonly ConnectorView[]
+    /** 是否显示「连接器」入口；默认 true。定时任务等只需要技能/专家的场景可关闭。 */
+    showConnectors?: boolean
+    connectorsLoading?: boolean
+    connectorBusyId?: string | null
+    connectorAuthPending?: Readonly<Record<string, boolean>>
+    connectorAuthPhase?: Readonly<Record<string, ConnectorAuthPhase>>
+    usage: SummonUsage
+    selectedSkillIds: readonly string[]
+    selectedExpertId: string | null
+    /** 移动端左侧菜单的「执行智能体」可选项；桌面端底部已有独立选择器。 */
+    agentOptions?: readonly AddMenuAgentOption[]
+    selectedAgentId?: string
+    /** 移动端左侧菜单的「模式」可选项。 */
+    modeOptions?: readonly AddMenuModeOption[]
+    selectedMode?: PerformanceMode
+    /** 菜单所属的 shell 元素；非聊天容器（如设置面板）可传入自己的容器。默认向上找 `.composer-shell`。 */
+    containerRef?: HTMLElement | null
+    /** 未传 `containerRef` 时用于查找 shell 的 CSS 选择器。 */
+    shellSelector?: string
+  }>(),
+  { shellSelector: '.composer-shell', showConnectors: true }
+)
 
 const emit = defineEmits<{
   uploadFile: []
@@ -113,9 +122,16 @@ function markAvatarBroken(entry: SummonEntry) {
   brokenAvatars.value = next
 }
 
+/** 菜单所属的 shell：优先用调用方传入的容器，否则按选择器向上找。 */
+function resolveShell(): HTMLElement | null {
+  if (props.containerRef) return props.containerRef
+  const selector = props.shellSelector || '.composer-shell'
+  return (menuRef.value?.closest(selector) as HTMLElement | null) ?? null
+}
+
 function updateMaxHeight() {
   const menu = menuRef.value
-  const shell = menu?.closest('.composer-shell')
+  const shell = resolveShell()
   if (!menu || !shell) return
   // 菜单向上展开，顶部可能被聊天区/视口的 overflow-hidden 裁掉；用所有裁剪祖先的
   // 顶边作为安全上界（例如 chat-topbar 的 40px），而不是只按视口顶边 0 计算。
@@ -145,7 +161,7 @@ onMounted(() => {
   updateMaxHeight()
   syncLeftPanelHeight()
   window.addEventListener('resize', updateMaxHeight)
-  const shell = menuRef.value?.closest('.composer-shell')
+  const shell = resolveShell()
   if (shell && typeof ResizeObserver !== 'undefined') {
     shellObserver = new ResizeObserver(updateMaxHeight)
     shellObserver.observe(shell)
@@ -433,6 +449,7 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
         </button>
         <button
+          v-if="showConnectors"
           type="button"
           class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"
           :class="kindFilter === 'connector' ? 'composer-dropdown-item-active' : ''"
@@ -445,7 +462,10 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
         </button>
         <!-- 移动端底部工具栏隐藏了智能体/档位按钮，这里补上入口；桌面端不显示。 -->
-        <div class="mt-0.5 space-y-0.5 border-t border-border pt-0.5 md:hidden">
+        <div
+          v-if="agentChoices.length || modeChoices.length"
+          class="mt-0.5 space-y-0.5 border-t border-border pt-0.5 md:hidden"
+        >
           <button
             type="button"
             class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"

@@ -84,6 +84,7 @@ pub async fn run_chat(
     trigger_source: Option<TriggerSource>,
     im_auto_deliver: bool,
     run_id: Option<String>,
+    turn_summons: Option<crate::chat_service::app_state::SessionSummons>,
 ) -> Result<ChatRunOutcome> {
     // 本轮 AI 工作区间起点（排除前端 dispatch / 排队 / 网络传输），Done 事件携带。
     let run_started_at_ms = super::util::now_ms();
@@ -179,6 +180,7 @@ pub async fn run_chat(
         run_id: run_id.clone(),
         trigger_source,
         im_auto_deliver,
+        turn_summons,
     };
     let history_before = history.clone();
     let mut run_ctx = super::context::ChatRunContext {

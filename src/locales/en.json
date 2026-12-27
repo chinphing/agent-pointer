@@ -1432,6 +1432,8 @@
       "performanceModeHint": "Model tier used on each run. Follow default uses the agent's default tier.",
       "prompt": "Trigger prompt",
       "promptPlaceholder": "Prompt sent to the agent on each run",
+      "attachmentsNotReady": "Attachments are still uploading or failed. Wait for them to finish, retry, or remove failed ones before submitting.",
+      "attachmentVideoDesktopUnsupported": "Video attachments are not supported for scheduled tasks on desktop yet.",
       "create": "Create",
       "webhook": "Webhook",
       "webhookHelp": "About webhooks",

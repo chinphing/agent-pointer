@@ -4695,4 +4695,43 @@ mod tests {
             None
         );
     }
+
+    /// `cronjob-{job_id}` 是定时任务的附件归属会话，必须像 `cron:` 一样从
+    /// 会话列表 / 全量加载 / 搜索里隐藏；按 id 仍可直接读回（附件访问需要）。
+    #[test]
+    fn cronjob_attachment_conversations_are_hidden_from_list_and_search() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let convs = vec![
+            sample_conv("conv-visible", "Visible chat", "hello"),
+            sample_conv("cronjob-job-1", "Cron attachments", "cronjob_token"),
+            sample_conv("cron:job-1:20261227", "Cron session", "cronjob_token"),
+        ];
+        store.sync_conversations(&convs).unwrap();
+
+        let metas = store.load_metas(&ListScope::All, None, 50).unwrap();
+        let ids: Vec<_> = metas.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["conv-visible"]);
+
+        let all: Vec<_> = store
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(all, vec!["conv-visible"]);
+
+        let hits = store
+            .search_conversations(&ListScope::All, "cronjob_token", 10)
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "cronjob conversations must stay hidden from search"
+        );
+
+        assert!(
+            store.load_meta("cronjob-job-1").unwrap().is_some(),
+            "direct id lookup must still work for attachments"
+        );
+    }
 }

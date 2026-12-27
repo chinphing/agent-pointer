@@ -18,6 +18,7 @@ function sliceBetween(text: string, startMarker: string, endMarker: string): str
 
 describe('composer expert agent button', () => {
   const composer = source('./Composer.vue')
+  const expertButton = source('./ComposerExpertButton.vue')
 
   it('removes the expert chip from the attachment row and keeps skill chips', () => {
     expect(composer).not.toContain(':label="summonExpertChip.name"')
@@ -31,16 +32,30 @@ describe('composer expert agent button', () => {
   })
 
   it('renders expert avatar + name on the agent button with a hover remove control', () => {
-    const button = sliceBetween(composer, '<div class="group relative inline-flex items-center">', 'v-if="showAgentPicker"')
-    expect(button).toContain('ref="agentBtnRef"')
-    expect(button).toContain('summonExpertChip')
-    expect(button).toContain('expertButtonAvatarSrc')
-    expect(button).toContain('{{ summonExpertChip.name }}')
+    // 专家 / 智能体按钮抽成共享组件：头像、名称、Sparkles 回退与 hover 清除按钮都在组件内
+    const button = sliceBetween(
+      expertButton,
+      '<div class="group relative inline-flex items-center">',
+      'v-if="open"'
+    )
+    expect(button).toContain('expert')
+    expect(button).toContain('avatarSrc')
+    expect(button).toContain('{{ expert.name }}')
     expect(button).toContain('Sparkles')
     expect(button).toContain('group-hover:opacity-100')
-    expect(button).toContain('@click.stop="clearSummonExpert"')
+    expect(button).toContain("@click.stop=\"emit('clearExpert')\"")
     // 主按钮仍打开执行智能体选择器
-    expect(button).toContain('@click="showAgentPicker = !showAgentPicker"')
+    expect(button).toContain('@click="open = !open"')
+    // 组件内头像加载失败回退 Sparkles，并在切换专家后重置
+    expect(expertButton).toContain('@error="avatarBroken = true"')
+    expect(expertButton).toContain("() => props.expert?.id")
+    // Composer 把专家 chip、当前智能体与事件接到共享按钮上
+    expect(composer).toContain('<ComposerExpertButton')
+    expect(composer).toContain(':expert="summonExpertChip"')
+    expect(composer).toContain(':agent-icon="currentAgentIcon"')
+    expect(composer).toContain(':agent-label="currentAgentLabel"')
+    expect(composer).toContain('@select-agent="onExpertButtonSelectAgent"')
+    expect(composer).toContain('@clear-expert="clearSummonExpert"')
   })
 
   it('switches the conversation lead to the expert base agent on summon', () => {

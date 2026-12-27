@@ -122,6 +122,20 @@ fn attachment_candidates(conversation_id: &str, raw: &str) -> String {
     }
 }
 
+/// Look up an attachment id for the current conversation, falling back to a
+/// guarded cron-job lookup: task attachments live under `cronjob-{job_id}`,
+/// while the turn runs in the job's origin conversation or `cron:{job_id}:date`.
+fn find_attachment_by_id(
+    manager: &AttachmentManager,
+    conversation_id: &str,
+    id: &str,
+) -> Result<Option<MediaAttachment>> {
+    if let Some(att) = manager.find_by_id(conversation_id, id)? {
+        return Ok(Some(att));
+    }
+    manager.find_by_id_for_cron_runtime(conversation_id, id)
+}
+
 /// File-name hints used for mode inference (before the mode is known).
 pub fn mode_name_hints(conversation_id: &str, inputs: &[MediaRefInput]) -> Result<Vec<String>> {
     let mut hints = Vec::with_capacity(inputs.len());
@@ -129,8 +143,8 @@ pub fn mode_name_hints(conversation_id: &str, inputs: &[MediaRefInput]) -> Resul
         match input {
             MediaRefInput::Ref(raw) => hints.push(raw.clone()),
             MediaRefInput::AttachmentId(id) => {
-                let attachment = AttachmentManager::new()?
-                    .find_by_id(conversation_id, id)?
+                let manager = AttachmentManager::new()?;
+                let attachment = find_attachment_by_id(&manager, conversation_id, id)?
                     .ok_or_else(|| {
                         anyhow!(
                             "attachmentId not found in current conversation: {id}{}",
@@ -194,7 +208,7 @@ pub fn resolve_inputs(
 
 fn resolve_attachment_id(conversation_id: &str, id: &str) -> Result<ResolvedMediaInput> {
     let manager = AttachmentManager::new()?;
-    let attachment = manager.find_by_id(conversation_id, id)?.ok_or_else(|| {
+    let attachment = find_attachment_by_id(&manager, conversation_id, id)?.ok_or_else(|| {
         anyhow!(
             "attachmentId not found in current conversation: {id}{}",
             attachment_candidates(conversation_id, id)
@@ -205,7 +219,11 @@ fn resolve_attachment_id(conversation_id: &str, id: &str) -> Result<ResolvedMedi
     let record = manager
         .find_record_for_conversation(conversation_id, &attachment.id)
         .ok()
-        .flatten();
+        .flatten()
+        // Cron-runtime fallback: the attachment belongs to `cronjob-{job_id}`
+        // (access already checked by `find_attachment_by_id`), so its record
+        // carries the right owner conversation for audio caching.
+        .or_else(|| manager.get(&attachment.id).ok().flatten());
     Ok(build_resolved(
         conversation_id,
         raw,
@@ -468,5 +486,62 @@ mod tests {
         let err = resolve_inputs(conv, &args, "pdf").unwrap_err().to_string();
         assert!(err.starts_with("media ref not found: no-such-file.pdf"), "{err}");
         assert!(err.contains(&format!("attachmentId={id}")), "{err}");
+    }
+
+    fn seed_cron_job(job_id: &str, origin: Option<&str>) {
+        let store = crate::conversation_store::global_store().expect("global store");
+        assert!(store
+            .cron_jobs_insert(&crate::conversation_store::cron_jobs::NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
+                id: job_id,
+                label: "job",
+                cron_expr: "0 0 9 * * *",
+                schedule_kind: crate::conversation_store::cron_jobs::SCHEDULE_KIND_CRON,
+                schedule_raw: None,
+                next_run_at_ms: None,
+                conversation_id: "",
+                origin_conversation_id: origin,
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: None,
+                performance_mode: None,
+            })
+            .expect("insert job"));
+    }
+
+    /// Cron task attachments live under `cronjob-{job_id}`; `media_understand`
+    /// must resolve their `attachmentId` from the job's runtime session (origin
+    /// conversation or `cron:{job_id}:{date}`), and reject other conversations.
+    #[test]
+    fn cron_task_attachment_id_resolves_from_job_session_and_origin() {
+        let _data = isolate_app_data_dir();
+        let job_id = "job-att-ref";
+        let att_conv = crate::conversation_store::cron_jobs::attachment_conversation_id(job_id);
+        let (id, rel) = save(&att_conv, "report.pdf", b"pdf");
+        seed_cron_job(job_id, Some("conv-origin-att"));
+        let args = json!({"refs": [{"attachmentId": id}], "goal": "x"});
+
+        let session = format!("cron:{job_id}:20261227");
+        let inputs = resolve_inputs(&session, &args, "pdf").expect("resolve from cron session");
+        assert_eq!(inputs[0].attachment_id.as_deref(), Some(id.as_str()));
+        assert_eq!(inputs[0].storage_rel_path.as_deref(), Some(rel.as_str()));
+        assert_eq!(inputs[0].raw, format!("pointer-media://{rel}"));
+        let audio = inputs[0].audio_storage.as_ref().expect("audio context");
+        assert_eq!(audio.conversation_id, att_conv);
+
+        let inputs = resolve_inputs("conv-origin-att", &args, "pdf").expect("resolve from origin");
+        assert_eq!(inputs[0].attachment_id.as_deref(), Some(id.as_str()));
+
+        let err = resolve_inputs("conv-other-att", &args, "pdf")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("attachmentId not found in current conversation"),
+            "{err}"
+        );
     }
 }

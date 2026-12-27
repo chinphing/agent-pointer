@@ -77,6 +77,30 @@ impl AgentRegistryStore {
         }
         self.conversation_overlays.write().remove(cid);
     }
+
+    /// Snapshot the overlay currently installed for `conversation_id`
+    /// (`None` = no overlay). Paired with [`Self::restore_conversation_overlay`]
+    /// to undo a one-turn summons override.
+    pub fn conversation_overlay(&self, conversation_id: &str) -> Option<Arc<AgentRegistry>> {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return None;
+        }
+        self.conversation_overlays.read().get(cid).cloned()
+    }
+
+    /// Restore a snapshot taken by [`Self::conversation_overlay`]:
+    /// `Some(registry)` reinstalls it, `None` clears the overlay.
+    pub fn restore_conversation_overlay(
+        &self,
+        conversation_id: &str,
+        overlay: Option<Arc<AgentRegistry>>,
+    ) {
+        match overlay {
+            Some(registry) => self.set_conversation_overlay(conversation_id, registry),
+            None => self.clear_conversation_overlay(conversation_id),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +132,31 @@ mod tests {
         let a1 = store.for_user("carol");
         let a2 = store.for_user("carol");
         assert!(Arc::ptr_eq(&a1, &a2));
+    }
+
+    #[test]
+    fn overlay_snapshot_and_restore_roundtrip() {
+        let store = AgentRegistryStore::new();
+        let base = store.for_user("carol");
+        let overlay = Arc::new(base.fork());
+        store.set_conversation_overlay("conv-1", overlay.clone());
+
+        let snapshot = store.conversation_overlay("conv-1");
+        assert!(snapshot.is_some());
+        store.clear_conversation_overlay("conv-1");
+        assert!(store.conversation_overlay("conv-1").is_none());
+        store.restore_conversation_overlay("conv-1", snapshot);
+        let restored = store.for_conversation("carol", "conv-1");
+        assert!(Arc::ptr_eq(&restored, &overlay));
+
+        // No overlay → snapshot None → restore clears the temporary overlay.
+        let temp = Arc::new(base.fork());
+        store.set_conversation_overlay("conv-2", temp);
+        store.restore_conversation_overlay("conv-2", None);
+        assert!(store.conversation_overlay("conv-2").is_none());
+        assert!(Arc::ptr_eq(
+            &store.for_conversation("carol", "conv-2"),
+            &base
+        ));
     }
 }

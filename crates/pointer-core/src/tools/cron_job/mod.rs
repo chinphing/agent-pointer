@@ -96,6 +96,11 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional skill ids summoned on every firing of this job (create). Omit / empty = no extra skills."
+                    },
+                    "overlap_policy": {
+                        "type": "string",
+                        "enum": ["skip", "coalesce"],
+                        "description": "What to do when the previous run is still active at the next firing (create): skip = drop this firing (default), coalesce = run once after the current run finishes. One-shot schedules always coalesce."
                     }
                 }
             }))
@@ -255,6 +260,13 @@ fn create_job(
         None => None,
     };
 
+    // Overlap policy when the previous run is still active at the next firing.
+    // Omitted = `skip`; unknown values are rejected instead of silently
+    // falling back (same contract as performance_mode).
+    let overlap_policy = cron_jobs::parse_overlap_policy(
+        args.get("overlap_policy").and_then(|v| v.as_str()),
+    )?;
+
     // Task-level expert / skill summons. They ride on each firing as a one-turn
     // override (never touch the conversation's own `session_summons`).
     let expert_id = args
@@ -300,6 +312,7 @@ fn create_job(
         deliver: deliver_ref,
         owner_user_id: Some(owner_user_id.as_str()),
         performance_mode,
+        overlap_policy,
     };
 
     let inserted = store.cron_jobs_insert(&new)?;
@@ -788,6 +801,80 @@ mod tests {
         assert!(
             store.cron_jobs_list_all().unwrap().is_empty(),
             "a rejected tier must not create a job"
+        );
+    }
+
+    #[test]
+    fn create_with_overlap_policy_persists_and_defaults_to_skip() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let out = dispatch(
+            &store,
+            "",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Long report",
+                "schedule": "daily@8:00",
+                "overlap_policy": "coalesce"
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["job"]["overlapPolicy"].as_str(), Some("coalesce"));
+        let id = v["job"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            store
+                .cron_jobs_get(&id)
+                .unwrap()
+                .unwrap()
+                .overlap_policy
+                .as_str(),
+            "coalesce"
+        );
+
+        // Omitted → default `skip`.
+        let out = dispatch(
+            &store,
+            "",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Plain job",
+                "schedule": "daily@9:00"
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["job"]["overlapPolicy"].as_str(), Some("skip"));
+    }
+
+    #[test]
+    fn create_rejects_invalid_overlap_policy() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let err = dispatch(
+            &store,
+            "",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Nope",
+                "schedule": "daily@8:00",
+                "overlap_policy": "drop"
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid overlapPolicy"), "got {err}");
+        assert!(err.contains("skip, coalesce"), "got {err}");
+        assert!(
+            store.cron_jobs_list_all().unwrap().is_empty(),
+            "a rejected overlap policy must not create a job"
         );
     }
 

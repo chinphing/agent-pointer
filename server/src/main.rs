@@ -5652,6 +5652,9 @@ struct CreateCronJobBody {
     /// Optional task-level skill ids (normalized: trimmed / non-empty / deduped).
     #[serde(default, rename = "skillIds")]
     skill_ids: Option<Vec<String>>,
+    /// Optional overlap policy (`skip` / `coalesce`). Omitted = `skip`.
+    #[serde(default, rename = "overlapPolicy")]
+    overlap_policy: Option<String>,
     /// Optional task attachments. Each entry must carry a `storageRelPath`
     /// uploaded into the job's own `cronjob-{id}` attachment conversation.
     #[serde(default)]
@@ -5776,6 +5779,10 @@ async fn create_cron_job(
         return Err(ApiError(anyhow::anyhow!(e)));
     }
     let performance_mode = parse_cron_performance_mode(body.performance_mode.as_deref())?;
+    let overlap_policy = pointer_core::conversation_store::cron_jobs::parse_overlap_policy(
+        body.overlap_policy.as_deref(),
+    )
+    .map_err(ApiError::from)?;
     let expert_id = body
         .expert_id
         .as_deref()
@@ -5811,6 +5818,7 @@ async fn create_cron_job(
         deliver: deliver.as_deref(),
         owner_user_id: Some(owner_user_id.as_str()),
         performance_mode,
+        overlap_policy,
     };
     let inserted = state
         .core
@@ -5881,6 +5889,10 @@ struct UpdateCronJobBody {
     /// leave them unchanged.
     #[serde(default, rename = "skillIds")]
     skill_ids: Option<Vec<String>>,
+    /// Optional overlap policy (`skip` / `coalesce`). Omit to leave unchanged;
+    /// blank resets to the default `skip`.
+    #[serde(default, rename = "overlapPolicy")]
+    overlap_policy: Option<String>,
     /// Optional task attachments. Pass `[]` to clear (files / `attachments`
     /// rows are never deleted), or omit the field to leave them unchanged.
     #[serde(default)]
@@ -6084,6 +6096,22 @@ async fn update_cron_job(
             .core
             .session_index
             .cron_jobs_update_performance_mode(&job_id, mode)
+            .map_err(ApiError::from)?;
+        if !ok {
+            return Ok(status_text(
+                StatusCode::NOT_FOUND,
+                format!("cron job not found: {job_id}"),
+            ));
+        }
+    }
+    if let Some(ref policy) = body.overlap_policy {
+        // Blank resets to the default `skip`; an unknown value is a 400.
+        let policy = pointer_core::conversation_store::cron_jobs::parse_overlap_policy(Some(policy))
+            .map_err(ApiError::from)?;
+        let ok = state
+            .core
+            .session_index
+            .cron_jobs_update_overlap_policy(&job_id, policy)
             .map_err(ApiError::from)?;
         if !ok {
             return Ok(status_text(
@@ -7195,10 +7223,11 @@ impl IntoResponse for ApiError {
             return (StatusCode::FORBIDDEN, msg).into_response();
         }
         // 客户端传的截图相对路径解析不出会话段：请求形状不对，不是权限问题。
-        // `invalid performanceMode` 是请求体里的档位取值非法（cron job 接口）。
+        // `invalid performanceMode` / `invalid overlapPolicy` 是请求体里的取值非法（cron job 接口）。
         if msg.contains("invalid_capture_rel_path")
             || msg.contains("invalid user settings payload")
             || msg.contains("invalid performanceMode")
+            || msg.contains("invalid overlapPolicy")
             || msg.contains("invalid cron job attachments")
         {
             return (StatusCode::BAD_REQUEST, msg).into_response();
@@ -7575,6 +7604,33 @@ mod api_error_status_tests {
         let msg = err.0.to_string();
         assert!(msg.contains("invalid performanceMode"), "got {msg}");
         assert!(msg.contains("fast, standard, expert"), "got {msg}");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Cron `overlapPolicy` payload validation: `skip` / `coalesce` normalise,
+    /// blank means "default", unknown values are a 400 — not the default 500.
+    #[test]
+    fn cron_overlap_policy_accepts_known_values_and_rejects_unknown() {
+        let parse = |raw: Option<&str>| {
+            pointer_core::conversation_store::cron_jobs::parse_overlap_policy(raw)
+                .map_err(ApiError::from)
+        };
+        let ok = |raw: Option<&str>| match parse(raw) {
+            Ok(v) => v,
+            Err(e) => panic!("unexpected error: {}", e.0),
+        };
+        assert_eq!(ok(None), None);
+        assert_eq!(ok(Some("  ")), None);
+        assert_eq!(ok(Some("skip")), Some("skip"));
+        assert_eq!(ok(Some(" COALESCE ")), Some("coalesce"));
+
+        let err = match parse(Some("drop")) {
+            Ok(v) => panic!("'drop' must be rejected, got {v:?}"),
+            Err(e) => e,
+        };
+        let msg = err.0.to_string();
+        assert!(msg.contains("invalid overlapPolicy"), "got {msg}");
+        assert!(msg.contains("skip, coalesce"), "got {msg}");
         assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
     }
 }

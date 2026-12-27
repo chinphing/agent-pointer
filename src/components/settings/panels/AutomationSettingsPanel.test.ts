@@ -311,6 +311,7 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
       deliver: 'feishu',
       originConversationId: '',
       performanceMode: 'expert',
+      overlapPolicy: 'skip',
       expertId: '',
       skillIds: [],
       attachments: []
@@ -350,6 +351,7 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
       deliver: '',
       originConversationId: '',
       performanceMode: '',
+      overlapPolicy: 'skip',
       expertId: '',
       skillIds: [],
       attachments: [],
@@ -795,6 +797,7 @@ describe('AutomationSettingsPanel 任务级专家 / 技能 / 附件', () => {
       deliver: '',
       originConversationId: '',
       performanceMode: '',
+      overlapPolicy: 'skip',
       expertId: 'expert-x',
       skillIds: ['skill-a'],
       attachments: [
@@ -901,5 +904,122 @@ describe('AutomationSettingsPanel 任务级专家 / 技能 / 附件', () => {
     expect(titleRow.textContent).toContain('普通任务')
     expect(titleRow.textContent).toContain('通用助手')
     expect(titleRow.textContent).not.toContain('missing-expert')
+  })
+})
+
+describe('AutomationSettingsPanel 重叠策略', () => {
+  it('创建表单默认「跳过本次」，改选「结束后补跑一次」后请求体带上 overlapPolicy', async () => {
+    const host = mountPanel()
+    await settle()
+    buttonByText(host, '新建').click()
+    await settle()
+
+    const select = host.querySelector(
+      '[data-testid="create-overlap-policy"]'
+    ) as HTMLSelectElement
+    expect(select).toBeTruthy()
+    expect(select.value).toBe('skip')
+    expect(select.disabled).toBe(false)
+    expect([...select.options].map(o => (o.textContent ?? '').trim())).toEqual([
+      '跳过本次',
+      '结束后补跑一次'
+    ])
+
+    setNativeValue(host.querySelector('input.input-base') as HTMLInputElement, '每小时巡检')
+    setNativeValue(promptOf(host), '检查一次')
+    select.value = 'coalesce'
+    select.dispatchEvent(new Event('change'))
+    await settle()
+
+    buttonByText(host, '创建').click()
+    await settle()
+    expect(apiState.createCronJob).toHaveBeenCalledTimes(1)
+    const payload = apiState.createCronJob.mock.calls[0][0] as { overlapPolicy?: string }
+    expect(payload.overlapPolicy).toBe('coalesce')
+  })
+
+  it('创建时切到一次性调度：下拉固定「结束后补跑一次」并禁用，请求体仍为 coalesce', async () => {
+    const host = mountPanel()
+    await settle()
+    buttonByText(host, '新建').click()
+    await settle()
+
+    setNativeValue(host.querySelector('input.input-base') as HTMLInputElement, '一次性提醒')
+    setNativeValue(promptOf(host), '提醒我')
+
+    const modeSelect = host.querySelector('select.input-base.w-32') as HTMLSelectElement
+    expect(modeSelect).toBeTruthy()
+    modeSelect.value = 'onceIn'
+    modeSelect.dispatchEvent(new Event('change'))
+    await settle()
+
+    const select = host.querySelector(
+      '[data-testid="create-overlap-policy"]'
+    ) as HTMLSelectElement
+    expect(select.value).toBe('coalesce')
+    expect(select.disabled).toBe(true)
+
+    buttonByText(host, '创建').click()
+    await settle()
+    expect(apiState.createCronJob).toHaveBeenCalledTimes(1)
+    const payload = apiState.createCronJob.mock.calls[0][0] as { overlapPolicy?: string }
+    expect(payload.overlapPolicy).toBe('coalesce')
+  })
+
+  it('编辑一次性任务：下拉禁用且固定 coalesce，保存提交 coalesce', async () => {
+    apiState.jobs = [
+      job({
+        id: 'cron-once-open',
+        label: '一次性提醒',
+        scheduleKind: 'once',
+        scheduleRaw: '30m',
+        cronExpr: '@once',
+        enabled: true,
+        nextRunAtMs: 1700000060000,
+        promptText: '提醒我'
+      })
+    ]
+    const host = mountPanel()
+    await settle()
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    const select = editor.querySelector('[data-testid="edit-overlap-policy"]') as HTMLSelectElement
+    expect(select).toBeTruthy()
+    expect(select.value).toBe('coalesce')
+    expect(select.disabled).toBe(true)
+
+    buttonByText(editor, '保存').click()
+    await settle()
+    const payload = apiState.updateCronJob.mock.calls[0][1] as { overlapPolicy?: string }
+    expect(payload.overlapPolicy).toBe('coalesce')
+  })
+
+  it('编辑普通任务：回填已存的 coalesce，可改回 skip', async () => {
+    apiState.jobs = [
+      job({ id: 'cron-coal', overlapPolicy: 'coalesce', label: '每日任务' })
+    ]
+    const host = mountPanel()
+    await settle()
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    const select = editor.querySelector('[data-testid="edit-overlap-policy"]') as HTMLSelectElement
+    expect(select.value).toBe('coalesce')
+    expect(select.disabled).toBe(false)
+
+    select.value = 'skip'
+    select.dispatchEvent(new Event('change'))
+    await settle()
+    buttonByText(editor, '保存').click()
+    await settle()
+    const payload = apiState.updateCronJob.mock.calls[0][1] as { overlapPolicy?: string }
+    expect(payload.overlapPolicy).toBe('skip')
   })
 })

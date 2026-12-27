@@ -368,13 +368,19 @@ pub fn run() {
             if let Err(err) = install_bundled_skills(app) {
                 log::warn!("install bundled skills failed: {err}");
             }
+            // 随包系统连接器：资源目录 `system-connectors/` → `{app_data}/system-connectors`
+            // （`connectors/system` 桶软链到该共享目录）。
+            if let Err(err) = install_bundled_system_connectors(app) {
+                log::warn!("install bundled system connectors failed: {err}");
+            }
             // 桌面三桶：`{pointer_home}/skills/{user,system,org}`（system / org 软链到
             // 共享缓存）。必须在 bundled skills 同步之后：软链目标此时才有内容。
             // 服务端入口不走这里——它按用户档位建树（`ensure_user_layout`）。
             if let Err(err) = pointer_core::skills::external::ensure_host_skill_buckets() {
                 log::warn!("ensure host skill buckets failed: {err:#}");
             }
-            // 连接器双桶：`{home}/.pointer/connectors/{user,org}`（`org` 软链到共享市场包目录）。
+            // 连接器三桶：`{home}/.pointer/connectors/{user,system,org}`（`system` 软链到
+            // `{app_data}/system-connectors`，`org` 软链到共享市场包目录）。
             if let Err(err) = pointer_core::connectors::registry::ensure_host_connector_buckets() {
                 log::warn!("ensure host connector buckets failed: {err:#}");
             }
@@ -411,37 +417,6 @@ pub fn run() {
                 log::warn!("skills workspace remap failed: {err:#}");
             }
             drop(_boot_operator);
-            let auth = app_state.platform_auth.clone();
-            let app_for_creds = app_state.clone();
-            tauri::async_runtime::spawn(async move {
-                app_for_creds.start_background_tasks();
-                match auth.load_persisted_session().await {
-                    Ok(Some(creds)) => app_for_creds.apply_login_credentials(&creds),
-                    Ok(None) => {}
-                    Err(e) => log::warn!("platform_auth: persisted session load failed: {e}"),
-                }
-                // 登录 / 会话环境就绪后装配已启用插件（工具 / 技能 / 钩子）：
-                // 进程重启后不必再点一次「启用」。失败只记 warn，原因随错误带出。
-                let owner =
-                    pointer_core::platform_auth::owner_user_id(&app_for_creds.platform_auth)
-                        .unwrap_or_default();
-                if let Err(e) = app_for_creds.apply_plugins_for_user(&owner) {
-                    log::warn!("plugins: assemble at startup failed user={owner}: {e:#}");
-                }
-                if let Err(e) = pointer_core::token_usage_store::finalize_all_stale_accum() {
-                    log::warn!("token_usage_store: startup finalize stale failed: {e}");
-                }
-                if let Err(e) = pointer_core::token_usage_store::flush_pending_reports(&auth).await {
-                    log::warn!("token_usage_store: startup flush failed: {e}");
-                }
-                match pointer_core::token_usage_store::count_unsent_reports() {
-                    Ok(n) if n > 0 => log::warn!(
-                        "token_usage_store: {n} pending usage report(s) still waiting to upload — restart after login or use flush when online"
-                    ),
-                    Ok(_) => {}
-                    Err(e) => log::warn!("token_usage_store: count pending failed: {e}"),
-                }
-            });
             app.manage(app_state.clone());
             app.manage(updater_commands::PendingUpdateState::default());
             // Build the channel gateway BEFORE the dispatcher so the dispatcher
@@ -510,6 +485,50 @@ pub fn run() {
             monitor_handle.start(channel_gateway.clone());
             app.manage(channel_gateway.clone());
             app.manage(Arc::new(monitor_handle));
+            let auth = app_state.platform_auth.clone();
+            let app_for_creds = app_state.clone();
+            let gateway_for_login = channel_gateway.clone();
+            let monitor_supervisor_for_login = monitor_supervisor.clone();
+            tauri::async_runtime::spawn(async move {
+                app_for_creds.start_background_tasks();
+                match auth.load_persisted_session().await {
+                    Ok(Some(creds)) => app_for_creds.apply_login_credentials(&creds),
+                    Ok(None) => {}
+                    Err(e) => log::warn!("platform_auth: persisted session load failed: {e}"),
+                }
+                match gateway_for_login.sync_desktop_owner() {
+                    Ok(Some(owner)) => {
+                        log::info!(
+                            "channels: desktop owner synced after session load owner={}",
+                            owner.as_str()
+                        );
+                        monitor_supervisor_for_login.restart(gateway_for_login.clone());
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::warn!("channels: desktop owner sync failed: {e:#}"),
+                }
+                // 登录 / 会话环境就绪后装配已启用插件（工具 / 技能 / 钩子）：
+                // 进程重启后不必再点一次「启用」。失败只记 warn，原因随错误带出。
+                let owner =
+                    pointer_core::platform_auth::owner_user_id(&app_for_creds.platform_auth)
+                        .unwrap_or_default();
+                if let Err(e) = app_for_creds.apply_plugins_for_user(&owner) {
+                    log::warn!("plugins: assemble at startup failed user={owner}: {e:#}");
+                }
+                if let Err(e) = pointer_core::token_usage_store::finalize_all_stale_accum() {
+                    log::warn!("token_usage_store: startup finalize stale failed: {e}");
+                }
+                if let Err(e) = pointer_core::token_usage_store::flush_pending_reports(&auth).await {
+                    log::warn!("token_usage_store: startup flush failed: {e}");
+                }
+                match pointer_core::token_usage_store::count_unsent_reports() {
+                    Ok(n) if n > 0 => log::warn!(
+                        "token_usage_store: {n} pending usage report(s) still waiting to upload — restart after login or use flush when online"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("token_usage_store: count pending failed: {e}"),
+                }
+            });
             app.manage(Arc::new(
                 pointer_channels::adapters::weixin::qr_login::QrLoginState::new(),
             ));
@@ -584,6 +603,11 @@ pub fn run() {
             commands::test_connection,
             commands::list_skills,
             commands::list_available_org_skills,
+            commands::org_skill_install_status,
+            commands::skill_detail_content,
+            commands::skill_org_avatar,
+            commands::refresh_org_catalog,
+            commands::get_org_recommendations,
             commands::reload_skill_meta,
             commands::get_effective_skill_ids,
             commands::import_skill_zip,
@@ -592,6 +616,8 @@ pub fn run() {
             commands::dismiss_external_skills_prompt,
             commands::list_plugins,
             commands::list_org_plugins,
+            commands::org_plugin_avatar,
+            commands::preview_org_plugin,
             commands::install_org_plugin,
             commands::enable_plugin,
             commands::disable_plugin,
@@ -606,11 +632,14 @@ pub fn run() {
             commands::reload_mcp_servers,
             commands::restart_mcp_server,
             commands::list_connectors,
+            commands::get_connector,
             commands::rescan_connectors,
             commands::enable_connector,
             commands::disable_connector,
+            commands::unbind_connector,
             commands::connector_market_catalog,
             commands::connector_market_install,
+            commands::connector_market_avatar,
             commands::connector_import_local,
             commands::authorize_connector,
             commands::connector_cli_status,
@@ -797,6 +826,36 @@ fn install_bundled_skills(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
         );
     } else {
         log::info!("bundled skills: installed {:?}", installed);
+    }
+    Ok(())
+}
+
+/// 同步随包系统连接器（`system-connectors/<id>/`）到共享系统连接器目录。
+fn install_bundled_system_connectors(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sources = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("system-connectors");
+        if bundled.exists() {
+            sources.push(bundled);
+        }
+    }
+    // `tauri dev` 时 resource_dir 可能无 system-connectors；回退到仓库 system-connectors/
+    let dev_connectors = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../system-connectors");
+    if dev_connectors.exists() {
+        sources.push(dev_connectors);
+    }
+    if sources.is_empty() {
+        log::warn!("bundled system connectors: no source directory found");
+        return Ok(());
+    }
+    let installed = pointer_core::connectors::registry::sync_system_connector_dirs(&sources)?;
+    if installed.is_empty() {
+        log::info!(
+            "bundled system connectors: all present under {}",
+            pointer_core::connectors::registry::shared_system_connectors_dir()?.display()
+        );
+    } else {
+        log::info!("bundled system connectors: installed {:?}", installed);
     }
     Ok(())
 }

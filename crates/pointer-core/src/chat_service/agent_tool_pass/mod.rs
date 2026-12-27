@@ -1214,6 +1214,7 @@ async fn run_self_fork_wave(
             pass.ctx.workspace_root,
             &prep.args_value,
             &prep.tc.id,
+            pass.ctx.session.conversation_id,
         );
         let (task_id, work) = match invocation {
             Ok(invocation) => {
@@ -1499,7 +1500,13 @@ async fn run_self_fork_wave(
                             pass.ctx.workspace_root,
                         ),
                     )
-                } else if let Some(exec) = pass.ctx.session.state.agents().get(&agent_id) {
+                } else if let Some(exec) = pass
+                    .ctx
+                    .session
+                    .state
+                    .agents_for_conversation(pass.ctx.session.conversation_id)
+                    .get(&agent_id)
+                {
                     OwnedSubagentSource::Registered(exec.def())
                 } else {
                     OwnedSubagentSource::SelfFork(

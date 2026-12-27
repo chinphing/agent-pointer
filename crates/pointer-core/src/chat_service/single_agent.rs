@@ -51,11 +51,9 @@ pub(super) async fn run_single_agent_loop(
     let reasoning_in_messages = ctx.reasoning_in_messages;
     let lead_run_id = ctx.token_session.run_id.clone();
     let trace_bus = state.trace_bus.clone();
-    let lead_profile = state
-        .agents()
-        .get(&agent_plan.lead_agent_id)
-        .map(|a| a.def().profile.clone())
-        .unwrap_or(AgentProfile::General);
+    // 专家 lead 只在会话 overlay 里可见（全局注册表查不到会误回落 General）；
+    // plan 里已带好 active_def，直接取它。
+    let lead_profile = agent_plan.active_def.profile.clone();
     if lead_profile == AgentProfile::Computer {
         state
             .computer_state

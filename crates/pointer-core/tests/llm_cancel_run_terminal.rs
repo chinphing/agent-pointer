@@ -56,6 +56,7 @@ fn mock_provider(base_url: String) -> ProviderConfig {
 
 fn build_request(conv: &str, text: &str) -> TriggerRequest {
     TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(conv.to_string()),

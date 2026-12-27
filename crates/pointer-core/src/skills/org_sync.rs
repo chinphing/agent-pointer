@@ -14,12 +14,13 @@
 //! 用户树里的 org/user-dist 副本不受 curator 归档；cache 也不进 curator。
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::env::Environment;
 
@@ -559,25 +560,10 @@ fn install_key(kind: PackageKind, remote: &RemoteSkill) -> Result<String> {
 
 /// 这个包是否在「已启用集合」里。
 ///
-/// 技能按资源 slug 建目录，但 `SkillDef.id` 是 `SKILL.md` 的 `name`——控制面
-/// 一直把两者当同一个键（`default_on` 策略文件也是），所以这里同时认 slug 和 name。
-/// 插件的 install key 是 `plugin_id`，只按 key 判。
-fn is_enabled(
-    kind: PackageKind,
-    remote: &RemoteSkill,
-    key: &str,
-    enabled: &HashSet<String>,
-) -> bool {
-    if enabled.contains(key) {
-        return true;
-    }
-    match kind {
-        PackageKind::Skill => {
-            let name = remote.name.trim();
-            !name.is_empty() && enabled.contains(name)
-        }
-        PackageKind::Plugin => false,
-    }
+/// 技能的 install key 是资源 slug（`SkillDef.id` 也是 slug），插件的 install key
+/// 是 `plugin_id`：两者都只按 key 判。
+fn is_enabled(key: &str, enabled: &HashSet<String>) -> bool {
+    enabled.contains(key)
 }
 
 /// 目录内容哈希：`io` 必须是这个目录所属的那一侧（缓存 / 用户树）。
@@ -613,6 +599,18 @@ pub struct RemoteSkill {
     pub library: String,
     /// 相对路径（admin 返回 `/auth/partner/skills/...`），客户端自行拼 base。
     pub url: String,
+    /// 市场头像地址（`/auth/partner/<segment>/<slug>/<version>/avatar`，也可能是绝对 URL）。
+    /// 空串表示没有头像；不进目录哈希，旧缓存缺这个字段也能正常反序列化。
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: String,
+    /// 技能分类（控制面从资源 payload 下发，值保持原文）。
+    /// 不进目录哈希，旧缓存缺这个字段也能正常反序列化。
+    #[serde(default)]
+    pub categories: Vec<String>,
+    /// 插件详情预览（控制面发布时解析好随目录下发）；旧缓存/旧控制面缺省为 None。
+    /// 不进目录哈希：补预览字段不触发客户端重同步。
+    #[serde(default)]
+    pub preview: Option<OrgPluginPreview>,
 }
 
 fn default_skill_library() -> String {
@@ -637,6 +635,51 @@ pub struct Catalog {
     pub skills: Vec<RemoteSkill>,
     #[serde(default, rename = "catalogHash")]
     pub catalog_hash: String,
+    /// 管理端配置的推荐位 slug（有序）。未配置 / 老控制面 = 空。
+    /// 不进 `catalog_hash`，也不影响包同步。
+    #[serde(default)]
+    pub recommended: Vec<String>,
+}
+
+/// 未下载企业插件详情里的中英标签 / 提示词。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OrgPluginPreviewTag {
+    #[serde(default)]
+    pub zh: String,
+    #[serde(default)]
+    pub en: String,
+}
+
+/// 未下载企业插件详情里的自带技能摘要。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OrgPluginPreviewSkill {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// 未下载企业插件的详情预览（从 zip 内 manifest / SKILL.md 解析，不落盘安装）。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgPluginPreview {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<OrgPluginPreviewTag>,
+    #[serde(default)]
+    pub quick_prompts: Vec<OrgPluginPreviewTag>,
+    #[serde(default)]
+    pub default_init_prompt: Option<OrgPluginPreviewTag>,
+    #[serde(default)]
+    pub skills: Vec<OrgPluginPreviewSkill>,
+    #[serde(default)]
+    pub is_expert: bool,
+    /// 插件分类 id（manifest `metadata.categoryId`，值保持原文）；旧缓存缺省为 None。
+    #[serde(default)]
+    pub category_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -755,7 +798,7 @@ pub fn plan(
 
         if !io.metadata(&dir).map(|m| m.is_dir).unwrap_or(false) {
             // 平台包按需下发：只有已启用的包才下载，其余留元数据等员工启用。
-            if !is_enabled(kind, skill, &key, enabled) {
+            if !is_enabled(&key, enabled) {
                 out.deferred.push(skill.clone());
                 continue;
             }
@@ -763,7 +806,7 @@ pub fn plan(
             continue;
         }
 
-        if !is_enabled(kind, skill, &key, enabled) {
+        if !is_enabled(&key, enabled) {
             // 已下载但未启用：留在缓存里不动（历史包不主动删），也不刷新版本。
             continue;
         }
@@ -1062,7 +1105,87 @@ pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
     }
 }
 
-/// 目录缓存里的平台技能 id 集合（slug + `name`），用来区分「平台技能」与员工
+fn read_catalog_recommended_at(root: &Path) -> Vec<String> {
+    let Ok(raw) = cache_io().read_to_string(&root.join(CATALOG_CACHE)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Catalog>(&raw)
+        .map(|c| c.recommended)
+        .unwrap_or_default()
+}
+
+/// 读上次同步下来的推荐位 slug（有序，不联网）。未同步 / 老控制面 → 空。
+///
+/// 技能读 org 缓存（`user-skills-dist` 只放 user 库条目，推荐位以 org 缓存为准，
+/// 缺失时再兜底读 user 缓存）。
+pub fn read_catalog_recommended(kind: PackageKind) -> Vec<String> {
+    match kind {
+        PackageKind::Plugin => match kind.cache_root() {
+            Ok(root) => read_catalog_recommended_at(&root),
+            Err(_) => Vec::new(),
+        },
+        PackageKind::Skill => {
+            if let Ok(root) = external::org_skills_cache_dir() {
+                let list = read_catalog_recommended_at(&root);
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+            match user_skills_dist_cache_dir() {
+                Ok(root) => read_catalog_recommended_at(&root),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+}
+
+/// 企业下发包头像缓存根：`{app_data}/org-marketplace/avatars/{skills|plugins}`。
+///
+/// 刻意不放在 `org-skills` / `org-plugins` / `user-skills-dist` 下面——那三个目录
+/// 会被当成本地包目录扫描 / 清理，头像缓存不能混进去。
+fn org_avatar_root(kind: PackageKind) -> Result<PathBuf> {
+    Ok(crate::host::app_data()?
+        .join("org-marketplace")
+        .join("avatars")
+        .join(kind.segment()))
+}
+
+/// 企业下发包（技能 / 插件）头像：读目录缓存 → 取该 slug 的 `avatarUrl` →
+/// 带 Bearer 拉取并缓存到 `{app_data}/org-marketplace/avatars/<kind>/<slug>/<version>.<ext>`。
+///
+/// 拉取 / 缓存逻辑与连接器市场共用 [`crate::marketplace_avatar::cached_avatar_path`]。
+/// - 目录缓存里没有该 slug，或条目没有 `avatarUrl` → `Ok(None)`（前端回退首字占位）。
+/// - 拉取失败 / 404 → `Ok(None)`，不写负缓存（下次调用会重试）。
+pub async fn org_package_avatar_path(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    slug: &str,
+) -> Result<Option<PathBuf>> {
+    if !crate::marketplace_avatar::is_safe_avatar_slug(slug) {
+        return Ok(None);
+    }
+    let Some(item) = read_catalog_cache(kind)
+        .into_iter()
+        .find(|item| item.slug.trim() == slug.trim())
+    else {
+        return Ok(None);
+    };
+    if item.avatar_url.trim().is_empty() {
+        return Ok(None);
+    }
+    crate::marketplace_avatar::cached_avatar_path(
+        auth,
+        &org_avatar_root(kind)?,
+        crate::marketplace_avatar::RemoteAvatar {
+            slug: &item.slug,
+            version: &item.version,
+            avatar_url: &item.avatar_url,
+        },
+    )
+    .await
+}
+
+/// 目录缓存里的平台技能 id 集合（只收稳定 slug），用来区分「平台技能」与员工
 /// 自己导入的技能：前者未启用就不进注册表，后者不受影响。
 pub fn platform_skill_ids() -> HashSet<String> {
     let mut out = HashSet::new();
@@ -1071,18 +1194,15 @@ pub fn platform_skill_ids() -> HashSet<String> {
         if !slug.is_empty() {
             out.insert(slug.to_string());
         }
-        let name = item.name.trim();
-        if !name.is_empty() {
-            out.insert(name.to_string());
-        }
     }
     out
 }
 
 /// 设置页「可启用」区的一条平台技能：目录缓存里有、本地还没下载。
 ///
-/// `id` 与 [`crate::models::SkillDef::id`] 同口径（技能 `name`，缺失时退回 slug）：
-/// 员工勾选后写进 `agentSkillState`，由设置保存路径触发按需下载。
+/// `id` 用目录里的稳定 slug（缺 slug 才退回显示名）：员工勾选后写进
+/// `agentSkillState`，由设置保存路径触发按需下载。技能包内 `SkillDef.id`
+/// 也取同一个 slug（包内 `slug` 优先，其次安装目录名），两边键一致。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct AvailableOrgSkill {
     pub id: String,
@@ -1100,17 +1220,36 @@ pub struct AvailableOrgSkill {
     /// 企业策略 `default_on`：没被员工显式关掉时默认启用。
     #[serde(default, rename = "defaultEnabled")]
     pub default_enabled: bool,
+    /// 市场头像地址（目录条目原样透传）；空串表示没有头像。
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: String,
+    /// 技能分类（目录条目原样透传）；缺省为空数组。
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
-/// 目录条目在 UI 侧的启用键：技能用 `name`（注册表 `SkillDef.id` 口径），缺失时退回 slug。
+/// 某个平台技能键（slug）当前的落盘状态（下载轮询用）。
 ///
-/// 目录里两者都被 [`platform_skill_ids`] 认，写进设置后下载侧也能匹配。
+/// 只读内存注册表得出，不触发全量重扫；下载线程落盘后已自行 `reload_meta`。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OrgSkillInstallStatus {
+    /// 查询时传入的键（原样回传，调用方按它对应回「可启用」条目）。
+    pub key: String,
+    /// 是否已落盘（注册表里能找到）。
+    pub installed: bool,
+    /// 落盘后的技能定义；未落盘时不序列化该字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<crate::models::SkillDef>,
+}
+
+/// 目录条目在 UI 侧的稳定键：优先用 slug（目录名、下载 URL、本地包目录都
+/// 按它对齐），没有 slug 才退回显示名。显示名会随语言/运营改，不能当启用键。
 fn available_key(item: &RemoteSkill) -> String {
-    let name = item.name.trim();
-    if !name.is_empty() {
-        return name.to_string();
+    let slug = item.slug.trim();
+    if !slug.is_empty() {
+        return slug.to_string();
     }
-    item.slug.trim().to_string()
+    item.name.trim().to_string()
 }
 
 /// 目录缓存 → 「可启用」列表：去掉已经落到本机（`present`）的，其余带上启用标记。
@@ -1130,8 +1269,10 @@ pub fn available_from_catalog(
             let slug = item.slug.trim().to_string();
             let name = item.name.trim();
             let default_enabled = item.is_default_on();
+            // 启用键就是 slug（= `SkillDef.id`），不再认显示名 / 包内 name。
+            let enabled = enabled.contains(&id);
             AvailableOrgSkill {
-                enabled: enabled.contains(&id) || enabled.contains(slug.as_str()),
+                enabled,
                 id,
                 slug,
                 name: if name.is_empty() {
@@ -1144,6 +1285,13 @@ pub fn available_from_catalog(
                 version: item.version.trim().to_string(),
                 size_bytes: item.size_bytes,
                 default_enabled,
+                avatar_url: item.avatar_url.trim().to_string(),
+                categories: item
+                    .categories
+                    .iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect(),
             }
         })
         .collect()
@@ -1155,6 +1303,50 @@ pub fn available_org_skills(
     enabled: &HashSet<String>,
 ) -> Vec<AvailableOrgSkill> {
     available_from_catalog(read_catalog_cache(PackageKind::Skill), present, enabled)
+}
+
+/// 读本地缓存里的企业技能包正文（设置页详情用；未安装 / 已停用但缓存仍在）。
+///
+/// 只读共享缓存，不联网、不下载。按目录条目的 `library` 选缓存根（org →
+/// `org-skills`，user → `user-skills-dist`），另一个根兜底；目录缓存里没有该条目
+/// 时按 `key` 当目录名两个根都试。返回 `(SKILL.md 正文, SKILL.md 路径)`；
+/// 未缓存 / 读不到返回 `None`。
+pub fn read_cached_skill_instructions(key: &str) -> Option<(String, PathBuf)> {
+    let key = key.trim();
+    if key.is_empty() || key.contains(['/', '\\']) || key.contains("..") {
+        return None;
+    }
+    let item = read_catalog_cache(PackageKind::Skill)
+        .into_iter()
+        .find(|item| catalog_item_matches(PackageKind::Skill, item, key));
+    let dir_name = item
+        .as_ref()
+        .map(|item| item.slug.trim().to_string())
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| key.to_string());
+    if dir_name.contains(['/', '\\']) || dir_name.contains("..") {
+        return None;
+    }
+
+    let org_root = external::org_skills_cache_dir().ok();
+    let user_root = user_skills_dist_cache_dir().ok();
+    let roots = match item.as_ref().map(|item| item.is_user_library()) {
+        Some(true) => [user_root, org_root],
+        _ => [org_root, user_root],
+    };
+
+    let io = cache_io();
+    for root in roots.into_iter().flatten() {
+        let dir = root.join(&dir_name);
+        let Some(manifest) = external::manifest_path_in_dir(io.as_ref(), &dir) else {
+            continue;
+        };
+        if let Ok((_name, body)) = external::read_skill_instructions_from_dir(io.as_ref(), &dir) {
+            let body = super::substitute_base_dir_in_skill_body(&body, &dir);
+            return Some((body, manifest));
+        }
+    }
+    None
 }
 
 /// 用户设置里各 agent 显式 `on` 的技能 id 并集（`agentSkillState`）。
@@ -1214,10 +1406,12 @@ fn split_skill_catalog(catalog: &Catalog) -> (Catalog, Catalog) {
     let mut org = Catalog {
         catalog_hash: catalog.catalog_hash.clone(),
         skills: Vec::new(),
+        recommended: catalog.recommended.clone(),
     };
     let mut user = Catalog {
         catalog_hash: catalog.catalog_hash.clone(),
         skills: Vec::new(),
+        recommended: catalog.recommended.clone(),
     };
     for skill in &catalog.skills {
         if skill.is_user_library() {
@@ -1236,6 +1430,41 @@ fn merge_sync_reports(mut a: SyncReport, b: SyncReport) -> SyncReport {
     a.deferred.extend(b.deferred);
     a.failed.extend(b.failed);
     a
+}
+
+/// 目录里 `default_on` 的包 id 列表（策略文件内容）。
+fn default_on_keys(kind: PackageKind, catalog: &Catalog) -> Vec<String> {
+    catalog
+        .skills
+        .iter()
+        .filter(|item| item.is_default_on())
+        .filter_map(|item| install_key(kind, item).ok())
+        .collect()
+}
+
+/// 写目录元数据缓存（目录 + `default_on` 策略），**不下载任何包**。
+///
+/// `sync` 与 [`refresh_catalog`] 共用：两边写出的缓存形状必须一致。
+fn write_metadata_cache(kind: PackageKind, catalog: &Catalog) -> Result<()> {
+    match kind {
+        PackageKind::Skill => {
+            let (org_catalog, user_catalog) = split_skill_catalog(catalog);
+            let org_root = external::org_skills_cache_dir()?;
+            let user_root = user_skills_dist_cache_dir()?;
+
+            write_catalog_cache(&org_root, &org_catalog)?;
+            write_catalog_cache(&user_root, &user_catalog)?;
+            // Merged default_on (both libraries) lives on the org cache so
+            // `is_default_on` keeps a single host-readable policy file.
+            write_policy(&org_root, default_on_keys(kind, catalog))?;
+            write_policy(&user_root, default_on_keys(kind, &user_catalog))?;
+        }
+        PackageKind::Plugin => {
+            let root = kind.cache_root()?;
+            write_catalog_cache(&root, catalog)?;
+        }
+    }
+    Ok(())
 }
 
 async fn sync_root(
@@ -1260,7 +1489,6 @@ async fn sync_root(
         }
     }
     let report = apply(root, kind, &plan, &packages)?;
-    write_catalog_cache(root, catalog)?;
     Ok(report)
 }
 
@@ -1346,28 +1574,12 @@ pub async fn sync(
         let org_report = sync_root(auth, kind, &org_root, &org_catalog, enabled).await?;
         let user_report = sync_root(auth, kind, &user_root, &user_catalog, enabled).await?;
 
-        // Merged default_on (both libraries) lives on the org cache so
-        // `is_default_on` keeps a single host-readable policy file.
-        let default_on: Vec<String> = catalog
-            .skills
-            .iter()
-            .filter(|item| item.is_default_on())
-            .filter_map(|item| install_key(kind, item).ok())
-            .collect();
-        write_policy(&org_root, default_on)?;
-        let user_default_on: Vec<String> = user_catalog
-            .skills
-            .iter()
-            .filter(|item| item.is_default_on())
-            .filter_map(|item| install_key(kind, item).ok())
-            .collect();
-        write_policy(&user_root, user_default_on)?;
-
         merge_sync_reports(org_report, user_report)
     } else {
         let root = kind.cache_root()?;
         sync_root(auth, kind, &root, &catalog, enabled).await?
     };
+    write_metadata_cache(kind, &catalog)?;
 
     log::info!(
         "org {} sync: cache updated (+{} -{} deferred {})",
@@ -1378,6 +1590,23 @@ pub async fn sync(
     );
 
     Ok(report)
+}
+
+/// 只刷新目录元数据：拉目录 → 写目录缓存与 `default_on` 策略，**不下载包**。
+///
+/// 后台不再按周期轮询；应用启动与打开面板时用它把「可启用」列表刷到最新。
+pub async fn refresh_catalog(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+) -> Result<()> {
+    let catalog = fetch_catalog(auth, kind).await?;
+    write_metadata_cache(kind, &catalog)?;
+    log::info!(
+        "org {} catalog refreshed: {} entries",
+        kind.segment(),
+        catalog.skills.len()
+    );
+    Ok(())
 }
 
 /// 按需安装一个企业包（插件 `optional` 用）。
@@ -1417,7 +1646,138 @@ pub async fn install_package(
     install_item(auth, kind, item, auth.platform_user_id().as_deref()).await
 }
 
-/// 启用一个企业包：从**目录缓存**取元数据 → 下载 → 落到共享缓存 → 物化到该用户树。
+/// 未下载企业插件的详情预览：拉 zip 到内存，解析 manifest 与技能摘要，不落盘安装。
+pub async fn preview_package(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    slug: &str,
+) -> Result<OrgPluginPreview> {
+    if kind != PackageKind::Plugin {
+        return Err(anyhow!("仅插件支持详情预览"));
+    }
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return Err(anyhow!("缺少插件 slug"));
+    }
+    let cached = read_catalog_cache(kind)
+        .into_iter()
+        .find(|item| item.slug == slug);
+    let item = match cached {
+        Some(item) => item,
+        None => fetch_catalog(auth, kind)
+            .await?
+            .skills
+            .into_iter()
+            .find(|item| item.slug == slug)
+            .ok_or_else(|| anyhow!("企业未提供该包：{slug}"))?,
+    };
+    let bytes = download_package(auth, &item.url).await?;
+    let mut preview = parse_plugin_preview(&bytes)?;
+    if preview.description.trim().is_empty() {
+        preview.description = item.description.clone();
+    }
+    Ok(preview)
+}
+
+fn parse_plugin_preview(bytes: &[u8]) -> Result<OrgPluginPreview> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).context("无法读取插件 zip 文件")?;
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(Result::ok)
+        .map(|name| name.to_string())
+        .collect();
+    let manifest_path = names
+        .iter()
+        .filter(|name| name.rsplit('/').next() == Some("pointer-plugin.toml"))
+        .min_by_key(|name| (name.matches('/').count(), name.len()))
+        .cloned()
+        .ok_or_else(|| anyhow!("插件包缺少 pointer-plugin.toml"))?;
+    let mut manifest_text = String::new();
+    archive
+        .by_name(&manifest_path)
+        .context("读取 pointer-plugin.toml 失败")?
+        .read_to_string(&mut manifest_text)
+        .context("读取 pointer-plugin.toml 失败")?;
+    let manifest = crate::plugins::manifest::parse(&manifest_text)?;
+    let is_expert = crate::plugins::registry::is_expert_manifest(&manifest);
+    let to_preview_tag = |tag: crate::plugins::registry::PluginTagView| OrgPluginPreviewTag {
+        zh: tag.zh,
+        en: tag.en,
+    };
+    let tags = crate::plugins::registry::plugin_tags(&manifest)
+        .into_iter()
+        .map(to_preview_tag)
+        .collect();
+    let quick_prompts = crate::plugins::registry::plugin_prompt_list(&manifest, "quickPrompts", 6)
+        .into_iter()
+        .map(to_preview_tag)
+        .collect();
+    let default_init_prompt =
+        crate::plugins::registry::plugin_prompt_list(&manifest, "defaultInitPrompt", 1)
+            .into_iter()
+            .next()
+            .map(to_preview_tag);
+
+    let mut skills = Vec::new();
+    if is_expert {
+        if let Some(dir_ref) = &manifest.skills {
+            let rel = dir_ref.path.trim().trim_matches('/');
+            if !rel.is_empty() {
+                let root_prefix = manifest_path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| format!("{dir}/"))
+                    .unwrap_or_default();
+                let prefix = format!("{root_prefix}{rel}/");
+                for name in &names {
+                    let Some(rest) = name.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    let mut parts = rest.split('/');
+                    let (Some(_skill_dir), Some(file), None) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    if !file.eq_ignore_ascii_case("SKILL.md") {
+                        continue;
+                    }
+                    let Ok(mut entry) = archive.by_name(name) else {
+                        continue;
+                    };
+                    let mut text = String::new();
+                    if entry.read_to_string(&mut text).is_err() {
+                        continue;
+                    }
+                    if let Ok((id, name, description)) =
+                        external::skill_summary_from_md(&text)
+                    {
+                        skills.push(OrgPluginPreviewSkill {
+                            id,
+                            name,
+                            description,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    skills.dedup_by(|a, b| a.id == b.id);
+
+    Ok(OrgPluginPreview {
+        description: manifest.plugin.description.clone(),
+        tags,
+        quick_prompts,
+        default_init_prompt,
+        skills,
+        is_expert,
+        category_id: crate::plugins::registry::plugin_category_id(&manifest),
+    })
+}
+
+/// 启用一个企业包：从**目录缓存**取元数据 → 缓存里已有该包就直接物化，否则
+/// 下载 → 落到共享缓存 → 物化到该用户树。
 ///
 /// 与 [`install_package`] 共用同一段下载/落盘/物化逻辑，区别只在元数据来源：
 /// 启用动作不回源拉目录（元数据常驻是前提），目录缓存里没有这条就报错。
@@ -1453,6 +1813,9 @@ fn catalog_item_matches(kind: PackageKind, item: &RemoteSkill, key: &str) -> boo
 }
 
 /// 下载并落盘**一个**包，然后物化到 `session_user_id` 的用户树。
+///
+/// 缓存里已经有这个包（包目录在 + 台账里有记录）时跳过下载与落盘：停用只改
+/// 启用集合、不删本地包，再次启用直接复用缓存（结果记在 `unchanged`）。
 async fn install_item(
     auth: &crate::platform_auth::PlatformAuthManager,
     kind: PackageKind,
@@ -1465,15 +1828,31 @@ async fn install_item(
         kind.cache_root()?
     };
 
-    let mut packages = HashMap::new();
-    packages.insert(item.slug.clone(), download_package(auth, &item.url).await?);
+    let io = cache_io();
+    let cached_key = install_key(kind, &item).ok().filter(|key| {
+        io.metadata(&root.join(key))
+            .map(|m| m.is_dir)
+            .unwrap_or(false)
+            && read_manifest(io.as_ref(), &root).contains_key(key)
+    });
+    let report = match cached_key {
+        Some(key) => {
+            let mut report = SyncReport::default();
+            report.unchanged.push(key);
+            report
+        }
+        None => {
+            let mut packages = HashMap::new();
+            packages.insert(item.slug.clone(), download_package(auth, &item.url).await?);
 
-    // 只装这一个，不再过策略（员工是主动点的）。
-    let plan = SyncPlan {
-        download: vec![item.clone()],
-        ..Default::default()
+            // 只装这一个，不再过策略（员工是主动点的）。
+            let plan = SyncPlan {
+                download: vec![item.clone()],
+                ..Default::default()
+            };
+            apply(&root, kind, &plan, &packages)?
+        }
     };
-    let report = apply(&root, kind, &plan, &packages)?;
     if let Some(uid) = session_user_id.map(str::trim).filter(|uid| !uid.is_empty()) {
         // 物化写的是该用户树：容器可能还没建（启用 / 按需安装都发生在设置侧），
         // 只能看宿主上的用户两棵树，所以是 `EnvUse::Bootstrap`。
@@ -1588,125 +1967,76 @@ fn enabled_install_keys(state: &crate::chat_service::AppState, kind: PackageKind
     }
 }
 
-/// 同步真失败（网络 / 解析 / 5xx）后的重试间隔。
+/// 启动后台同步：延迟 15s 对技能 / 插件各同步一次即结束（不按周期轮询）。
 ///
-/// 「先启动后登录」的用户要能快速恢复，所以真失败仍然 120s 快重试。
-const SYNC_RETRY_FAILED: Duration = Duration::from_secs(120);
-
-/// 正常（同步成功）时的周期。
-const SYNC_INTERVAL_OK: Duration = Duration::from_secs(6 * 3600);
-
-/// 未登录时的退避阶梯，按**连续**轮次取，最后一档封顶。
-///
-/// 未登录 / 没接平台是**正常状态**（standalone 部署就是这样），原来和真失败一样
-/// 每 120s 重试一次，日志每 2 分钟刷一遍。但也不能一步跳到 6 小时：下发目录只有这个
-/// 后台循环在拉（没有登录钩子），「先启动后登录」的用户还得等得起。所以
-/// 2 分钟 → 5 分钟 → 10 分钟封顶。
-const LOGIN_REQUIRED_BACKOFF: [Duration; 3] = [
-    Duration::from_secs(2 * 60),
-    Duration::from_secs(5 * 60),
-    Duration::from_secs(10 * 60),
-];
-
-/// 下一轮等多久：真失败 > 未登录 > 正常。
-///
-/// `login_required_streak` 是「连续多少轮以未登录结束」（0 = 本轮成功）。
-fn next_sync_delay(failed: bool, login_required_streak: usize) -> Duration {
-    if failed {
-        return SYNC_RETRY_FAILED;
-    }
-    if login_required_streak == 0 {
-        return SYNC_INTERVAL_OK;
-    }
-    let step = (login_required_streak - 1).min(LOGIN_REQUIRED_BACKOFF.len() - 1);
-    LOGIN_REQUIRED_BACKOFF[step]
-}
-
-/// 启动后台同步：首次延迟 15s（别和登录/启动抢资源），之后每 6 小时一次。
-///
-/// 循环只更新共享缓存与目录（`write_catalog_cache`），**不写任何用户树**：
+/// 只更新共享缓存与目录（`write_metadata_cache`），**不写任何用户树**：
 /// 物化由「启用动作」与「建环境」（`SessionEnv::open_local*`）负责。
-pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState>) {
+/// 打开面板等按需刷新走 [`refresh_catalog`]（只拉元数据）。
+pub fn start_background_sync(state: std::sync::Arc<crate::chat_service::AppState>) {
     if !crate::platform_endpoints::control_plane_bound() {
-        log::debug!("org skills: control plane not bound, skip sync loop");
+        log::debug!("org skills: control plane not bound, skip background sync");
         return;
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        // 连续多少轮「需要登录」。未登录不是故障，退避随轮次拉长（见 `next_sync_delay`）。
-        let mut login_required_streak: usize = 0;
-        loop {
-            let mut skills_changed = false;
-            let mut plugins_changed = false;
-            let mut failed = false;
-            let mut login_required = false;
-            for kind in [PackageKind::Skill, PackageKind::Plugin] {
-                let enabled = enabled_install_keys(&state, kind);
-                match sync(state.platform_auth.as_ref(), kind, &enabled).await {
-                    Ok(report) => {
-                        if !report.installed.is_empty() || !report.removed.is_empty() {
-                            match kind {
-                                PackageKind::Skill => skills_changed = true,
-                                PackageKind::Plugin => plugins_changed = true,
-                            }
-                            log::info!(
-                                "org {} synced: +{} -{} (unchanged {})",
-                                kind.segment(),
-                                report.installed.len(),
-                                report.removed.len(),
-                                report.unchanged.len()
-                            );
+        let mut skills_changed = false;
+        let mut plugins_changed = false;
+        let mut login_required = false;
+        for kind in [PackageKind::Skill, PackageKind::Plugin] {
+            let enabled = enabled_install_keys(&state, kind);
+            match sync(state.platform_auth.as_ref(), kind, &enabled).await {
+                Ok(report) => {
+                    if !report.installed.is_empty() || !report.removed.is_empty() {
+                        match kind {
+                            PackageKind::Skill => skills_changed = true,
+                            PackageKind::Plugin => plugins_changed = true,
                         }
-                        for (key, reason) in &report.failed {
-                            log::warn!("org {} {key} 未处理: {reason}", kind.segment());
-                        }
+                        log::info!(
+                            "org {} synced: +{} -{} (unchanged {})",
+                            kind.segment(),
+                            report.installed.len(),
+                            report.removed.len(),
+                            report.unchanged.len()
+                        );
                     }
-                    // 未登录 / 未接平台：预期状态，不是故障。不按失败快重试、不打 WARN，
-                    // 只按状态打一条 INFO（进程内一次），间隔交给 `next_sync_delay` 退避。
-                    Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
-                        login_required = true;
-                    }
-                    Err(err) => {
-                        failed = true;
-                        log::warn!("org {} sync failed: {err:#}", kind.segment());
+                    for (key, reason) in &report.failed {
+                        log::warn!("org {} {key} 未处理: {reason}", kind.segment());
                     }
                 }
-            }
-            if login_required {
-                crate::log_once::log_when_changed(
-                    crate::log_once::CHANNEL_ORG_SYNC,
-                    "org sync: 需要登录平台，暂不同步（未登录时按 2 → 5 → 10 分钟退避，登录后自动恢复）"
-                        .to_string(),
-                );
-            }
-            if failed {
-                login_required_streak = 0;
-            } else if login_required {
-                login_required_streak += 1;
-            } else {
-                login_required_streak = 0;
-            }
-            if skills_changed || plugins_changed {
-                match state.settings_user_env() {
-                    Ok((env, _guard)) => {
-                        if skills_changed {
-                            if let Err(err) = state.skills().reload_meta(Some(env.as_ref())) {
-                                log::warn!("org skills: reload registry failed: {err:#}");
-                            }
-                        }
-                        if plugins_changed {
-                            // 插件落了盘还要重扫 + 装配；只扫不激活。
-                            match state.plugins.scan_bound() {
-                                Ok(_) => state.apply_plugins(Some(&env)),
-                                Err(err) => log::warn!("org plugins: rescan failed: {err:#}"),
-                            }
-                        }
-                    }
-                    Err(err) => log::warn!("org sync: bind user env before reload failed: {err:#}"),
+                // 未登录 / 未接平台：预期状态，不是故障。不按失败重试、不打 WARN，
+                // 只按状态打一条 INFO（进程内一次）。
+                Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
+                    login_required = true;
+                }
+                Err(err) => {
+                    log::warn!("org {} sync failed: {err:#}", kind.segment());
                 }
             }
-            let next = next_sync_delay(failed, login_required_streak);
-            tokio::time::sleep(next).await;
+        }
+        if login_required {
+            crate::log_once::log_when_changed(
+                crate::log_once::CHANNEL_ORG_SYNC,
+                "org sync: 需要登录平台，启动同步跳过".to_string(),
+            );
+        }
+        if skills_changed || plugins_changed {
+            match state.settings_user_env() {
+                Ok((env, _guard)) => {
+                    if skills_changed {
+                        if let Err(err) = state.skills().reload_meta(Some(env.as_ref())) {
+                            log::warn!("org skills: reload registry failed: {err:#}");
+                        }
+                    }
+                    if plugins_changed {
+                        // 插件落了盘还要重扫 + 装配；只扫不激活。
+                        match state.plugins.scan_bound() {
+                            Ok(_) => state.apply_plugins(Some(&env)),
+                            Err(err) => log::warn!("org plugins: rescan failed: {err:#}"),
+                        }
+                    }
+                }
+                Err(err) => log::warn!("org sync: bind user env before reload failed: {err:#}"),
+            }
         }
     });
 }
@@ -1785,6 +2115,9 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
         activation: "optional".to_string(),
         library: "org".to_string(),
         url: format!("/auth/partner/skills/{slug}/1.0.0/download"),
+        avatar_url: String::new(),
+        categories: Vec::new(),
+        preview: None,
     }
 }
 
@@ -1795,29 +2128,53 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// 退避策略：真失败仍 120s（「先启动后登录」的体感），未登录逐轮拉长并封顶，
-    /// 成功才回到 6 小时。
-    #[test]
-    fn sync_delay_backs_off_when_not_logged_in() {
-        // 真失败：不论已经连续几轮，都保持快重试。
-        assert_eq!(next_sync_delay(true, 0), Duration::from_secs(120));
-        assert_eq!(next_sync_delay(true, 3), Duration::from_secs(120));
-
-        // 未登录：2 分钟 → 5 分钟 → 10 分钟封顶。
-        assert_eq!(next_sync_delay(false, 1), Duration::from_secs(2 * 60));
-        assert_eq!(next_sync_delay(false, 2), Duration::from_secs(5 * 60));
-        assert_eq!(next_sync_delay(false, 3), Duration::from_secs(10 * 60));
-        assert_eq!(next_sync_delay(false, 99), Duration::from_secs(10 * 60));
-
-        // 同步成功：6 小时。
-        assert_eq!(next_sync_delay(false, 0), Duration::from_secs(6 * 3600));
-    }
-
     fn catalog_with(skills: Vec<RemoteSkill>) -> Catalog {
         Catalog {
             skills,
             catalog_hash: "c".into(),
+            recommended: Vec::new(),
         }
+    }
+
+    fn demo_plugin_zip() -> Vec<u8> {
+        use std::io::Write;
+
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("workbuddy.demo/pointer-plugin.toml", opts)
+                .unwrap();
+            zw.write_all(
+                r#"[plugin]
+id = "workbuddy.demo"
+name = "演示专家"
+version = "1.0.0"
+api_version = "v1"
+description = "演示专家简介"
+
+[skills]
+path = "skills/"
+
+[metadata]
+source = "workbuddy-expert"
+tags = '[{"zh":"演示","en":"Demo"}]'
+quickPrompts = '[{"zh":"帮我看看","en":"Help me"}]'
+defaultInitPrompt = '{"zh":"开始演示","en":"Start demo"}'
+expertType = "agent"
+"#
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("workbuddy.demo/skills/demo-kb/SKILL.md", opts)
+                .unwrap();
+            zw.write_all(
+                "---\nname: demo-kb\ndescription: 演示技能\n---\n# body\n".as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        buf
     }
 
     /// 「全部启用」集合（install key 口径），绝大多数用例只关心这条路径。
@@ -2091,6 +2448,16 @@ mod tests {
     }
 
     #[test]
+    fn cached_skill_instructions_rejects_path_like_keys() {
+        // 空键 / 带路径分隔符 / `..` 一律不读盘。
+        assert!(read_cached_skill_instructions("").is_none());
+        assert!(read_cached_skill_instructions("   ").is_none());
+        assert!(read_cached_skill_instructions("../travel").is_none());
+        assert!(read_cached_skill_instructions("a/b").is_none());
+        assert!(read_cached_skill_instructions("a\\b").is_none());
+    }
+
+    #[test]
     fn downloaded_but_disabled_package_is_left_alone() {
         let root = temp_root("disabled-present");
         install(&root, "travel", build_zip("travel", "# v1"), "h1");
@@ -2206,6 +2573,132 @@ mod tests {
         assert!(!disable_package(PackageKind::Skill, "travel", "u-disable").unwrap());
     }
 
+    /// 停用不删包 → 再次启用命中缓存：跳过下载（下载端点没挂 mock，发请求就会失败），
+    /// 只做用户树物化，结果记在 `unchanged`。
+    #[tokio::test]
+    async fn enable_package_reuses_cached_package_without_download() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let server = wiremock::MockServer::start().await;
+        let auth = PlatformAuthManager::new();
+        auth.set_request_base_for_test(server.uri());
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "u-enable-cache".into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+
+        let uid = "u-enable-cache";
+        let cache = PackageKind::Skill.cache_root().unwrap();
+        let skill = cache.join("travel");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: travel\ndescription: org travel\n---\nbody\n",
+        )
+        .unwrap();
+        let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
+        write_manifest(
+            cache_io().as_ref(),
+            &cache,
+            &HashMap::from([(
+                "travel".to_string(),
+                ManifestEntry {
+                    remote_hash: "h1".into(),
+                    local_hash: hash,
+                },
+            )]),
+        )
+        .unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+
+        let report = enable_package(&auth, PackageKind::Skill, "travel", uid)
+            .await
+            .expect("命中缓存应直接成功");
+        assert!(report.installed.is_empty(), "缓存命中不该重新安装");
+        assert_eq!(
+            report.unchanged,
+            vec!["travel".to_string()],
+            "应走缓存复用分支"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "命中缓存不该发下载请求"
+        );
+
+        // 用户树已物化（用户树里的 org 桶指向共享缓存）。
+        let env = user_tree_env(uid).expect("user tree env");
+        let user_root = user_org_bucket(env.as_ref(), PackageKind::Skill).unwrap();
+        assert!(
+            user_root.join("travel").join("SKILL.md").is_file(),
+            "命中缓存也要物化到用户树"
+        );
+    }
+
+    /// 只有包目录、台账里没有记录 → 不算缓存命中，仍然走下载（会真的发请求）。
+    #[tokio::test]
+    async fn enable_package_downloads_when_cache_has_no_manifest_entry() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let server = wiremock::MockServer::start().await;
+        let auth = PlatformAuthManager::new();
+        auth.set_request_base_for_test(server.uri());
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "u-enable-nomanifest".into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+
+        let cache = PackageKind::Skill.cache_root().unwrap();
+        let skill = cache.join("travel");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: travel\ndescription: org travel\n---\nbody\n",
+        )
+        .unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+
+        // 没挂下载 mock → 404；真发了请求才会报错。
+        let err = enable_package(&auth, PackageKind::Skill, "travel", "u-enable-nomanifest")
+            .await
+            .expect_err("无台账记录时应重新下载（这里下载失败）");
+        assert!(
+            err.to_string().contains("下载技能包失败"),
+            "应因下载失败报错，实际：{err:#}"
+        );
+        assert!(
+            !server.received_requests().await.unwrap().is_empty(),
+            "无台账记录时必须重新下载"
+        );
+    }
+
     #[test]
     fn catalog_cache_roundtrip() {
         let root = temp_root("cache");
@@ -2247,6 +2740,27 @@ mod tests {
     }
 
     #[test]
+    fn available_from_catalog_passes_skill_categories() {
+        let mut item = remote("alpha", "h-a");
+        item.categories = vec![
+            " 工具>信息查询 ".into(),
+            "  ".into(),
+            "investment-finance".into(),
+        ];
+        let list = available_from_catalog(vec![item], &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            list[0].categories,
+            vec!["工具>信息查询", "investment-finance"]
+        );
+
+        // 旧目录缓存没有 categories 字段：照常反序列化成空数组。
+        let legacy: RemoteSkill =
+            serde_json::from_str(r#"{"slug":"old","version":"1.0.0","hash":"h","url":"/x"}"#)
+                .expect("legacy catalog entry");
+        assert!(legacy.categories.is_empty());
+    }
+
+    #[test]
     fn available_from_catalog_empty_catalog_is_empty() {
         let list = available_from_catalog(Vec::new(), &HashSet::new(), &HashSet::new());
         assert!(list.is_empty());
@@ -2261,14 +2775,20 @@ mod tests {
         item.size_bytes = 2048;
         write_catalog_cache(&root, &catalog_with(vec![item])).expect("write");
 
-        let enabled: HashSet<String> = ["Travel Reimburse".to_string()].into_iter().collect();
+        let enabled: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let list = available_from_catalog(read_catalog_cache_at(&root), &HashSet::new(), &enabled);
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "Travel Reimburse");
+        assert_eq!(list[0].id, "travel", "启用键用稳定 slug，不用显示名");
+        assert_eq!(list[0].name, "Travel Reimburse");
         assert_eq!(list[0].slug, "travel");
         assert_eq!(list[0].description, "差旅费报销");
         assert_eq!(list[0].size_bytes, 2048);
-        assert!(list[0].enabled, "按 name 命中的启用项也要认");
+        assert!(list[0].enabled, "启用键是 slug");
+
+        // 显示名不再当启用键。
+        let by_display: HashSet<String> = ["Travel Reimburse".to_string()].into_iter().collect();
+        let list = available_from_catalog(read_catalog_cache_at(&root), &HashSet::new(), &by_display);
+        assert!(!list[0].enabled, "显示名不是启用键");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2344,6 +2864,91 @@ mod tests {
         assert_eq!(user_c.skills.len(), 1);
         assert_eq!(user_c.skills[0].slug, "notes");
         assert!(user_c.skills[0].is_user_library());
+    }
+
+    /// 推荐位随目录缓存落盘并透传到 org/user 两份目录；读取按 kind 区分；
+    /// 老控制面（没有 recommended 字段）解析为空列表。
+    #[test]
+    fn recommended_roundtrips_through_catalog_cache_and_split() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let legacy: Catalog =
+            serde_json::from_str(r#"{"skills":[],"catalogHash":"h"}"#).expect("legacy catalog");
+        assert!(legacy.recommended.is_empty());
+
+        let mut org = remote("travel", "h1");
+        org.library = "org".into();
+        let mut user = remote("notes", "h2");
+        user.library = "user".into();
+        let mut catalog = catalog_with(vec![org, user]);
+        catalog.recommended = vec!["notes".into(), "travel".into()];
+
+        let (org_c, user_c) = split_skill_catalog(&catalog);
+        assert_eq!(org_c.recommended, catalog.recommended);
+        assert_eq!(user_c.recommended, catalog.recommended);
+
+        write_metadata_cache(PackageKind::Skill, &catalog).expect("write skill metadata");
+        assert_eq!(
+            read_catalog_recommended(PackageKind::Skill),
+            vec!["notes".to_string(), "travel".to_string()]
+        );
+        assert!(read_catalog_recommended(PackageKind::Plugin).is_empty());
+
+        let mut plugin_catalog = catalog_with(vec![]);
+        plugin_catalog.recommended = vec!["workbuddy.ui-designer".into()];
+        write_metadata_cache(PackageKind::Plugin, &plugin_catalog)
+            .expect("write plugin metadata");
+        assert_eq!(
+            read_catalog_recommended(PackageKind::Plugin),
+            vec!["workbuddy.ui-designer".to_string()]
+        );
+    }
+
+    /// 只刷元数据的写入：技能落 org/user 两份目录 + 各自 policy，插件落插件目录。
+    #[test]
+    fn metadata_cache_writes_skill_catalogs_policies_and_plugin_catalog() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let mut org = remote("travel", "h1");
+        org.activation = "default_on".into();
+        let mut user = remote("notes", "h2");
+        user.library = "user".into();
+        user.activation = "default_on".into();
+        let optional = remote("opt", "h3");
+        let catalog = catalog_with(vec![org, user, optional]);
+
+        write_metadata_cache(PackageKind::Skill, &catalog).expect("write skill metadata");
+
+        let org_cache = external::org_skills_cache_dir().unwrap();
+        let user_cache = user_skills_dist_cache_dir().unwrap();
+        let org_slugs: Vec<String> = read_catalog_cache_at(&org_cache)
+            .into_iter()
+            .map(|item| item.slug)
+            .collect();
+        assert_eq!(org_slugs, vec!["travel", "opt"]);
+        let user_slugs: Vec<String> = read_catalog_cache_at(&user_cache)
+            .into_iter()
+            .map(|item| item.slug)
+            .collect();
+        assert_eq!(user_slugs, vec!["notes"]);
+        assert_eq!(read_policy(&org_cache), vec!["travel", "notes"]);
+        assert_eq!(read_policy(&user_cache), vec!["notes"]);
+
+        let mut plugin = remote("plug", "h4");
+        plugin.plugin_id = Some("demo".into());
+        plugin.activation = "default_on".into();
+        let plugin_catalog = catalog_with(vec![plugin]);
+        write_metadata_cache(PackageKind::Plugin, &plugin_catalog).expect("write plugin metadata");
+        let plugin_cache = org_plugins_cache_dir().unwrap();
+        let plugin_slugs: Vec<String> = read_catalog_cache_at(&plugin_cache)
+            .into_iter()
+            .map(|item| item.slug)
+            .collect();
+        assert_eq!(plugin_slugs, vec!["plug"]);
     }
 
     #[test]
@@ -2609,6 +3214,104 @@ mod tests {
                 .iter()
                 .any(|block| block.contains("<name>travel</name>")),
             "没进启用列表就不该注入 <available_skills>"
+        );
+    }
+
+    /// 包内 `SKILL.md` 的 name 与安装目录 slug 不同、且没有 `slug` 字段时：
+    /// - `SkillDef.id` 取安装目录名（= 平台 slug），name 保留 manifest.name；
+    /// - 展示名取平台目录中文名（只做展示）；
+    /// - 显示名不再能当 id 查询 / 启用键。
+    #[test]
+    fn reload_meta_uses_install_dir_slug_as_id() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let uid = "u-org-alias";
+        let session = crate::env::SessionEnv::open_local(uid, "org-alias").expect("session");
+        let env = session.environment();
+        let org_dir = env.home_root().join(".pointer").join("skills").join("org");
+        let pkg = org_dir.join("beike-assistant");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: 贝壳找房智能助手\ndescription: 贝壳找房智能助手\n---\nbody\n",
+        )
+        .unwrap();
+        let cache = external::org_skills_cache_dir().unwrap();
+        let mut item = remote("beike-assistant", "h1");
+        item.name = "贝壳找房".to_string();
+        write_catalog_cache(&cache, &catalog_with(vec![item])).unwrap();
+
+        // 启用集合只认 slug；只写显示名时平台技能不进注册表。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "贝壳找房".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        let registry = crate::skills::SkillRegistry::new();
+        let _bound = crate::env::EnvironmentGuard::enter(session);
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+        assert!(
+            registry.get("beike-assistant").is_none(),
+            "启用集合只认 slug，显示名启用不算启用"
+        );
+
+        // 按 slug 启用后：id = 安装目录名，name 仍是 manifest.name。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "beike-assistant".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+
+        let skill = registry
+            .get("beike-assistant")
+            .expect("按 slug 启用后应进注册表");
+        assert_eq!(skill.id, "beike-assistant");
+        assert_eq!(skill.name, "贝壳找房智能助手");
+        assert_eq!(
+            skill.display_name, "贝壳找房",
+            "展示名应取平台目录中文名，id 保持稳定 slug"
+        );
+        assert!(
+            registry.get("贝壳找房").is_none(),
+            "显示名不再当 id 解析"
+        );
+        let ids = registry.canonicalize_ids(vec!["贝壳找房".to_string()]);
+        assert_eq!(ids, vec!["贝壳找房".to_string()], "不做别名映射");
+
+        let (prompts, _tools, missing) =
+            registry.progressive_context(env.as_ref(), &["贝壳找房".to_string()]);
+        assert_eq!(missing, vec!["贝壳找房".to_string()], "显示名不再解析");
+        assert!(prompts
+            .iter()
+            .any(|block| block.contains("<name>贝壳找房</name>") && block.contains("未安装")));
+
+        let (prompts, _tools, missing) =
+            registry.progressive_context(env.as_ref(), &["beike-assistant".to_string()]);
+        assert!(missing.is_empty());
+        assert!(
+            prompts
+                .iter()
+                .any(|block| block.contains("<name>beike-assistant</name>")),
+            "技能索引的 <name> 是 skill_read 用的 id（slug），不是展示名"
+        );
+        assert!(
+            !prompts.iter().any(|block| {
+                block.contains("<name>贝壳找房</name>")
+                    || block.contains("<name>贝壳找房智能助手</name>")
+            }),
+            "展示名 / manifest.name 不能出现在 <name> 里"
         );
     }
 
@@ -2883,5 +3586,319 @@ mod tests {
             );
             assert_eq!(auth.access_token().as_deref(), Some("good-token"));
         }
+    }
+
+    #[test]
+    fn remote_catalog_deserializes_avatar_url_and_passes_it_to_available() {
+        let raw = serde_json::json!({
+            "catalogHash": "c",
+            "skills": [
+                {
+                    "slug": "travel",
+                    "name": "travel",
+                    "version": "1.0.0",
+                    "hash": "h",
+                    "url": "/auth/partner/skills/travel/1.0.0/download",
+                    "avatarUrl": "/auth/partner/skills/travel/1.0.0/avatar"
+                },
+                {
+                    "slug": "plain",
+                    "name": "plain",
+                    "version": "1.0.0",
+                    "hash": "h2",
+                    "url": "/auth/partner/skills/plain/1.0.0/download"
+                }
+            ]
+        });
+        let catalog: Catalog = serde_json::from_value(raw).expect("catalog");
+        assert_eq!(
+            catalog.skills[0].avatar_url,
+            "/auth/partner/skills/travel/1.0.0/avatar"
+        );
+        assert_eq!(catalog.skills[1].avatar_url, "");
+
+        let available = available_from_catalog(catalog.skills, &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            available[0].avatar_url,
+            "/auth/partner/skills/travel/1.0.0/avatar"
+        );
+        assert_eq!(available[1].avatar_url, "");
+        let value = serde_json::to_value(&available[0]).expect("json");
+        assert_eq!(value["avatarUrl"], "/auth/partner/skills/travel/1.0.0/avatar");
+    }
+
+    #[tokio::test]
+    async fn org_package_avatar_path_caches_skill_and_plugin_avatars() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let server = MockServer::start().await;
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/skills/travel/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/plugins/expert/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"></svg>"#;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/skills/vector/1.0.0/avatar"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(svg.to_vec(), "image/svg+xml"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/skills/gone/1.0.0/avatar"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut travel = remote("travel", "h1");
+        travel.avatar_url = "/auth/partner/skills/travel/1.0.0/avatar".into();
+        let mut gone = remote("gone", "h2");
+        gone.avatar_url = "/auth/partner/skills/gone/1.0.0/avatar".into();
+        let mut expert = remote("expert", "h3");
+        expert.avatar_url = "/auth/partner/plugins/expert/1.0.0/avatar".into();
+        let mut vector = remote("vector", "h5");
+        vector.avatar_url = "/auth/partner/skills/vector/1.0.0/avatar".into();
+
+        // 目录缓存：技能放 org-skills 缓存根，插件放 org-plugins 缓存根。
+        let skill_cache = external::org_skills_cache_dir().expect("skill cache");
+        write_catalog_cache(
+            &skill_cache,
+            &catalog_with(vec![travel, gone, remote("plain", "h4"), vector]),
+        )
+        .expect("write skill catalog");
+        let plugin_cache = org_plugins_cache_dir().expect("plugin cache");
+        write_catalog_cache(&plugin_cache, &catalog_with(vec![expert])).expect("write plugin catalog");
+
+        let auth = PlatformAuthManager::new();
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "tester".into(),
+                nickname: Some("tester".into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        auth.set_request_base_for_test(&server.uri());
+
+        let skill_path = org_package_avatar_path(&auth, PackageKind::Skill, "travel")
+            .await
+            .expect("skill avatar")
+            .expect("skill avatar present");
+        assert_eq!(
+            skill_path,
+            temp.path()
+                .join("org-marketplace/avatars/skills/travel/1.0.0.png")
+        );
+        assert_eq!(std::fs::read(&skill_path).expect("read"), png);
+        // 缓存根不能落在会被扫描 / 清理的包目录下面。
+        assert!(!skill_path.starts_with(&skill_cache));
+        assert!(!skill_path.starts_with(user_skills_dist_cache_dir().expect("dist")));
+
+        // 第二次命中本地缓存：mock 的 expect(1) 保证不会再次请求。
+        let again = org_package_avatar_path(&auth, PackageKind::Skill, "travel")
+            .await
+            .expect("again")
+            .expect("present");
+        assert_eq!(again, skill_path);
+
+        // SVG 头像必须带 .svg 后缀：无扩展名会被 Tauri asset 协议判成 text/html。
+        let vector_path = org_package_avatar_path(&auth, PackageKind::Skill, "vector")
+            .await
+            .expect("svg avatar")
+            .expect("svg avatar present");
+        assert_eq!(
+            vector_path,
+            temp.path()
+                .join("org-marketplace/avatars/skills/vector/1.0.0.svg")
+        );
+        assert_eq!(std::fs::read(&vector_path).expect("read svg"), svg);
+
+        let plugin_path = org_package_avatar_path(&auth, PackageKind::Plugin, "expert")
+            .await
+            .expect("plugin avatar")
+            .expect("plugin avatar present");
+        assert_eq!(
+            plugin_path,
+            temp.path()
+                .join("org-marketplace/avatars/plugins/expert/1.0.0.png")
+        );
+        assert!(!plugin_path.starts_with(&plugin_cache));
+        assert_eq!(std::fs::read(&plugin_path).expect("read"), png);
+
+        // 404 / 没 avatarUrl / 目录里没有 / 非法 slug：都返回 None，不写负缓存。
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "gone")
+            .await
+            .expect("gone")
+            .is_none());
+        assert!(!temp
+            .path()
+            .join("org-marketplace/avatars/skills/gone/1.0.0.png")
+            .exists());
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "plain")
+            .await
+            .expect("plain")
+            .is_none());
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "missing")
+            .await
+            .expect("missing")
+            .is_none());
+        assert!(org_package_avatar_path(&auth, PackageKind::Skill, "../escape")
+            .await
+            .expect("bad slug")
+            .is_none());
+
+        crate::storage::clear_test_app_data_dir();
+        drop(_guard);
+    }
+
+    #[test]
+    fn parse_plugin_preview_reads_tags_prompts_and_skills() {
+        let buf = demo_plugin_zip();
+        let preview = parse_plugin_preview(&buf).expect("parse preview");
+        assert_eq!(preview.description, "演示专家简介");
+        assert_eq!(
+            preview.tags,
+            vec![OrgPluginPreviewTag {
+                zh: "演示".into(),
+                en: "Demo".into(),
+            }]
+        );
+        assert_eq!(preview.quick_prompts.len(), 1);
+        assert_eq!(preview.quick_prompts[0].zh, "帮我看看");
+        assert_eq!(
+            preview.default_init_prompt.as_ref().map(|t| t.zh.as_str()),
+            Some("开始演示")
+        );
+        assert!(preview.is_expert);
+        assert_eq!(
+            preview.skills,
+            vec![OrgPluginPreviewSkill {
+                id: "demo-kb".into(),
+                name: "demo-kb".into(),
+                description: "演示技能".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn catalog_item_deserializes_shipped_plugin_preview() {
+        let raw = r#"{
+            "plugins": [{
+                "slug": "workbuddy.demo",
+                "name": "演示专家",
+                "version": "1.0.0",
+                "hash": "h1",
+                "url": "/auth/partner/plugins/workbuddy.demo/1.0.0/download",
+                "preview": {
+                    "description": "演示专家简介",
+                    "tags": [{"zh": "演示", "en": "Demo"}],
+                    "quickPrompts": [{"zh": "帮我看看", "en": "Take a look"}],
+                    "defaultInitPrompt": {"zh": "开始演示", "en": "Start"},
+                    "skills": [{"id": "demo-kb", "name": "demo-kb", "description": "演示技能"}],
+                    "isExpert": true
+                }
+            }],
+            "catalogHash": "c1"
+        }"#;
+        let catalog: Catalog = serde_json::from_str(raw).expect("catalog json");
+        let preview = catalog.skills[0]
+            .preview
+            .as_ref()
+            .expect("目录应带 preview");
+        assert_eq!(preview.description, "演示专家简介");
+        assert_eq!(preview.tags[0].zh, "演示");
+        assert_eq!(preview.quick_prompts[0].zh, "帮我看看");
+        assert_eq!(
+            preview.default_init_prompt.as_ref().map(|t| t.zh.as_str()),
+            Some("开始演示")
+        );
+        assert!(preview.is_expert);
+        assert_eq!(preview.skills[0].id, "demo-kb");
+
+        // 旧目录缓存没有 preview 字段也能正常解析。
+        let legacy: Catalog = serde_json::from_str(
+            r#"{"plugins":[{"slug":"old","version":"1.0.0","hash":"h","url":"/x"}],"catalogHash":"c"}"#,
+        )
+        .expect("legacy catalog");
+        assert!(legacy.skills[0].preview.is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_package_downloads_and_parses_without_installing() {
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let zip = demo_plugin_zip();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/plugins/workbuddy.demo/1.0.0/download"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut item = remote("workbuddy.demo", "h1");
+        item.url = "/auth/partner/plugins/workbuddy.demo/1.0.0/download".into();
+        let plugin_cache = org_plugins_cache_dir().expect("plugin cache");
+        write_catalog_cache(&plugin_cache, &catalog_with(vec![item])).expect("write catalog");
+
+        let auth = PlatformAuthManager::new();
+        auth.set_session(PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "tester".into(),
+                nickname: Some("tester".into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        auth.set_request_base_for_test(&server.uri());
+
+        let preview = preview_package(&auth, PackageKind::Plugin, "workbuddy.demo")
+            .await
+            .expect("preview");
+        assert_eq!(preview.description, "演示专家简介");
+        assert_eq!(preview.tags.len(), 1);
+        assert_eq!(preview.skills.len(), 1);
+        // 预览只下载解析，不落到已安装缓存目录。
+        assert!(!plugin_cache.join("workbuddy.demo").exists());
+
+        crate::storage::clear_test_app_data_dir();
+        drop(_guard);
     }
 }

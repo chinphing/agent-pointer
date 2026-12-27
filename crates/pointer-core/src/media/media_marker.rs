@@ -299,10 +299,20 @@ pub fn rewrite_media_markers_with_attachment_ids(
         std::collections::HashMap::new();
     let mut by_abs: std::collections::HashMap<String, &MediaAttachment> =
         std::collections::HashMap::new();
+    let mut by_rel: std::collections::HashMap<&str, &MediaAttachment> =
+        std::collections::HashMap::new();
     for att in attachments {
         let id = att.id.trim();
         if !id.is_empty() {
             by_id.insert(id, att);
+        }
+        if let Some(rel) = att
+            .storage_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_rel.insert(rel, att);
         }
         if let Some(abs) = attachment_abs_path(att, env) {
             by_abs.insert(abs.to_string_lossy().to_string(), att);
@@ -321,10 +331,18 @@ pub fn rewrite_media_markers_with_attachment_ids(
             continue;
         };
         let (path_part, id_opt) = split_attachment_id_query(rest.trim());
+        let marker_path = path_part.trim();
+        // 已经是 `home:` / `data:` 存储相对键的 marker：保留原相对路径，只补附件 id。
+        let relative_key = crate::user_data_paths::UserRelPath::decode(marker_path).is_ok();
         let att = id_opt
             .as_deref()
             .and_then(|id| by_id.get(id).copied())
-            .or_else(|| by_abs.get(path_part.trim()).copied())
+            .or_else(|| {
+                relative_key
+                    .then(|| by_rel.get(marker_path).copied())
+                    .flatten()
+            })
+            .or_else(|| by_abs.get(marker_path).copied())
             .or_else(|| {
                 let resolved = resolve_media_marker_path(&path_part)?;
                 let key = resolved.to_string_lossy().to_string();
@@ -340,8 +358,13 @@ pub fn rewrite_media_markers_with_attachment_ids(
             out_lines.push(line.to_string());
             continue;
         };
-        let path = media_marker_path_for_attachment(att, env)
-            .unwrap_or_else(|| media_marker_path_for_file(Path::new(&path_part), root.as_deref()));
+        let path = if relative_key {
+            marker_path.to_string()
+        } else {
+            media_marker_path_for_attachment(att, env).unwrap_or_else(|| {
+                media_marker_path_for_file(Path::new(&path_part), root.as_deref())
+            })
+        };
         out_lines.push(format_media_marker(&path, att.id.trim()));
     }
     out_lines.join("\n")
@@ -511,5 +534,36 @@ mod tests {
             !out.contains(outside.path().to_str().expect("utf8")),
             "{out}"
         );
+    }
+
+    /// 生成结果的 `MEDIA:data:...` 相对键：补 attachmentId 时保留相对路径，
+    /// 本地 / 容器都不改写成绝对路径。
+    #[test]
+    fn rewrite_keeps_relative_storage_key_marker() {
+        let rel = "data:attachments/conv-marker-rel/b172aa7ed528_note.txt";
+        let att = attachment(Some(rel), Some("/etc/passwd"));
+        let content = format!("图片已生成。\nMEDIA:{rel}");
+        let want = format!("图片已生成。\nMEDIA:{rel}?attachmentId=b172aa7ed528");
+
+        let out =
+            rewrite_media_markers_with_attachment_ids(&content, std::slice::from_ref(&att), None);
+        assert_eq!(out, want);
+
+        let inner = std::sync::Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+            "marker-rewrite-docker",
+        ));
+        crate::env::session_env::remember_env_for_test(
+            "conv-marker-rel",
+            inner.clone() as std::sync::Arc<dyn crate::env::Environment>,
+        );
+        let out = rewrite_media_markers_with_attachment_ids(
+            &content,
+            &[att],
+            Some(inner.as_ref() as &dyn crate::env::Environment),
+        );
+        assert_eq!(out, want);
+        assert!(!out.contains("/home/pointer"), "{out}");
+        assert!(!out.contains("/etc/passwd"), "{out}");
+        crate::env::session_env::release("conv-marker-rel");
     }
 }

@@ -202,7 +202,11 @@ impl Scheduler {
         // Delta only — `prepare_lead_history` reloads the lead working set.
         // A first-fire / rollover session has no prior rows, so this is the
         // whole transcript until the turn writes more.
-        let user_msg = ChatMessage::user_text(build_cron_user_prompt(&job.prompt_text));
+        // Task attachments ride on the injected user message (runtime fields only;
+        // `contentBase64` / `localAbsPath` were stripped when the job row was written).
+        let job_attachments = job_message_attachments(job);
+        let mut user_msg = ChatMessage::user_text(build_cron_user_prompt(&job.prompt_text));
+        user_msg.attachments = job_attachments.clone();
         let user_msg_id = user_msg.id.clone();
         let user_msg_content = user_msg.content.clone();
         let messages = vec![user_msg];
@@ -210,7 +214,7 @@ impl Scheduler {
             conversation_id: expected_session_id.clone(),
             message_id: user_msg_id,
             content: user_msg_content,
-            attachments: None,
+            attachments: job_attachments,
             ui_bindings: None,
         });
         log::info!(
@@ -234,6 +238,10 @@ impl Scheduler {
             origin_bound.then_some(expected_session_id.as_str()),
         );
         let req = TriggerRequest {
+            // Task config is the single source of truth for this turn's expert /
+            // skill summons: always pass `Some`, even when empty (empty override
+            // = no expert, never reads / consumes the session's own summons).
+            turn_summons: Some(job_turn_summons(job)),
             run_id: None,
             idempotency_key: Some(idempotency_key),
             conversation_id: Some(expected_session_id),
@@ -261,6 +269,27 @@ impl Scheduler {
             ),
             Err(e) => log::error!("scheduler: dispatch failed job id={}: {e:#}", job.id),
         }
+    }
+}
+
+/// 任务配置 → 本回合召唤 override。空任务也返回（`expert_id: None` + 空
+/// `skill_ids`），调度器总是包成 `Some` 传进 `TriggerRequest::turn_summons`：
+/// 任务配置是本回合专家 / 技能引用的唯一事实源，空 override 不召唤专家，也
+/// 不读取 / 消费会话自身的 `session_summons`。
+fn job_turn_summons(job: &CronJobRecord) -> crate::chat_service::app_state::SessionSummons {
+    crate::chat_service::app_state::SessionSummons {
+        expert_id: job.expert_id.clone(),
+        skill_ids: job.skill_ids.clone(),
+    }
+}
+
+/// 任务附件 → 注入用户消息的 `attachments`。空任务返回 `None`（不把「无附件」
+/// 伪装成 `Some(vec![])`）；非空时克隆运行时字段（`storageRelPath` 等）。
+fn job_message_attachments(job: &CronJobRecord) -> Option<Vec<crate::models::MediaAttachment>> {
+    if job.attachments.is_empty() {
+        None
+    } else {
+        Some(job.attachments.clone())
     }
 }
 
@@ -478,6 +507,9 @@ mod tests {
     fn insert_job(store: &ConversationStore, id: &str, owner: Option<&str>) {
         assert!(store
             .cron_jobs_insert(&NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id,
                 label: "nightly",
                 cron_expr: "0 0 9 * * *",
@@ -528,6 +560,9 @@ mod tests {
     ) {
         assert!(store
             .cron_jobs_insert(&NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id,
                 label: "nightly",
                 cron_expr: "0 0 9 * * *",
@@ -738,6 +773,9 @@ mod tests {
         let (_dir, store) = test_store();
         assert!(store
             .cron_jobs_insert(&NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "job-expert",
                 label: "nightly",
                 cron_expr: "0 0 9 * * *",
@@ -773,5 +811,69 @@ mod tests {
         assert_eq!(job_performance_mode(&alias), None);
         alias.performance_mode = Some("   ".into());
         assert_eq!(job_performance_mode(&alias), None);
+    }
+
+    // ---- task expert / skills / attachments → the turn ----
+
+    #[test]
+    fn job_turn_config_and_attachments_flow_to_the_turn() {
+        let (_dir, store) = test_store();
+        let att = crate::models::MediaAttachment {
+            id: "abcdef123456".into(),
+            kind: "document".into(),
+            mime_type: "text/plain".into(),
+            file_name: "report.txt".into(),
+            size_bytes: 5,
+            storage_rel_path: Some("data:attachments/abcd/abcdef123456_report.txt".into()),
+            content_base64: None,
+            derived_text: None,
+            local_abs_path: None,
+            remote_url: None,
+            oss_object_key: None,
+        };
+        let skill_ids = vec!["weekly-report".to_string()];
+        assert!(store
+            .cron_jobs_insert(&NewCronJob {
+                expert_id: Some("com.example.analyst"),
+                skill_ids: &skill_ids,
+                attachments: &[att.clone()],
+                id: "job-turn",
+                label: "weekly",
+                cron_expr: "0 0 9 * * 1",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: Some("weekly@1@9:00"),
+                next_run_at_ms: None,
+                conversation_id: "",
+                origin_conversation_id: None,
+                prompt_text: "review metrics",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: Some("admin"),
+                performance_mode: None,
+            })
+            .unwrap());
+
+        let rec = store.cron_jobs_get("job-turn").unwrap().unwrap();
+        let summons = job_turn_summons(&rec);
+        assert_eq!(summons.expert_id.as_deref(), Some("com.example.analyst"));
+        assert_eq!(summons.skill_ids, skill_ids);
+        let atts = job_message_attachments(&rec).expect("attachments");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(
+            atts[0].storage_rel_path.as_deref(),
+            Some("data:attachments/abcd/abcdef123456_report.txt")
+        );
+        assert!(atts[0].content_base64.is_none());
+
+        // Empty task config still yields an override object (the scheduler wraps
+        // it in `Some`), so the turn never falls back to session summons; and no
+        // attachments → `None` (not `Some(vec![])`).
+        insert_job(&store, "job-plain", Some("admin"));
+        let plain = store.cron_jobs_get("job-plain").unwrap().unwrap();
+        let summons = job_turn_summons(&plain);
+        assert!(summons.expert_id.is_none());
+        assert!(summons.skill_ids.is_empty());
+        assert!(job_message_attachments(&plain).is_none());
     }
 }

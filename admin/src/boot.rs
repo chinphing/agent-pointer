@@ -120,6 +120,35 @@ impl Boot {
             .parse()
             .with_context(|| format!("地址格式不正确：{}", self.config.addr))?;
 
+        // 技能 / 插件 / 连接器头像回填：历史版本只有 zip，没有独立头像文件。
+        // 启动时同步跑一遍（幂等：已有头像文件直接跳过），保证开始监听前
+        // 市场目录已经能下发 avatarUrl；头像 URL 只读独立文件，绝不在首次访问时解压 zip。
+        match crate::versions::backfill_avatars(&store, &self.config.data_dir).await {
+            Ok(report) if report.scanned > 0 => log::info!(
+                "资源头像回填：扫描 {} 个版本，写入 {}，跳过 {}，失败 {}",
+                report.scanned,
+                report.written,
+                report.skipped,
+                report.failed
+            ),
+            Ok(_) => {}
+            Err(err) => log::warn!("资源头像回填失败：{err:#}"),
+        }
+
+        // 插件详情预览回填：历史插件版本没有 preview 侧车文件；启动时解析一次并落盘，
+        // 保证目录接口可直接下发标签/示例问题/自带技能，客户端详情不再下载整包。
+        match crate::versions::backfill_plugin_previews(&store, &self.config.data_dir).await {
+            Ok(report) if report.scanned > 0 => log::info!(
+                "插件详情预览回填：扫描 {} 个版本，写入 {}，跳过 {}，失败 {}",
+                report.scanned,
+                report.written,
+                report.skipped,
+                report.failed
+            ),
+            Ok(_) => {}
+            Err(err) => log::warn!("插件详情预览回填失败：{err:#}"),
+        }
+
         let app = crate::app::build_app(AppState::new(store, self.config.clone()));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
@@ -192,6 +221,15 @@ async fn bootstrap(store: &AdminStore, cfg: &AdminConfig) -> Result<()> {
                 oauth::clients::CLIENT_DESKTOP,
                 secret,
                 oauth::clients::KIND_DESKTOP,
+                &[],
+            )
+            .await?;
+            // 管理端连接器：公共客户端（没有 secret），走设备授权（/oauth/device*）。
+            oauth::clients::upsert(
+                store,
+                oauth::clients::CLIENT_CONNECTOR,
+                "",
+                oauth::clients::KIND_CONNECTOR,
                 &[],
             )
             .await?;

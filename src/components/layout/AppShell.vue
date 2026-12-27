@@ -652,7 +652,8 @@ let searchSeq = 0
 function visibleConversations(list: typeof chat.conversations) {
   const activeId = chat.currentId
   return list.filter(c => {
-    const isolated = c.id.startsWith('cron:') || c.id.startsWith('webhook:')
+    const isolated =
+      c.id.startsWith('cron:') || c.id.startsWith('webhook:') || c.id.startsWith('cronjob-')
     return !isolated || c.id === activeId
   })
 }
@@ -804,7 +805,8 @@ async function runSidebarSearch(query: string) {
     const activeId = chat.currentId
     searchResults.value = hits
       .filter(h => {
-        const isolated = h.id.startsWith('cron:') || h.id.startsWith('webhook:')
+        const isolated =
+          h.id.startsWith('cron:') || h.id.startsWith('webhook:') || h.id.startsWith('cronjob-')
         return !isolated || h.id === activeId
       })
       .map(h => ({

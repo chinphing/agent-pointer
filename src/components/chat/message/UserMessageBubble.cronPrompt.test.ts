@@ -15,6 +15,10 @@ vi.mock('../../../stores/chat', () => ({
   useChatStore: () => hoisted.chatState
 }))
 
+vi.mock('../../../stores/skills', () => ({
+  useSkillsStore: () => ({ skills: [], available: [] })
+}))
+
 vi.mock('../../../stores/messageMilestones', () => ({
   useMessageMilestoneStore: () => ({
     isMilestone: () => false,
@@ -94,53 +98,46 @@ afterEach(() => {
 })
 
 describe('UserMessageBubble cron fixed prompt', () => {
-  it('folds the fixed hint into a chip and keeps the task prompt as body', async () => {
+  it('renders the fixed hint as a static chip and keeps the task prompt as body', async () => {
     const host = mountUserBubble(messageOf(`${CRON_FIXED_PROMPT}\n\n${TASK_PROMPT}`))
     await flush()
 
     const chip = host.querySelector('.cron-fixed-prompt-chip') as HTMLElement
     expect(chip).not.toBeNull()
+    expect(chip.tagName).toBe('SPAN')
     expect(chip.textContent).toContain('固定提示词')
-    expect(chip.getAttribute('aria-expanded')).toBe('false')
+    expect(chip.getAttribute('aria-expanded')).toBeNull()
+    expect(host.querySelector('.cron-fixed-prompt-chip button')).toBeNull()
+    expect(host.querySelector('.cron-fixed-prompt-body')).toBeNull()
 
     const body = host.querySelector('.md-body') as HTMLElement
     expect(body.textContent).toContain(TASK_PROMPT)
     expect(body.textContent).not.toContain('IMPORTANT')
-    expect(host.querySelector('.cron-fixed-prompt-body')).toBeNull()
   })
 
-  it('expands and collapses the fixed hint on chip clicks', async () => {
+  it('does not expand the fixed hint on chip clicks', async () => {
     const host = mountUserBubble(messageOf(`${CRON_FIXED_PROMPT}\n\n${TASK_PROMPT}`))
     await flush()
 
     const chip = host.querySelector('.cron-fixed-prompt-chip') as HTMLElement
     chip.click()
     await flush()
-    expect(chip.getAttribute('aria-expanded')).toBe('true')
-    expect(host.querySelector('.cron-fixed-prompt-body')?.textContent).toContain(
-      'You are running as a scheduled cron job'
-    )
-
-    chip.click()
-    await flush()
-    expect(chip.getAttribute('aria-expanded')).toBe('false')
+    expect(chip.getAttribute('aria-expanded')).toBeNull()
     expect(host.querySelector('.cron-fixed-prompt-body')).toBeNull()
+    expect(host.textContent).not.toContain('You are running as a scheduled cron job')
   })
 
-  it('resets the expanded state when the message changes', async () => {
+  it('keeps the static chip when the message changes', async () => {
     const message = reactive<ChatMessage>(
       messageOf(`${CRON_FIXED_PROMPT}\n\n${TASK_PROMPT}`, 'u1')
     )
     const host = mountUserBubble(message)
     await flush()
 
-    ;(host.querySelector('.cron-fixed-prompt-chip') as HTMLElement).click()
-    await flush()
-    expect(host.querySelector('.cron-fixed-prompt-body')).not.toBeNull()
-
     message.id = 'u2'
     message.content = `${CRON_FIXED_PROMPT}\n\n另一个任务`
     await flush()
+    expect(host.querySelector('.cron-fixed-prompt-chip')).not.toBeNull()
     expect(host.querySelector('.cron-fixed-prompt-body')).toBeNull()
     expect(host.querySelector('.md-body')?.textContent).toContain('另一个任务')
   })

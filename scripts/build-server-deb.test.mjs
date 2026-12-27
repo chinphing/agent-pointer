@@ -2,7 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { debPackage } from './build-server-deb.mjs'
+import {
+  DEB_SYSTEM_CONNECTORS_DIR,
+  debPackage,
+  systemdServiceUnit,
+} from './build-server-deb.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const MANIFEST_VERSION = JSON.parse(
@@ -44,5 +48,23 @@ describe('debPackage', () => {
 
     expect(control).toContain('Architecture: arm64\n')
     expect(control).toContain('Maintainer: Ops <ops@example.com>\n')
+  })
+})
+
+describe('systemdServiceUnit', () => {
+  it('points the service at the deb-bundled system connectors directory', () => {
+    const unit = systemdServiceUnit()
+
+    expect(DEB_SYSTEM_CONNECTORS_DIR).toBe('/usr/share/pointer-server/system-connectors')
+    expect(unit).toContain(
+      `Environment=POINTER_SERVER_SYSTEM_CONNECTORS_DIR=${DEB_SYSTEM_CONNECTORS_DIR}\n`
+    )
+  })
+
+  it('keeps the existing bundled-dir environment variables', () => {
+    const unit = systemdServiceUnit()
+
+    expect(unit).toContain('Environment=POINTER_SERVER_STATIC_DIR=/usr/share/pointer-server/dist\n')
+    expect(unit).toContain('Environment=POINTER_SERVER_SKILLS_DIR=/usr/share/pointer-server/skills\n')
   })
 })

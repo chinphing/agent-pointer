@@ -15,6 +15,7 @@ pub struct PreparedAudio {
 }
 
 /// Optional conversation-media location for reading/writing a persisted `.wav` sibling.
+#[derive(Debug, Clone)]
 pub struct AudioStorageContext {
     pub storage_rel_path: Option<String>,
     pub conversation_id: String,
@@ -310,9 +311,13 @@ fn persist_playable_wav(ctx: &AudioStorageContext, prepared: &PreparedAudio) {
     persist_playable_wav_ids(&conv, &id, prepared);
 }
 
-fn persist_playable_wav_ids(conv: &str, id: &str, prepared: &PreparedAudio) {
-    match crate::media::store::save_attachment_bytes(conv, id, &prepared.bytes, &prepared.file_name)
-    {
+fn persist_playable_wav_ids(conv: &str, _id: &str, prepared: &PreparedAudio) {
+    match crate::media::store::save_attachment_bytes_with_source(
+        conv,
+        &prepared.bytes,
+        &prepared.file_name,
+        "audio",
+    ) {
         Ok(rel) => {
             log::info!("media: persisted playable wav at {}", rel);
         }

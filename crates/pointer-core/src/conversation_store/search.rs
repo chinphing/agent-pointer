@@ -61,6 +61,7 @@ pub fn search_conversations_for_ui(
          FROM conversations
          WHERE id NOT LIKE 'cron:%'
            AND id NOT LIKE 'webhook:%'
+           AND id NOT LIKE 'cronjob-%'
            AND (?3 IS NULL OR session_user_id = ?3)
            AND (lower(title) LIKE ?1 OR lower(preview) LIKE ?1)
          ORDER BY updated_at_ms DESC
@@ -164,6 +165,7 @@ fn collect_fts_hits(
          WHERE messages_fts MATCH ?1
            AND c.id NOT LIKE 'cron:%'
            AND c.id NOT LIKE 'webhook:%'
+           AND c.id NOT LIKE 'cronjob-%'
            AND (?2 IS NULL OR c.session_user_id = ?2)
            {skip}
          GROUP BY m.conversation_id

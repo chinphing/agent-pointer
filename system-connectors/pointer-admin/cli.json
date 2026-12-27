@@ -1,0 +1,27 @@
+{
+  "versionCheck": {
+    "command": {
+      "darwin": "python3 \"$CONNECTOR_DIR/server.py\" --version",
+      "linux": "python3 \"$CONNECTOR_DIR/server.py\" --version",
+      "win32": "py -3 \"%CONNECTOR_DIR%\\server.py\" --version"
+    },
+    "minVersion": "1.0.0"
+  },
+  "auth": {
+    "darwin": "python3 \"$CONNECTOR_DIR/server.py\" auth",
+    "linux": "python3 \"$CONNECTOR_DIR/server.py\" auth",
+    "win32": "py -3 \"%CONNECTOR_DIR%\\server.py\" auth"
+  },
+  "status": {
+    "darwin": "python3 \"$CONNECTOR_DIR/server.py\" status",
+    "linux": "python3 \"$CONNECTOR_DIR/server.py\" status",
+    "win32": "py -3 \"%CONNECTOR_DIR%\\server.py\" status"
+  },
+  "unAuth": {
+    "darwin": "python3 \"$CONNECTOR_DIR/server.py\" unAuth",
+    "linux": "python3 \"$CONNECTOR_DIR/server.py\" unAuth",
+    "win32": "py -3 \"%CONNECTOR_DIR%\\server.py\" unAuth"
+  },
+  "statusMatch": "^connected$",
+  "authWaitForExit": true
+}

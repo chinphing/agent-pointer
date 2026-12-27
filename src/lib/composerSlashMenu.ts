@@ -95,6 +95,55 @@ export function applySlashSelection(
   return { text: before + inserted + after, caret: before.length + inserted.length }
 }
 
+/** Stable identity of a trigger: `start:end:query`. */
+export function slashTriggerKey(trigger: SlashTrigger | null): string {
+  return trigger ? `${trigger.start}:${trigger.end}:${trigger.query}` : ''
+}
+
+/**
+ * Esc 压制状态：记住被 Esc 关闭的那个 `/...` 输入的 `/` 位置。
+ *
+ * 同一个 `/...` 输入继续打字（`/` 起点不变）时保持压制；输入被清空、出现空白、
+ * 光标离开该 token（trigger 消失）或失焦再聚焦后重置。
+ */
+export interface SlashSuppression {
+  /** 被压制的 trigger 的 `/` 下标。 */
+  start: number
+}
+
+/** Esc 关闭菜单：以当前 trigger 的 `/` 位置建立压制状态。 */
+export function suppressSlashTrigger(trigger: SlashTrigger): SlashSuppression {
+  return { start: trigger.start }
+}
+
+/** 失焦 / 清空 / 程序化改文案时解除压制。 */
+export function resetSlashSuppression(): null {
+  return null
+}
+
+/**
+ * 根据最新的 trigger 校正压制状态：
+ * - trigger 消失（清空输入 / 输入空白 / 光标离开该 token）→ 解除；
+ * - 同一个 `/` 起点（同一个 `/...` 输入继续打字或删字）→ 保持；
+ * - 新起 `/`（起点变化）→ 解除。
+ */
+export function reconcileSlashSuppression(
+  suppression: SlashSuppression | null,
+  trigger: SlashTrigger | null
+): SlashSuppression | null {
+  if (!trigger) return null
+  if (suppression && suppression.start === trigger.start) return suppression
+  return null
+}
+
+/** 当前 trigger 是否仍处于 Esc 压制状态（菜单应保持关闭）。 */
+export function isSlashMenuSuppressed(
+  suppression: SlashSuppression | null,
+  trigger: SlashTrigger | null
+): boolean {
+  return !!suppression && !!trigger && suppression.start === trigger.start
+}
+
 export function moveSlashMenuIndex(current: number, delta: number, count: number): number {
   if (count <= 0) return 0
   const base = current < 0 ? 0 : current

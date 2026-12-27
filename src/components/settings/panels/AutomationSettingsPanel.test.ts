@@ -8,6 +8,7 @@
 //
 // 这里挂载真实面板，只 mock IPC 层，断言实际发出的 create / update 请求体。
 import { createApp, nextTick } from 'vue'
+import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '../../../i18n'
 import type { CronJob } from '../../../types/automation'
@@ -20,6 +21,17 @@ const apiState = vi.hoisted(() => ({
   createCronJob: vi.fn(async (input: unknown) => input),
   updateCronJob: vi.fn(async (_id: string, input: unknown) => input),
   deleteCronJob: vi.fn(async () => true),
+  // 技能 / 专家目录（useSummonCatalogs 依赖）
+  listSkills: vi.fn(async () => [] as unknown[]),
+  listAvailableOrgSkills: vi.fn(async () => [] as unknown[]),
+  listPlugins: vi.fn(async () => [] as unknown[]),
+  listOrgPlugins: vi.fn(async () => [] as unknown[]),
+  refreshOrgCatalog: vi.fn(async () => {}),
+  installOrgPlugin: vi.fn(async () => null),
+  orgPluginAvatarPath: vi.fn(async () => null),
+  skillOrgAvatarPath: vi.fn(async () => null),
+  // 定时任务附件上传
+  saveChatAttachment: vi.fn(async (_payload: unknown) => 'cronjob-attachments/att-1'),
   getWebhookConfig: vi.fn(async () => ({
     sources: [],
     urlTemplate: '',
@@ -34,8 +46,9 @@ const apiState = vi.hoisted(() => ({
 
 vi.mock('../../../lib/api', () => apiState)
 
-// 桌面端：不加载 webhook 区块，避免拉取无关状态。
-vi.mock('../../../lib/runtime', () => ({ isTauriRuntime: () => true }))
+// 默认桌面端（不加载 webhook 区块）；附件上传用例可切换为 web 走 multipart。
+const runtimeState = vi.hoisted(() => ({ desktop: true }))
+vi.mock('../../../lib/runtime', () => ({ isTauriRuntime: () => runtimeState.desktop }))
 
 const chatState = vi.hoisted(() => ({
   currentId: 'conv-current',
@@ -76,20 +89,37 @@ function job(overrides: Partial<CronJob> = {}): CronJob {
 }
 
 async function settle() {
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 5; i += 1) {
     await Promise.resolve()
     await nextTick()
   }
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await nextTick()
 }
 
 function mountPanel(): HTMLElement {
   const host = document.createElement('div')
   document.body.append(host)
   const app = createApp(AutomationSettingsPanel)
+  app.use(createPinia())
   app.use(i18n)
   mountedApps.push(app)
   app.mount(host)
   return host
+}
+
+function promptOf(root: ParentNode): HTMLTextAreaElement {
+  const el = root.querySelector('[data-testid="cron-composer-prompt"]') as HTMLTextAreaElement
+  expect(el, '找不到定时任务提示词输入框').toBeTruthy()
+  return el
+}
+
+function modeButtonOf(root: ParentNode): HTMLButtonElement {
+  const el = root.querySelector(
+    'button[title="模式设置：快速、标准、高级"]'
+  ) as HTMLButtonElement
+  expect(el, '找不到档位按钮').toBeTruthy()
+  return el
 }
 
 /** 档位下拉（同时含「跟随默认」空值与 fast/standard/expert）。 */
@@ -115,7 +145,12 @@ function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: strin
 
 beforeEach(() => {
   i18n.global.locale.value = 'zh-CN'
+  runtimeState.desktop = true
   apiState.jobs = []
+  apiState.listSkills.mockResolvedValue([])
+  apiState.listPlugins.mockResolvedValue([])
+  apiState.saveChatAttachment.mockReset()
+  apiState.saveChatAttachment.mockResolvedValue('cronjob-attachments/att-1')
   chatState.currentId = 'conv-current'
   chatState.current = { id: 'conv-current', title: '当前会话', updatedAt: 100 }
   chatState.conversations = []
@@ -183,17 +218,31 @@ describe('AutomationSettingsPanel 定时任务档位', () => {
     await settle()
 
     const nameInput = host.querySelector('input.input-base') as HTMLInputElement
-    const promptInput = host.querySelector('textarea.input-base') as HTMLTextAreaElement
+    const promptInput = promptOf(host)
     setNativeValue(nameInput, '每小时巡检')
     setNativeValue(promptInput, '检查一次')
 
-    const formTiers = tierSelects(host)
-    const formTier = formTiers[formTiers.length - 1]
-    expect(formTier).toBeTruthy()
-    // 新任务默认「跟随默认」，不能悄悄套某个档位。
-    expect(formTier.value).toBe('')
-    formTier.value = 'standard'
-    formTier.dispatchEvent(new Event('change'))
+    // 新任务默认「跟随默认」：不点档位按钮时请求体不带档位（null）。
+    buttonByText(host, '创建').click()
+    await settle()
+    expect(apiState.createCronJob).toHaveBeenCalledTimes(1)
+    expect(
+      (apiState.createCronJob.mock.calls[0][0] as { performanceMode?: string | null })
+        .performanceMode
+    ).toBeNull()
+
+    apiState.createCronJob.mockClear()
+    buttonByText(host, '新建').click()
+    await settle()
+    setNativeValue(host.querySelector('input.input-base') as HTMLInputElement, '每小时巡检')
+    setNativeValue(promptOf(host), '检查一次')
+    modeButtonOf(host).click()
+    await settle()
+    const expertOption = [...host.querySelectorAll('button')].find(
+      b => (b.textContent ?? '').trim() === '高级'
+    ) as HTMLButtonElement
+    expect(expertOption).toBeTruthy()
+    expertOption.click()
     await settle()
 
     buttonByText(host, '创建').click()
@@ -203,7 +252,7 @@ describe('AutomationSettingsPanel 定时任务档位', () => {
     const payload = apiState.createCronJob.mock.calls[0][0] as {
       performanceMode?: string | null
     }
-    expect(payload.performanceMode).toBe('standard')
+    expect(payload.performanceMode).toBe('expert')
   })
 })
 
@@ -237,17 +286,19 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
     expect(editor.textContent).toContain('创建时间')
 
     const nameInput = editor.querySelector('input.input-base') as HTMLInputElement
-    const promptInput = editor.querySelector('textarea.input-base') as HTMLTextAreaElement
+    const promptInput = promptOf(editor)
     expect(nameInput.value).toBe('旧名称')
     expect(promptInput.value).toBe('旧提示词')
 
     setNativeValue(nameInput, '新名称')
     setNativeValue(promptInput, '新提示词')
-    const editTier = [...editor.querySelectorAll('select')].find(s =>
-      [...s.options].some(o => o.value === 'expert')
-    ) as HTMLSelectElement
-    editTier.value = 'expert'
-    editTier.dispatchEvent(new Event('change'))
+    modeButtonOf(editor).click()
+    await settle()
+    const expertOption = [...editor.querySelectorAll('button')].find(
+      b => (b.textContent ?? '').trim() === '高级'
+    ) as HTMLButtonElement
+    expect(expertOption).toBeTruthy()
+    expertOption.click()
     await settle()
 
     buttonByText(editor, '保存').click()
@@ -259,7 +310,10 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
       leadAgentId: 'agent-x',
       deliver: 'feishu',
       originConversationId: '',
-      performanceMode: 'expert'
+      performanceMode: 'expert',
+      expertId: '',
+      skillIds: [],
+      attachments: []
     })
   })
 
@@ -296,6 +350,9 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
       deliver: '',
       originConversationId: '',
       performanceMode: '',
+      expertId: '',
+      skillIds: [],
+      attachments: [],
       schedule: '0 30 10 * * *',
       cronExpr: '0 30 10 * * *'
     })
@@ -334,6 +391,40 @@ describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
     expect(payload).not.toHaveProperty('schedule')
     expect(payload).not.toHaveProperty('cronExpr')
   })
+
+  it('编辑时档位按钮能显示并改回「跟随默认」，保存为空串', async () => {
+    apiState.jobs = [job({ id: 'cron-default', performanceMode: 'fast' })]
+    const host = mountPanel()
+    await settle()
+
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    const modeButton = modeButtonOf(editor)
+    expect(modeButton.textContent).toContain('快速')
+
+    modeButton.click()
+    await settle()
+    const items = [...editor.querySelectorAll('.composer-dropdown-item')] as HTMLButtonElement[]
+    expect(items.map(el => (el.textContent ?? '').trim())).toEqual([
+      '跟随默认',
+      '快速',
+      '标准',
+      '高级'
+    ])
+    items[0].click()
+    await settle()
+    expect(modeButton.textContent).toContain('跟随默认')
+
+    buttonByText(editor, '保存').click()
+    await settle()
+
+    const payload = apiState.updateCronJob.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.performanceMode).toBe('')
+  })
 })
 
 describe('AutomationSettingsPanel origin 续跑', () => {
@@ -356,7 +447,7 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     await settle()
 
     const nameInput = host.querySelector('input.input-base') as HTMLInputElement
-    const promptInput = host.querySelector('textarea.input-base') as HTMLTextAreaElement
+    const promptInput = promptOf(host)
     setNativeValue(nameInput, '原会话任务')
     setNativeValue(promptInput, '继续上次的话题')
 
@@ -404,7 +495,7 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     await settle()
 
     const nameInput = host.querySelector('input.input-base') as HTMLInputElement
-    const promptInput = host.querySelector('textarea.input-base') as HTMLTextAreaElement
+    const promptInput = promptOf(host)
     setNativeValue(nameInput, '换会话任务')
     setNativeValue(promptInput, '在另一个会话继续')
 
@@ -440,7 +531,8 @@ describe('AutomationSettingsPanel origin 续跑', () => {
       { id: 'conv-new', title: '最新会话', updatedAt: 300 },
       { id: 'conv-alpha', title: 'Alpha 项目', updatedAt: 150 },
       { id: 'webhook:github:20261220', title: 'Webhook 会话', updatedAt: 400 },
-      { id: 'cron:isolated', title: '定时任务会话', updatedAt: 500 }
+      { id: 'cron:isolated', title: '定时任务会话', updatedAt: 500 },
+      { id: 'cronjob-cron-a1', title: '任务附件会话', updatedAt: 600 }
     ]
     const host = mountPanel()
     await settle()
@@ -551,5 +643,263 @@ describe('AutomationSettingsPanel origin 续跑', () => {
     viewBtn.click()
     await settle()
     expect(chatState.selectConversation).toHaveBeenCalledWith('conv-origin')
+  })
+})
+
+describe('AutomationSettingsPanel 任务级专家 / 技能 / 附件', () => {
+  it('创建时提交专家、技能与附件；斜杠菜单选技能后从提示词中移除 /query', async () => {
+    runtimeState.desktop = false
+    apiState.listSkills.mockResolvedValue([
+      { id: 'skill-a', name: 'skill-a', displayName: '技能甲', description: '甲', userInvocable: true }
+    ])
+    apiState.listPlugins.mockResolvedValue([
+      { pluginId: 'expert-x', name: '写作专家', isExpert: true, description: '', version: '1.0.0' }
+    ])
+    apiState.saveChatAttachment.mockResolvedValue('cronjob-cron-x/notes.txt')
+    const host = mountPanel()
+    await settle()
+    buttonByText(host, '新建').click()
+    await settle()
+    setNativeValue(host.querySelector('input.input-base') as HTMLInputElement, '专家任务')
+
+    // `/` 斜杠菜单：选中技能后提示词里的 `/query` 被移除，技能进入 skillIds
+    const prompt = promptOf(host)
+    prompt.value = '整理 /'
+    prompt.setSelectionRange(prompt.value.length, prompt.value.length)
+    prompt.dispatchEvent(new Event('input'))
+    await settle()
+    expect(host.querySelector('.composer-slash-menu')).toBeTruthy()
+    prompt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await settle()
+    expect(prompt.value).toBe('整理 ')
+    expect(host.textContent).toContain('技能甲')
+
+    // 加号菜单：只有技能 / 专家，没有连接器
+    ;(host.querySelector('[data-testid="cron-composer-add"]') as HTMLButtonElement).click()
+    await settle()
+    const addMenu = host.querySelector('[role="menu"]') as HTMLElement
+    expect(addMenu).toBeTruthy()
+    const addMenuTexts = [...addMenu.querySelectorAll('button')].map(b =>
+      (b.textContent ?? '').trim()
+    )
+    expect(addMenuTexts).not.toContain('连接器')
+    const expertTab = [...addMenu.querySelectorAll('button')].find(
+      b => (b.textContent ?? '').trim() === '专家'
+    ) as HTMLButtonElement
+    expect(expertTab).toBeTruthy()
+    expertTab.click()
+    await settle()
+    const expertEntry = [...addMenu.querySelectorAll('button')].find(
+      b => (b.textContent ?? '').trim() === '写作专家'
+    ) as HTMLButtonElement
+    expect(expertEntry).toBeTruthy()
+    expertEntry.click()
+    await settle()
+    expect(host.textContent).toContain('写作专家')
+
+    // 上传附件（web 走 File multipart）
+    const fileInput = host.querySelector(
+      '[data-testid="cron-composer-file-input"]'
+    ) as HTMLInputElement
+    Object.defineProperty(fileInput, 'files', {
+      value: [new File(['hello'], 'notes.txt', { type: 'text/plain' })],
+      configurable: true
+    })
+    fileInput.dispatchEvent(new Event('change'))
+    await settle()
+    expect(apiState.saveChatAttachment).toHaveBeenCalledTimes(1)
+    const uploadPayload = apiState.saveChatAttachment.mock.calls[0][0] as {
+      conversationId: string
+      attachmentId: string
+      fileName: string
+      file?: File
+    }
+    expect(uploadPayload.conversationId).toMatch(/^cronjob-cron-/)
+    expect(uploadPayload.fileName).toBe('notes.txt')
+    expect(uploadPayload.file).toBeTruthy()
+    expect(host.textContent).toContain('notes.txt')
+
+    buttonByText(host, '创建').click()
+    await settle()
+    expect(apiState.createCronJob).toHaveBeenCalledTimes(1)
+    const payload = apiState.createCronJob.mock.calls[0][0] as {
+      id: string
+      expertId?: string | null
+      skillIds?: string[]
+      attachments?: Array<Record<string, unknown>>
+    }
+    expect(payload.expertId).toBe('expert-x')
+    expect(payload.skillIds).toEqual(['skill-a'])
+    expect(payload.attachments).toEqual([
+      {
+        id: uploadPayload.attachmentId,
+        kind: 'document',
+        mimeType: 'text/plain',
+        fileName: 'notes.txt',
+        sizeBytes: 5,
+        storageRelPath: 'cronjob-cron-x/notes.txt'
+      }
+    ])
+    expect(uploadPayload.conversationId).toBe(`cronjob-${payload.id}`)
+  })
+
+  it('编辑时回填专家 / 技能 / 附件，并可清空后提交', async () => {
+    apiState.listPlugins.mockResolvedValue([
+      { pluginId: 'expert-x', name: '写作专家', isExpert: true, description: '', version: '1.0.0' }
+    ])
+    apiState.listSkills.mockResolvedValue([
+      { id: 'skill-a', name: 'skill-a', displayName: '技能甲', description: '甲' }
+    ])
+    apiState.jobs = [
+      job({
+        id: 'cron-rich',
+        label: '专家任务',
+        promptText: '写点东西',
+        expertId: 'expert-x',
+        skillIds: ['skill-a'],
+        attachments: [
+          {
+            id: 'att-1',
+            kind: 'image',
+            mimeType: 'image/png',
+            fileName: 'cover.png',
+            sizeBytes: 2048,
+            storageRelPath: 'cronjob-cron-rich/att-1/cover.png'
+          }
+        ]
+      })
+    ]
+    const host = mountPanel()
+    await settle()
+    // 列表摘要优先显示专家名
+    expect(host.textContent).toContain('写作专家')
+
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    const composer = editor.querySelector('[data-testid="cron-composer"]') as HTMLElement
+    expect(composer).toBeTruthy()
+    expect(composer.textContent).toContain('技能甲')
+    expect(composer.textContent).toContain('cover.png')
+    expect(composer.textContent).toContain('写作专家')
+
+    // 原样保存：带回填值
+    buttonByText(editor, '保存').click()
+    await settle()
+    expect(apiState.updateCronJob).toHaveBeenCalledWith('cron-rich', {
+      label: '专家任务',
+      promptText: '写点东西',
+      leadAgentId: 'general',
+      deliver: '',
+      originConversationId: '',
+      performanceMode: '',
+      expertId: 'expert-x',
+      skillIds: ['skill-a'],
+      attachments: [
+        {
+          id: 'att-1',
+          kind: 'image',
+          mimeType: 'image/png',
+          fileName: 'cover.png',
+          sizeBytes: 2048,
+          storageRelPath: 'cronjob-cron-rich/att-1/cover.png'
+        }
+      ]
+    })
+
+    // 再次打开并清空专家 / 技能 / 附件
+    apiState.updateCronJob.mockClear()
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+    const editor2 = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    const composer2 = editor2.querySelector('[data-testid="cron-composer"]') as HTMLElement
+
+    const skillRemove = [...composer2.querySelectorAll('button')].find(
+      b =>
+        b.getAttribute('aria-label') === i18n.global.t('chat.addMenuRemove') &&
+        !b.classList.contains('absolute')
+    ) as HTMLButtonElement
+    expect(skillRemove).toBeTruthy()
+    skillRemove.click()
+    await settle()
+
+    const attachmentRemove = composer2.querySelector(
+      'button[aria-label="移除附件"]'
+    ) as HTMLButtonElement
+    expect(attachmentRemove).toBeTruthy()
+    attachmentRemove.click()
+    await settle()
+
+    const clearExpert = composer2.querySelector('button.absolute.right-1') as HTMLButtonElement
+    expect(clearExpert).toBeTruthy()
+    clearExpert.click()
+    await settle()
+
+    buttonByText(editor2, '保存').click()
+    await settle()
+    expect(apiState.updateCronJob).toHaveBeenCalledTimes(1)
+    const cleared = apiState.updateCronJob.mock.calls[0][1] as Record<string, unknown>
+    expect(cleared.expertId).toBe('')
+    expect(cleared.skillIds).toEqual([])
+    expect(cleared.attachments).toEqual([])
+  })
+
+  it('附件上传中或上传失败时阻止提交并提示', async () => {
+    runtimeState.desktop = false
+    apiState.saveChatAttachment.mockImplementationOnce(() => new Promise(() => {}))
+    const host = mountPanel()
+    await settle()
+    buttonByText(host, '新建').click()
+    await settle()
+    setNativeValue(host.querySelector('input.input-base') as HTMLInputElement, '带附件任务')
+    setNativeValue(promptOf(host), '整理附件')
+
+    const fileInput = host.querySelector(
+      '[data-testid="cron-composer-file-input"]'
+    ) as HTMLInputElement
+    Object.defineProperty(fileInput, 'files', {
+      value: [new File(['x'], 'pending.txt', { type: 'text/plain' })],
+      configurable: true
+    })
+    fileInput.dispatchEvent(new Event('change'))
+    await settle()
+
+    buttonByText(host, '创建').click()
+    await settle()
+    expect(apiState.createCronJob).not.toHaveBeenCalled()
+    expect(host.textContent).toContain(i18n.global.t('settings.automation.attachmentsNotReady'))
+
+    // 上传失败（不可重试的错误）同样阻止提交
+    apiState.saveChatAttachment.mockRejectedValueOnce(new Error('unsupported attachment'))
+    Object.defineProperty(fileInput, 'files', {
+      value: [new File(['y'], 'bad.txt', { type: 'text/plain' })],
+      configurable: true
+    })
+    fileInput.dispatchEvent(new Event('change'))
+    await settle()
+    buttonByText(host, '创建').click()
+    await settle()
+    expect(apiState.createCronJob).not.toHaveBeenCalled()
+    expect(host.textContent).toContain(i18n.global.t('settings.automation.attachmentsNotReady'))
+  })
+
+  it('专家目录未加载或查不到专家时列表摘要回退到 agent 名', async () => {
+    apiState.jobs = [
+      job({ id: 'cron-fallback', label: '普通任务', leadAgentId: 'general', expertId: 'missing-expert' })
+    ]
+    const host = mountPanel()
+    await settle()
+    const labelSpan = [...host.querySelectorAll('span')].find(
+      s => (s.textContent ?? '').trim() === '普通任务'
+    ) as HTMLElement
+    expect(labelSpan).toBeTruthy()
+    const titleRow = labelSpan.parentElement as HTMLElement
+    expect(titleRow.textContent).toContain('普通任务')
+    expect(titleRow.textContent).toContain('通用助手')
+    expect(titleRow.textContent).not.toContain('missing-expert')
   })
 })

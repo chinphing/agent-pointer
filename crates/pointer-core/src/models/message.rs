@@ -227,6 +227,9 @@ pub struct MessageUiBindings {
     /// Host-generated row kind (e.g. `idle_job_push`). Not model-facing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_kind: Option<String>,
+    /// 用户发送时引用的技能 id（仅 UI 展示，不回灌模型上下文）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_ids: Vec<String>,
 }
 
 impl MessageUiBindings {
@@ -235,6 +238,7 @@ impl MessageUiBindings {
             task_board_anchor: None,
             bubble_text: Some(bubble_text.into()),
             host_kind: Some("idle_job_push".into()),
+            skill_ids: Vec::new(),
         }
     }
 }

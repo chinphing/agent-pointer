@@ -76,6 +76,30 @@ impl SkillRegistryStore {
         }
         self.conversation_overlays.write().remove(cid);
     }
+
+    /// Snapshot the overlay currently installed for `conversation_id`
+    /// (`None` = no overlay). Paired with [`Self::restore_conversation_overlay`]
+    /// to undo a one-turn summons override.
+    pub fn conversation_overlay(&self, conversation_id: &str) -> Option<Arc<SkillRegistry>> {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return None;
+        }
+        self.conversation_overlays.read().get(cid).cloned()
+    }
+
+    /// Restore a snapshot taken by [`Self::conversation_overlay`]:
+    /// `Some(registry)` reinstalls it, `None` clears the overlay.
+    pub fn restore_conversation_overlay(
+        &self,
+        conversation_id: &str,
+        overlay: Option<Arc<SkillRegistry>>,
+    ) {
+        match overlay {
+            Some(registry) => self.set_conversation_overlay(conversation_id, registry),
+            None => self.clear_conversation_overlay(conversation_id),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -185,5 +209,39 @@ mod tests {
         let reg = store.for_conversation("alice", "conv-1");
         assert!(reg.get("expert-skill").is_none());
         assert!(reg.get("base-skill").is_some());
+    }
+
+    #[test]
+    fn overlay_snapshot_and_restore_roundtrip() {
+        let store = SkillRegistryStore::new();
+        let base = store.for_user("alice");
+        base.register(sample("base-skill", "/host/alice/base"));
+        let overlay = Arc::new(base.fork());
+        overlay.register(sample("expert-skill", "/host/alice/expert"));
+        store.set_conversation_overlay("conv-1", overlay.clone());
+
+        // Snapshot the existing overlay, replace it, then restore.
+        let snapshot = store.conversation_overlay("conv-1");
+        assert!(snapshot.is_some());
+        store.clear_conversation_overlay("conv-1");
+        assert!(store
+            .for_conversation("alice", "conv-1")
+            .get("expert-skill")
+            .is_none());
+        store.restore_conversation_overlay("conv-1", snapshot);
+        let restored = store.for_conversation("alice", "conv-1");
+        assert!(Arc::ptr_eq(&restored, &overlay));
+        assert!(restored.get("expert-skill").is_some());
+
+        // Snapshot of a conversation with no overlay restores to "no overlay".
+        assert!(store.conversation_overlay("conv-2").is_none());
+        let temp = Arc::new(base.fork());
+        store.set_conversation_overlay("conv-2", temp);
+        store.restore_conversation_overlay("conv-2", None);
+        assert!(store.conversation_overlay("conv-2").is_none());
+        assert!(Arc::ptr_eq(
+            &store.for_conversation("alice", "conv-2"),
+            &base
+        ));
     }
 }

@@ -48,6 +48,8 @@ export interface PluginView {
   defaultInitPrompt?: PluginTag | null
   /** 专家自带技能摘要（只读，按名称排序；不进入常规技能列表）。 */
   skills?: PluginSkill[]
+  /** 专家分类 id（manifest `metadata.categoryId`，原文值）。 */
+  categoryId?: string | null
 }
 
 /** 插件作用域。`server` = 运维投放在 `{app_data}/server-plugins`，只读。 */
@@ -92,9 +94,26 @@ export interface OrgPluginView {
   slug: string
   name: string
   pluginId?: string
+  description?: string
   version: string
   sizeBytes: number
   /** `optional` = 需按需安装；`default_on` = 已自动下发 */
   activation: string
   installed: boolean
+  /** 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。 */
+  avatarUrl?: string
+  /** 控制面目录随附的详情预览（标签 / 示例问题 / 自带技能）；旧目录缓存可能没有。 */
+  preview?: OrgPluginPreview | null
+}
+
+/** 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不落盘安装）。 */
+export interface OrgPluginPreview {
+  description: string
+  tags: PluginTag[]
+  quickPrompts: PluginTag[]
+  defaultInitPrompt?: PluginTag | null
+  skills: PluginSkill[]
+  isExpert: boolean
+  /** 专家分类 id（manifest `metadata.categoryId`）。 */
+  categoryId?: string | null
 }

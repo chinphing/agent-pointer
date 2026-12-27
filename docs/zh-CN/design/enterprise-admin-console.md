@@ -288,6 +288,10 @@ key_fingerprint    = sha256(api_key) 的前 8 位十六进制
     "audio": { "providerId": "qwen", "model": "qwen3-asr-flash" },
     "video": { "providerId": "qwen", "model": "qwen3.7-flash" }
   },
+  "mediaGeneration": {
+    "image": { "providerId": "doubao", "model": "doubao-seedream-5-0-lite-260128" },
+    "video": { "providerId": "doubao", "model": "doubao-seedance-2-0-fast-260128" }
+  },
   "computerPipelineLlm": {
     "locate": {}, "locateVerify": {}, "verify": {},
     "byTier": { "fast": { "locate": {}, "locateVerify": {}, "verify": {} } }
@@ -296,8 +300,8 @@ key_fingerprint    = sha256(api_key) 的前 8 位十六进制
 }
 ```
 
-媒体理解是**单模型**（`mediaUnderstanding`：类型 → 一个模型），没有档位层——
-它没有「每轮可切换」的入口，三档只会变成三个永远不用的槽位。
+媒体理解（`mediaUnderstanding`）和媒体生成（`mediaGeneration`：图片/视频各一个模型）都是**单模型**，没有档位层——
+它们没有「每轮可切换」的入口，三档只会变成永远不用的槽位。两者都放在管理端「档位映射」的「媒体」分组里。
 
 **合并语义是「补齐」，不是「强制」**：客户端只填缺失项，用户已显式配置的档位保持不变
 （`apply_platform_tier_defaults` 里的 `contains_key` 与 `trim().is_empty()` 判断）。

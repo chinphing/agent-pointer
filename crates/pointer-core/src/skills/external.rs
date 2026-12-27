@@ -21,6 +21,14 @@ const ORG_SKILLS_CACHE_DIR: &str = "org-skills";
 #[derive(Debug, Deserialize)]
 struct SkillManifest {
     name: String,
+    /// 技能稳定 id（slug）。只认 `slug`，不做别名；缺省时 `SkillDef.id` 取安装
+    /// 目录名，最后才退回 `name`。展示名与 id 分开（见 `display_name`）。
+    #[serde(default)]
+    slug: String,
+    /// 平台技能包可选的中文展示名，只认 `display_name`；`displayName` / `display-name`
+    /// 等写法按未知字段忽略（展示名与 id 分开）。
+    #[serde(default, rename = "display_name")]
+    display_name: String,
     description: String,
     #[serde(default)]
     license: Option<String>,
@@ -37,6 +45,12 @@ struct SkillManifest {
     /// Top-level `tags` (Agent Zero / Claude); also accepts `metadata.tags`.
     #[serde(default)]
     tags: Vec<String>,
+    /// 技能分类：顶层 `category`（单值）与 `categories`（字符串或数组）。
+    /// 值保持原文（如 `productivity`、`工具>信息查询`），规范化交给前端。
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
+    category: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
+    categories: Vec<String>,
     /// `disable-model-invocation` / `disable_model_invocation`（默认 false）。
     #[serde(
         default,
@@ -118,6 +132,71 @@ fn extract_primary_env(manifest: &SkillManifest) -> Option<String> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
+}
+
+/// `category` / `categories`：YAML 里可能是字符串（单值）也可能是字符串数组。
+fn deserialize_string_or_seq<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(match value {
+        serde_yaml::Value::String(s) => vec![s],
+        serde_yaml::Value::Sequence(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_yaml::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// 技能分类：顶层 `category` / `categories` + `metadata.category` / `metadata.categories`，
+/// 去空、去重（保序）。值保持原文，规范化交给前端。
+fn extract_categories(manifest: &SkillManifest) -> Vec<String> {
+    fn push(out: &mut Vec<String>, raw: &str) {
+        let value = raw.trim();
+        if !value.is_empty() && !out.iter().any(|existing| existing == value) {
+            out.push(value.to_string());
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for item in manifest.category.iter().chain(manifest.categories.iter()) {
+        push(&mut out, item);
+    }
+    for key in ["category", "categories"] {
+        let Some(meta) = manifest.metadata.get(key) else {
+            continue;
+        };
+        match meta {
+            // metadata 来自 YAML，字符串既可能是单个分类，也可能是 JSON 数组字符串。
+            serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+                Ok(serde_json::Value::Array(items)) => {
+                    for item in &items {
+                        if let Some(text) = item.as_str() {
+                            push(&mut out, text);
+                        }
+                    }
+                }
+                _ => push(&mut out, s),
+            },
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        push(&mut out, text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Pointer home (`~/.pointer`), shared across app installs.
@@ -658,9 +737,17 @@ pub fn load_external_skills_from(
             if !path_is_dir(env, &path) || is_ignored_skill_dir(path.file_name()) {
                 continue;
             }
-            if let Ok(skill) = load_skill_from_dir(env, &path) {
-                if seen.insert(skill.id.clone()) {
-                    out.push(skill);
+            match load_skill_from_dir(env, &path) {
+                Ok(skill) => {
+                    if seen.insert(skill.id.clone()) {
+                        out.push(skill);
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "external skill load failed: {} ({err:#})",
+                        path.display()
+                    );
                 }
             }
         }
@@ -1129,6 +1216,37 @@ pub fn load_skill_from_dir(env: &dyn crate::env::Environment, dir: &Path) -> Res
     manifest_to_skill(env, manifest, dir)
 }
 
+/// 技能包内头像文件：`avatars/` 下按文件名排序的第一张图片；没有则回退
+/// `assets/avatar.png`（与插件包 `plugin_avatar_path` 同规则，走 Environment 以适配沙箱）。
+pub fn skill_avatar_path(env: &dyn crate::env::Environment, dir: &Path) -> Option<PathBuf> {
+    let is_image = |name: &str| {
+        Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "svg"
+                )
+            })
+            .unwrap_or(false)
+    };
+    let avatars = dir.join("avatars");
+    if let Ok(entries) = env.list_dir(&avatars) {
+        let mut files: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && is_image(&e.name))
+            .map(|e| e.name)
+            .collect();
+        files.sort();
+        if let Some(name) = files.into_iter().next() {
+            return Some(avatars.join(name));
+        }
+    }
+    let fallback = dir.join("assets").join("avatar.png");
+    env.exists(&fallback).then_some(fallback)
+}
+
 fn manifest_to_skill(
     env: &dyn crate::env::Environment,
     manifest: SkillManifest,
@@ -1136,7 +1254,7 @@ fn manifest_to_skill(
 ) -> Result<SkillDef> {
     validate_manifest(&manifest)?;
 
-    let id = manifest.name.clone();
+    let id = skill_id_for_manifest(&manifest, dir);
     let provenance = super::provenance::resolve_provenance_for_path(&id, dir);
     let mutable = super::provenance::is_mutable(env, &id, dir);
     // standalone 没有控制面策略文件：`skills/org` 里的企业技能一律默认启用，
@@ -1150,11 +1268,14 @@ fn manifest_to_skill(
     let primary_env = extract_primary_env(&manifest);
     let disable_model_invocation = manifest.disable_model_invocation;
     let user_invocable = manifest.user_invocable;
+    let categories = extract_categories(&manifest);
     Ok(SkillDef {
         id,
         name: manifest.name,
+        display_name: manifest.display_name.trim().to_string(),
         description: manifest.description.clone(),
         tags: merge_tags(&manifest.tags, &manifest.metadata),
+        categories,
         // Catalog metadata only: body and resource paths load on demand via skill_read.
         system_prompt: String::new(),
         tool_names: manifest.allowed_tools,
@@ -1171,6 +1292,7 @@ fn manifest_to_skill(
         user_invocable,
         requires_env,
         primary_env,
+        avatar: skill_avatar_path(env, dir).map(|p| p.to_string_lossy().into_owned()),
     })
 }
 
@@ -1242,6 +1364,18 @@ fn extract_skill_dir<R: Read + std::io::Seek>(
     Ok(())
 }
 
+/// 从 SKILL.md 原文提取插件详情预览所需的 `(id, name, description)`。
+///
+/// 与 `load_skill_from_dir` 的口径一致：`id` / `name` 都取 frontmatter 的 `name`。
+pub(crate) fn skill_summary_from_md(raw: &str) -> Result<(String, String, String)> {
+    let manifest = parse_skill_md(raw)?;
+    let name = manifest.name.trim().to_string();
+    if name.is_empty() {
+        return Err(anyhow!("SKILL.md frontmatter 缺少 name"));
+    }
+    Ok((name.clone(), name, manifest.description.trim().to_string()))
+}
+
 fn parse_skill_md(raw: &str) -> Result<SkillManifest> {
     let text = raw.trim_start_matches('\u{feff}');
     let mut lines = text.lines();
@@ -1296,8 +1430,31 @@ where
     }
 }
 
+/// 技能稳定 id：包内 `slug` 优先，其次安装目录名，最后才退回 `name`。
+///
+/// 平台技能包按资源 slug 建目录（控制面也按 slug 当键），这样 `SkillDef.id`
+/// 与目录名、启用键一致；只有既无 `slug` 又拿不到目录名时才退回 `name`。
+fn skill_id_for_manifest(manifest: &SkillManifest, dir: &Path) -> String {
+    let slug = manifest.slug.trim();
+    if !slug.is_empty() {
+        return slug.to_string();
+    }
+    let dir_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match dir_name {
+        Some(dir_name) => dir_name.to_string(),
+        None => manifest.name.trim().to_string(),
+    }
+}
+
 fn validate_manifest(manifest: &SkillManifest) -> Result<()> {
-    validate_skill_id(&manifest.name)?;
+    validate_skill_id(&manifest.name, "name")?;
+    if !manifest.slug.trim().is_empty() {
+        validate_skill_id(&manifest.slug, "slug")?;
+    }
     if manifest.description.trim().is_empty() {
         return Err(anyhow!("description 不能为空"));
     }
@@ -1353,16 +1510,16 @@ fn merge_tags(top_level: &[String], metadata: &serde_json::Value) -> Vec<String>
     out
 }
 
-fn validate_skill_id(id: &str) -> Result<()> {
+fn validate_skill_id(id: &str, field: &str) -> Result<()> {
     let id = id.trim();
     if id.is_empty() {
-        return Err(anyhow!("name 不能为空"));
+        return Err(anyhow!("{field} 不能为空"));
     }
     if id.chars().count() > 128 {
-        return Err(anyhow!("name 不能超过 128 个字符"));
+        return Err(anyhow!("{field} 不能超过 128 个字符"));
     }
     if id.contains('/') || id.contains('\\') {
-        return Err(anyhow!("name 不能包含路径分隔符"));
+        return Err(anyhow!("{field} 不能包含路径分隔符"));
     }
     Ok(())
 }
@@ -1491,6 +1648,69 @@ mod tests {
         );
         assert_eq!(extract_requires_env(&m), vec!["META_TOKEN"]);
         assert_eq!(extract_primary_env(&m).as_deref(), Some("META_TOKEN"));
+    }
+
+    // ── 分类：顶层 category / categories + metadata 兜底 ──
+
+    #[test]
+    fn manifest_parses_category_and_categories() {
+        // `category` 单值（字符串）
+        let single = parse("---\nname: s\ndescription: d\ncategory: productivity\n---\nbody");
+        assert_eq!(extract_categories(&single), vec!["productivity"]);
+
+        // `categories` 数组，值保持原文（中文层级 / 英文 id）
+        let list = parse(
+            "---\nname: s\ndescription: d\ncategories:\n  - 工具>信息查询\n  - investment-finance\n---\nbody",
+        );
+        assert_eq!(
+            extract_categories(&list),
+            vec!["工具>信息查询", "investment-finance"]
+        );
+
+        // `categories` 写成单字符串也收
+        let scalar = parse("---\nname: s\ndescription: d\ncategories: productivity\n---\nbody");
+        assert_eq!(extract_categories(&scalar), vec!["productivity"]);
+
+        // metadata 兜底 + 合并去重
+        let meta = parse(
+            "---\nname: s\ndescription: d\ncategory: productivity\nmetadata:\n  categories: [productivity, 效率]\n---\nbody",
+        );
+        assert_eq!(extract_categories(&meta), vec!["productivity", "效率"]);
+
+        // 缺省为空
+        let plain = parse("---\nname: s\ndescription: d\n---\nbody");
+        assert!(extract_categories(&plain).is_empty());
+    }
+
+    #[test]
+    fn load_skill_from_dir_writes_categories_to_skill_def() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join("categorized");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: categorized\ndescription: d\ncategories:\n  - 工具>信息查询\n---\nbody\n",
+        )
+        .unwrap();
+        let skill =
+            load_skill_from_dir(crate::env::process_io().as_ref(), &skill_dir).expect("load skill");
+        assert_eq!(skill.categories, vec!["工具>信息查询"]);
+        let json = serde_json::to_string(&skill).unwrap();
+        assert!(json.contains("\"categories\":[\"工具>信息查询\"]"), "{json}");
+
+        // 没有分类时不下发该字段（旧 JSON 形状不变）。
+        let plain_dir = tmp.path().join("plain");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(
+            plain_dir.join("SKILL.md"),
+            "---\nname: plain\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+        let plain = load_skill_from_dir(crate::env::process_io().as_ref(), &plain_dir)
+            .expect("load plain skill");
+        assert!(plain.categories.is_empty());
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("categories"), "{plain_json}");
     }
 
     // ── `>` folded block scalar ──
@@ -1665,6 +1885,102 @@ mod tests {
         assert!(load_external_skills_from(crate::env::process_io().as_ref(), &[tmp.path().join("nope")])
             .unwrap()
             .is_empty());
+    }
+
+    /// 平台技能包同时写了 `displayName` 和 `display_name` 时不能再把整个包丢掉：
+    /// `displayName` 只是未知字段，展示名只认 `display_name`；id 取目录名（= slug）。
+    #[test]
+    fn load_external_skills_ignores_display_name_camel_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("dev-expert");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: dev-expert\ndescription: 编程专家\ndisplayName: dev-expert\ndisplay_name: 编程专家\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        let skill = loaded
+            .iter()
+            .find(|s| s.id == "dev-expert")
+            .expect("dev-expert must load even when displayName is also present");
+        assert_eq!(skill.name, "dev-expert");
+        assert_eq!(skill.display_name, "编程专家");
+    }
+
+    /// 只有 `displayName`（没有 `display_name`）时包仍能加载，展示名为空。
+    #[test]
+    fn load_external_skills_with_only_camel_case_display_name_loads_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("camel-only");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: camel-only\ndescription: d\ndisplayName: camel-only\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        assert_eq!(loaded.len(), 1, "loaded: {loaded:?}");
+        assert_eq!(loaded[0].id, "camel-only");
+        assert_eq!(loaded[0].display_name, "");
+    }
+
+    /// 包内写了 `slug` 时 id 取 `slug`（优先于目录名与 `name`）。
+    #[test]
+    fn manifest_slug_wins_as_skill_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("install-dir-name");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: 显示名称\nslug: dev-expert\ndescription: 编程专家\ndisplay_name: 编程专家\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "dev-expert", "id 取 manifest.slug");
+        assert_eq!(loaded[0].name, "显示名称", "name 仍是 manifest.name");
+        assert_eq!(loaded[0].display_name, "编程专家");
+    }
+
+    /// 没有 `slug` 时 id 取安装目录名（目录名与 `name` 不同也不影响）。
+    #[test]
+    fn install_dir_name_is_skill_id_when_slug_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join("org-skills");
+        let skill_dir = skills_root.join("beike-assistant");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: 贝壳找房智能助手\ndescription: 贝壳找房\n---\nbody\n",
+        )
+        .unwrap();
+
+        let loaded =
+            load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root))
+                .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "beike-assistant", "id 取安装目录名");
+        assert_eq!(loaded[0].name, "贝壳找房智能助手");
+    }
+
+    /// `slug` 含路径分隔符时整包拒收（id 会当目录名用）。
+    #[test]
+    fn manifest_slug_rejects_path_separator() {
+        let m = parse_skill_md("---\nname: my-skill\nslug: ../escape\ndescription: d\n---\nbody").unwrap();
+        assert!(validate_manifest(&m).is_err());
     }
 
     #[test]

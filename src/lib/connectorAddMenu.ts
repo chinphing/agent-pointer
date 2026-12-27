@@ -6,7 +6,7 @@
  * and maps a click to disable / enable / open-settings-for-auth.
  */
 
-import type { ConnectorView } from '../types/connector'
+import type { ConnectorMarketItem, ConnectorView } from '../types/connector'
 import type { SummonItem } from './summonCatalog'
 
 type ConnectorAuthShape = Pick<ConnectorView, 'authMode' | 'kind'>
@@ -46,6 +46,37 @@ export function connectorToggleAction(
   if (c.enabled) return 'disable'
   if (connectorNeedsAuth(c)) return 'authorize'
   return 'enable'
+}
+
+/** 市场目录里的未安装连接器（kind='market'，仅用于加号菜单展示）。 */
+export function isMarketOnlyConnector(c: Pick<ConnectorView, 'kind'>): boolean {
+  return c.kind === 'market'
+}
+
+/**
+ * 合并本地已安装连接器与市场未安装连接器：本地优先，
+ * 市场目录里已安装或与本地同 id 的条目不再重复出现。
+ */
+export function mergeConnectorsWithMarket(
+  local: readonly ConnectorView[],
+  market: readonly ConnectorMarketItem[] | null | undefined
+): ConnectorView[] {
+  const localIds = new Set(local.map(c => c.connectorId))
+  const marketOnly = (market ?? [])
+    .filter(item => !item.installed && !localIds.has(item.slug))
+    .map<ConnectorView>(item => ({
+      connectorId: item.slug,
+      name: item.name || item.slug,
+      description: item.description,
+      kind: 'market',
+      authMode: '',
+      enabled: false,
+      status: 'disabled',
+      skills: [],
+      tools: [],
+      avatar: null
+    }))
+  return [...local, ...marketOnly]
 }
 
 export interface ConnectorAddMenuEntry extends SummonItem {

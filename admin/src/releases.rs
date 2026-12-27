@@ -444,7 +444,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn public_base(state: &Shared, headers: &HeaderMap) -> String {
+pub(crate) fn public_base(state: &Shared, headers: &HeaderMap) -> String {
     if let Some(base) = state.config.public_base.as_deref() {
         if !base.trim().is_empty() {
             return base.trim_end_matches('/').to_string();

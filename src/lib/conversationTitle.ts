@@ -1,7 +1,8 @@
 import { t } from '../i18n'
 import { imConversationTitle, isImConversation } from './channel-labels'
+import { splitSkillInjections } from './messageNormalizer'
 import { isRealUserTaskMessage } from './threadLayoutGlue'
-import type { Conversation } from '../types/chat'
+import type { ChatMessage, Conversation } from '../types/chat'
 
 /** Legacy / locale variants of the empty-conversation sidebar title. */
 const DEFAULT_TITLE_ALIASES = new Set(['新会话', 'New chat'])
@@ -24,15 +25,26 @@ export function isDefaultConversationTitle(title: string | null | undefined): bo
   return v === t('chat.newConversation')
 }
 
+/** 用户消息的标题文本：优先气泡展示原文，否则剥掉末尾 `<skill>` 注入块。 */
+function userTitleText(message: ChatMessage): string {
+  const bubble = message.uiBindings?.bubbleText
+  if (bubble !== undefined) return bubble.trim()
+  return splitSkillInjections(message.content).userText.trim()
+}
+
 /** Sidebar title from first user message when still on the default placeholder. */
 export function deriveConversationTitle(conv: Conversation): string | null {
   if (!isDefaultConversationTitle(conv.title)) return null
-  const firstUser = conv.messages.find(m => isRealUserTaskMessage(m) && m.content.trim())
+  const firstUser = conv.messages.find(
+    m => isRealUserTaskMessage(m) && (userTitleText(m) || m.content.trim())
+  )
   if (isImConversation(conv.id)) {
-    return imConversationTitle(conv.id, { firstUserText: firstUser?.content })
+    return imConversationTitle(conv.id, {
+      firstUserText: firstUser ? userTitleText(firstUser) || firstUser.content : undefined
+    })
   }
   if (firstUser) {
-    const trimmed = firstUser.content.trim()
+    const trimmed = userTitleText(firstUser)
     return trimmed.slice(0, 24) || defaultConversationTitle()
   }
   return null

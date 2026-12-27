@@ -169,6 +169,19 @@ impl ConnectorCredentialsStore {
         let Some(blob_b64) = file.entries.get(connector_id) else {
             return Ok(None);
         };
+        self.decrypt_entry(blob_b64).map(Some)
+    }
+
+    /// 一次性读取凭据文件条目；批量视图（如连接器列表）在循环外取快照，
+    /// 避免每个连接器都重读 `.credentials.v3.json`。
+    pub fn snapshot(&self) -> ConnectorCredentialsSnapshot {
+        ConnectorCredentialsSnapshot {
+            store: self.clone(),
+            entries: self.load_file().entries,
+        }
+    }
+
+    fn decrypt_entry(&self, blob_b64: &str) -> Result<serde_json::Value> {
         let blob = decode_b64(blob_b64).context("解码连接器凭据失败")?;
         if blob.len() <= NONCE_LEN {
             return Err(anyhow!("连接器凭据密文长度非法"));
@@ -182,7 +195,7 @@ impl ConnectorCredentialsStore {
             .map_err(|_| anyhow!("解密连接器凭据失败（密钥不匹配或密文损坏）"))?;
         let value: serde_json::Value =
             serde_json::from_slice(&plain).context("解析连接器凭据 JSON 失败")?;
-        Ok(Some(value))
+        Ok(value)
     }
 
     /// 加密写入某连接器的 JSON 凭据。
@@ -218,6 +231,23 @@ impl ConnectorCredentialsStore {
             self.save_file(&file)?;
         }
         Ok(removed)
+    }
+}
+
+/// 凭据文件的一次性快照：条目表已读入内存，按 id 解密时不再重读磁盘。
+#[derive(Clone)]
+pub struct ConnectorCredentialsSnapshot {
+    store: ConnectorCredentialsStore,
+    entries: BTreeMap<String, String>,
+}
+
+impl ConnectorCredentialsSnapshot {
+    /// 读取某连接器的 JSON 凭据（不存在返回 `None`）。
+    pub fn load(&self, connector_id: &str) -> Result<Option<serde_json::Value>> {
+        let Some(blob_b64) = self.entries.get(connector_id) else {
+            return Ok(None);
+        };
+        self.store.decrypt_entry(blob_b64).map(Some)
     }
 }
 

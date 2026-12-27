@@ -276,8 +276,13 @@ fn copy_source_to_attachments(source: &Path) -> Option<(String, u64)> {
             .to_string();
         (bytes, name)
     };
-    match crate::media::store::save_attachment_bytes_in(env, conversation_id, "", &bytes, &file_name)
-    {
+    match crate::media::store::save_attachment_bytes_in_with_source(
+        env,
+        conversation_id,
+        &bytes,
+        &file_name,
+        "reply",
+    ) {
         Ok(rel) => {
             log::info!(
                 "reply attachment: copied source {} -> {rel}",
@@ -732,6 +737,7 @@ mod tests {
     /// 附件必须把字节复制进用户卷附件目录，拿到 `data:attachments/...`。
     #[tokio::test]
     async fn container_output_outside_user_volume_is_copied_into_attachments() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let home_host = tmp.path().join("users/u/home");
         // 数据根已收敛到 home 下的 `.pointer`；容器只挂 home 一个卷。
@@ -772,10 +778,13 @@ mod tests {
                 .storage_rel_path
                 .clone()
                 .expect("outside-volume container output must get a storage rel path");
+            let short_id = crate::media::store::short_attachment_id_from_sandbox_rel(&rel)
+                .expect("短 id");
             assert!(
-                rel.starts_with("data:attachments/conv-outside/"),
+                rel.starts_with(&format!("data:attachments/{}/", &short_id[..4])),
                 "unexpected storage rel: {rel}"
             );
+            assert!(rel.ends_with("_pic.png"), "unexpected storage rel: {rel}");
             let copied = crate::env::current_session()
                 .expect("session")
                 .environment()
@@ -860,6 +869,7 @@ mod tests {
     /// 拿到 `data:attachments/<conv>/...`，Web 端才能下载/预览。
     #[tokio::test]
     async fn local_output_outside_home_is_copied_into_attachments() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let home_host = tmp.path().join("home");
         let data_host = tmp.path().join("appdata");
@@ -886,8 +896,14 @@ mod tests {
                 .storage_rel_path
                 .clone()
                 .expect("outside-home file must get a storage rel path");
+            let short_id = crate::media::store::short_attachment_id_from_sandbox_rel(&rel)
+                .expect("短 id");
             assert!(
-                rel.starts_with("data:attachments/conv-local-outside/"),
+                rel.starts_with(&format!("data:attachments/{}/", &short_id[..4])),
+                "unexpected storage rel: {rel}"
+            );
+            assert!(
+                rel.ends_with("_report.txt"),
                 "unexpected storage rel: {rel}"
             );
             assert_eq!(atts[0].size_bytes, 5);
@@ -1005,6 +1021,7 @@ mod tests {
     /// （PATH_NOT_MAPPED），复制链路经 `read_export_source` 仍能读出并复制进附件目录。
     #[tokio::test]
     async fn container_unmapped_source_is_copied_into_attachments() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let home_host = tmp.path().join("users/u/home");
         let data_host = home_host.join(".pointer");
@@ -1045,10 +1062,13 @@ mod tests {
                 .storage_rel_path
                 .clone()
                 .expect("unmapped container output must get a storage rel path");
+            let short_id = crate::media::store::short_attachment_id_from_sandbox_rel(&rel)
+                .expect("短 id");
             assert!(
-                rel.starts_with("data:attachments/conv-unmapped/"),
+                rel.starts_with(&format!("data:attachments/{}/", &short_id[..4])),
                 "unexpected storage rel: {rel}"
             );
+            assert!(rel.ends_with("_chart.png"), "unexpected storage rel: {rel}");
             assert_eq!(atts[0].size_bytes, 11);
             assert_eq!(atts[0].file_name, "chart.png");
             assert_eq!(atts[0].kind, "image");

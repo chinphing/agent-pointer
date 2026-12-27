@@ -58,4 +58,17 @@ describe('媒体理解的设置界面', () => {
     expect(sceneModal).not.toContain('webSearchHint')
     expect(sceneModal).not.toContain('preferredWebSearchTier')
   })
+
+  it('图片/视频生成模型配置在智能体的媒体设置弹窗里，不再放系统设置', () => {
+    const desktop = readFileSync(
+      new URL('./panels/GenerationSettingsPanel.vue', import.meta.url),
+      'utf8'
+    )
+    expect(assistant).toContain("selectMediaModelWithProvider('imageGeneration'")
+    expect(assistant).toContain("selectMediaModelWithProvider('videoGeneration'")
+    expect(assistant).toContain('s.imageGenerationModels')
+    expect(assistant).toContain('s.videoGenerationModels')
+    expect(desktop).not.toContain('system-media-gen-heading')
+    expect(desktop).not.toContain('selectMediaModelWithProvider')
+  })
 })

@@ -372,6 +372,29 @@ impl PluginRegistry {
         v
     }
 
+    /// 该插件是否在**任意** scope（含服务端作用域表）处于 `Enabled`。
+    ///
+    /// 用于跨线程判断「这个插件的运行时是否由全局启用拥有」：server 请求线程可能
+    /// 没有绑定 scope，`get(&current_scope, id)` 会返回 `None`，不能据此断定未启用。
+    pub fn is_enabled_any_scope(&self, id: &str) -> bool {
+        let pid = id.trim();
+        if pid.is_empty() {
+            return false;
+        }
+        if self
+            .inner
+            .read()
+            .values()
+            .any(|bucket| bucket.get(pid).is_some_and(|r| r.status == PluginStatus::Enabled))
+        {
+            return true;
+        }
+        self.server
+            .read()
+            .get(pid)
+            .is_some_and(|r| r.status == PluginStatus::Enabled)
+    }
+
     /// Scan once per settings/session scope; no-op when that bucket already exists.
     pub fn ensure_scanned(
         &self,
@@ -576,6 +599,9 @@ pub struct PluginView {
     pub avatar: Option<String>,
     /// 专家领域标签（WorkBuddy 转换包 metadata.tags），最多 3 个。
     pub tags: Vec<PluginTagView>,
+    /// 插件分类 id（manifest `metadata.categoryId`，值保持原文）；空串当缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
     /// 专家示例问题（WorkBuddy metadata.quickPrompts），最多 6 条。
     pub quick_prompts: Vec<PluginTagView>,
     /// 专家召唤时默认填入输入框的示例（WorkBuddy metadata.defaultInitPrompt）。
@@ -609,6 +635,7 @@ impl PluginView {
             avatar: plugin_avatar_path(&record.dir)
                 .map(|p| p.to_string_lossy().into_owned()),
             tags: plugin_tags(&record.manifest),
+            category_id: plugin_category_id(&record.manifest),
             quick_prompts: plugin_prompt_list(&record.manifest, "quickPrompts", 6),
             default_init_prompt: plugin_prompt_list(&record.manifest, "defaultInitPrompt", 1)
                 .into_iter()
@@ -681,11 +708,20 @@ pub fn plugin_skill_views(
             continue;
         }
         match crate::skills::external::load_skill_from_dir(env, &entry.path) {
-            Ok(def) => out.push(PluginSkillView {
-                id: def.id,
-                name: def.name,
-                description: def.description,
-            }),
+            Ok(def) => {
+                // 展示名与 id 分开：有 `display_name` 就用它，否则回退 `name`。
+                let display = def.display_name.trim();
+                let name = if display.is_empty() {
+                    def.name.clone()
+                } else {
+                    display.to_string()
+                };
+                out.push(PluginSkillView {
+                    id: def.id,
+                    name,
+                    description: def.description,
+                })
+            }
             Err(err) => log::warn!(
                 "plugin {}: skill 摘要加载失败 {}: {err:#}",
                 record.id,
@@ -725,11 +761,28 @@ pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 或非空 `expertType`。
 /// 解析专家包的领域标签：`metadata.tags` 可能是 JSON 字符串（TOML 转义）或数组，
 /// 元素可能是 `{zh, en}` 或纯字符串。只取前 3 个用于卡片展示。
-fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
+pub(crate) fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
     plugin_prompt_list(manifest, "tags", 3)
 }
 
-fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Value> {
+/// 插件分类 id：manifest `metadata.categoryId`。
+///
+/// TOML 里可能是普通字符串，也可能是 JSON 转义过的字符串（`"\"工具\""`），两种都认；
+/// 空串 / 非字符串当缺省。
+pub(crate) fn plugin_category_id(manifest: &PluginManifest) -> Option<String> {
+    let raw = manifest.metadata.as_ref()?.get("categoryId")?;
+    let text = match raw {
+        serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(serde_json::Value::String(inner)) => inner,
+            _ => s.clone(),
+        },
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+pub(crate) fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Value> {
     let raw = manifest.metadata.as_ref()?.get(key)?;
     Some(match raw {
         serde_json::Value::String(s) => {
@@ -740,7 +793,7 @@ fn metadata_value(manifest: &PluginManifest, key: &str) -> Option<serde_json::Va
 }
 
 /// 解析 metadata 中的本地化文本列表（`{zh, en}` 对象或纯字符串），最多 `limit` 条。
-fn plugin_prompt_list(
+pub(crate) fn plugin_prompt_list(
     manifest: &PluginManifest,
     key: &str,
     limit: usize,
@@ -788,7 +841,7 @@ fn plugin_prompt_list(
         .collect()
 }
 
-fn is_expert_manifest(manifest: &PluginManifest) -> bool {
+pub(crate) fn is_expert_manifest(manifest: &PluginManifest) -> bool {
     let Some(serde_json::Value::Object(meta)) = manifest.metadata.as_ref() else {
         return false;
     };
@@ -1168,6 +1221,52 @@ source = "workbuddy-expert"
         assert_eq!(view.skills[0].id, "demo-skill");
     }
 
+    /// 专家技能摘要的展示名与 id 分开：有 `display_name` 用展示名，
+    /// id 仍是稳定 slug（目录名）。
+    #[test]
+    fn plugin_skill_views_prefers_display_name_over_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("com.example.expert-display");
+        fs::create_dir_all(dir.join("skills/pretty-skill")).unwrap();
+        fs::write(
+            dir.join("pointer-plugin.toml"),
+            r#"[plugin]
+id = "com.example.expert-display"
+name = "Expert"
+version = "1.0.0"
+api_version = "v1"
+
+[skills]
+path = "skills/"
+
+[metadata]
+source = "workbuddy-expert"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("skills/pretty-skill/SKILL.md"),
+            "---\nname: Pretty Skill\ndescription: 展示名技能\ndisplay_name: 漂亮技能\n---\n\n正文\n",
+        )
+        .unwrap();
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let skills = plugin_skill_views(&record, crate::env::process_io().as_ref());
+        assert_eq!(
+            skills,
+            vec![PluginSkillView {
+                id: "pretty-skill".to_string(),
+                name: "漂亮技能".to_string(),
+                description: "展示名技能".to_string(),
+            }]
+        );
+    }
+
     #[test]
     fn build_record_rejected_on_bad_manifest() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1240,6 +1339,52 @@ source = "workbuddy-expert"
             &AuthStore::default(),
         );
         assert!(!PluginView::from_record(&plain_record).is_expert);
+    }
+
+    #[test]
+    fn plugin_view_reads_category_id_from_manifest_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 普通字符串
+        let plain = format!("{VALID}\n[metadata]\ncategoryId = \"investment-finance\"\n");
+        let dir = write_plugin(tmp.path(), &plain);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let view = PluginView::from_record(&record);
+        assert_eq!(view.category_id.as_deref(), Some("investment-finance"));
+        let json = serde_json::to_string(&view).expect("serialize view");
+        assert!(json.contains("\"categoryId\":\"investment-finance\""), "{json}");
+
+        // TOML 里 JSON 转义过的字符串也认
+        let escaped = format!("{VALID}\n[metadata]\ncategoryId = \"\\\"工具>信息查询\\\"\"\n");
+        let dir = write_plugin(tmp.path(), &escaped);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        assert_eq!(
+            PluginView::from_record(&record).category_id.as_deref(),
+            Some("工具>信息查询")
+        );
+
+        // 空串 / 缺省：None，且不下发该字段
+        let empty = format!("{VALID}\n[metadata]\ncategoryId = \"  \"\n");
+        let dir = write_plugin(tmp.path(), &empty);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let view = PluginView::from_record(&record);
+        assert_eq!(view.category_id, None);
+        let json = serde_json::to_string(&view).expect("serialize view");
+        assert!(!json.contains("categoryId"), "{json}");
     }
 
     #[test]
@@ -1642,5 +1787,54 @@ source = "workbuddy-expert"
         let migrated = reg.load_auth(crate::env::process_io().as_ref());
         assert_eq!(migrated.plugins.len(), 1);
         assert!(migrated.plugins.contains_key("user:com.example.demo"));
+    }
+
+    #[test]
+    fn is_enabled_any_scope_reads_across_scopes_and_server_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical_tmp(&tmp);
+        let dir = write_plugin(&base, VALID);
+        let _scope = bind_scope(&base);
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let io = crate::env::process_io();
+        let current_scope = scope();
+        reg.scan_roots(&current_scope, &[(dir.clone(), PluginScope::User)])
+            .unwrap();
+
+        // 未启用 / 未知 id / 空 id → false
+        assert!(!reg.is_enabled_any_scope("com.example.demo"));
+        assert!(!reg.is_enabled_any_scope("com.example.unknown"));
+        assert!(!reg.is_enabled_any_scope("   "));
+
+        // 启用后：即使查询方 scope 没有任何记录（如 server 请求线程），仍返回 true。
+        reg.authorize(io.as_ref(), &current_scope, "com.example.demo")
+            .unwrap();
+        reg.enable(io.as_ref(), &current_scope, "com.example.demo")
+            .unwrap();
+        reg.scan_roots(&current_scope, &[(dir.clone(), PluginScope::User)])
+            .unwrap();
+        assert!(reg.is_enabled_any_scope("com.example.demo"));
+        assert!(
+            reg.get("some-other-scope", "com.example.demo").is_none(),
+            "前提：另一个 scope 查不到记录"
+        );
+        assert!(reg.get("", "com.example.demo").is_none());
+
+        // 禁用后 → false
+        reg.disable(io.as_ref(), &current_scope, "com.example.demo")
+            .unwrap();
+        assert!(!reg.is_enabled_any_scope("com.example.demo"));
+
+        // server 表中的 Enabled 插件也算全局启用。
+        let server_root = base.join("server-plugins");
+        let server_dir = server_root.join("com.example.srv");
+        fs::create_dir_all(server_dir.join("skills")).unwrap();
+        fs::write(
+            server_dir.join("pointer-plugin.toml"),
+            VALID.replace("com.example.demo", "com.example.srv"),
+        )
+        .unwrap();
+        reg.scan_server_plugins_in(&server_root).unwrap();
+        assert!(reg.is_enabled_any_scope("com.example.srv"));
     }
 }

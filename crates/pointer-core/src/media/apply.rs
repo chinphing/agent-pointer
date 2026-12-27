@@ -34,19 +34,41 @@ fn load_attachment_bytes(att: &MediaAttachment) -> Result<Vec<u8>> {
     );
 }
 
+/// Stat the host file behind `storage_rel_path` using the same host resolution
+/// as `local_abs_path` (`media_abs_path_unscoped` + `process_io`). `None` when
+/// the path is invalid or the file is missing.
+fn stat_storage_rel_path(rel: &str) -> Option<u64> {
+    let io = crate::env::process_io();
+    let path = crate::media::store::media_abs_path_unscoped(rel).ok()?;
+    if !crate::media::store::is_file_in(io.as_ref(), &path) {
+        return None;
+    }
+    io.metadata(&path).ok().map(|meta| meta.len)
+}
+
 /// Save wire bytes to conversation-media; do not mutate message content.
 fn process_attachment_persist_only(conversation_id: &str, att: &mut MediaAttachment) -> Result<()> {
-    let bytes = load_attachment_bytes(att)?;
-    if att
+    let rel = att
         .storage_rel_path
         .as_deref()
-        .unwrap_or("")
-        .trim()
-        .is_empty()
-    {
-        let rel = save_attachment_bytes(conversation_id, &att.id, &bytes, &att.file_name)?;
-        att.storage_rel_path = Some(rel);
-    }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // 快路径：storageRelPath 非空且宿主文件可 stat（cron 任务附件等已落盘复用）
+    // → 跳过 load_attachment_bytes 的整份字节读取，只补 id / 大小 / 文件名。
+    let stored_len = rel.as_deref().and_then(stat_storage_rel_path);
+    let size_bytes = match (rel, stored_len) {
+        (Some(_), Some(len)) => len,
+        (rel, _) => {
+            let bytes = load_attachment_bytes(att)?;
+            if rel.is_none() {
+                let saved =
+                    save_attachment_bytes(conversation_id, &att.id, &bytes, &att.file_name)?;
+                att.storage_rel_path = Some(saved);
+            }
+            bytes.len() as u64
+        }
+    };
     if let Some(short_id) = att
         .storage_rel_path
         .as_deref()
@@ -64,7 +86,7 @@ fn process_attachment_persist_only(conversation_id: &str, att: &mut MediaAttachm
         );
     }
     att.content_base64 = None;
-    att.size_bytes = bytes.len() as u64;
+    att.size_bytes = size_bytes;
     att.file_name = normalize_inbound_filename(&att.file_name);
     Ok(())
 }
@@ -167,4 +189,103 @@ pub async fn apply_media_to_history(
         msg.attachments = Some(attachments);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::isolate_app_data_dir;
+
+    fn stored_attachment(conv: &str, name: &str, bytes: &[u8]) -> MediaAttachment {
+        let rel = crate::media::save_attachment_bytes(conv, "ignored", bytes, name).expect("save");
+        MediaAttachment {
+            id: "client-temp-id".into(),
+            kind: "document".into(),
+            mime_type: "text/plain".into(),
+            file_name: name.into(),
+            size_bytes: 0,
+            storage_rel_path: Some(rel),
+            content_base64: None,
+            derived_text: None,
+            local_abs_path: None,
+            remote_url: None,
+            oss_object_key: None,
+        }
+    }
+
+    /// Fast path: `storageRelPath` points at an existing host file → no byte
+    /// read (no `contentBase64` needed); id / size / filename filled from file.
+    #[test]
+    fn persist_only_reuses_stored_file_without_reading_bytes() {
+        let _data = isolate_app_data_dir();
+        let conv = "cronjob-job-apply";
+        let stored = stored_attachment(conv, "notes.txt", b"hello world");
+        let mut att = stored.clone();
+        att.id = "client-temp-id".into();
+        // Garbage inline payload: if the byte path were taken, decoding would
+        // fail — the fast path must never look at it.
+        att.content_base64 = Some("!!!not-base64!!!".into());
+
+        process_attachment_persist_only(conv, &mut att).expect("persist");
+
+        assert_eq!(
+            att.id,
+            crate::media::store::short_attachment_id_from_sandbox_rel(
+                stored.storage_rel_path.as_deref().unwrap()
+            )
+            .unwrap(),
+            "id is derived from the stored rel"
+        );
+        assert_eq!(att.size_bytes, 11);
+        assert!(att.content_base64.is_none());
+        assert_eq!(att.storage_rel_path, stored.storage_rel_path);
+        assert_eq!(att.file_name, "notes.txt");
+    }
+
+    /// Missing host file → fall back to the byte path (inline base64 → save).
+    #[test]
+    fn persist_only_falls_back_to_bytes_when_file_missing() {
+        let _data = isolate_app_data_dir();
+        let conv = "cronjob-job-apply-missing";
+        let mut att = MediaAttachment {
+            id: "deadbeef0001".into(),
+            kind: "document".into(),
+            mime_type: "text/plain".into(),
+            file_name: "inline.txt".into(),
+            size_bytes: 0,
+            storage_rel_path: Some("data:attachments/0000/deadbeef0001_gone.txt".into()),
+            content_base64: Some(base64::engine::general_purpose::STANDARD.encode("abc")),
+            derived_text: None,
+            local_abs_path: None,
+            remote_url: None,
+            oss_object_key: None,
+        };
+
+        process_attachment_persist_only(conv, &mut att).expect("persist");
+
+        assert_eq!(att.size_bytes, 3);
+        let rel = att.storage_rel_path.clone().expect("saved rel");
+        assert!(rel.contains("data:attachments/"), "rel={rel}");
+        assert_eq!(
+            att.id,
+            crate::media::store::short_attachment_id_from_sandbox_rel(&rel).unwrap()
+        );
+        assert!(att.content_base64.is_none());
+    }
+
+    /// A stale inline payload must not override the size of the file on disk.
+    #[test]
+    fn persist_only_prefers_stored_file_size_over_inline_base64() {
+        let _data = isolate_app_data_dir();
+        let conv = "cronjob-job-apply-stale";
+        let stored = stored_attachment(conv, "stale.txt", b"0123456789");
+        let mut att = stored.clone();
+        att.content_base64 =
+            Some(base64::engine::general_purpose::STANDARD.encode("short"));
+
+        process_attachment_persist_only(conv, &mut att).expect("persist");
+
+        assert_eq!(att.size_bytes, 10);
+        assert!(att.content_base64.is_none());
+    }
 }

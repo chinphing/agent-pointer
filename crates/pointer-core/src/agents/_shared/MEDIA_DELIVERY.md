@@ -59,10 +59,19 @@ Same `MEDIA:` lines at the end of assistant content. The host sends the text to
 the channel and delivers files as IM attachments (`MEDIA:` lines are not shown
 as raw path text).
 
-### Final-reply tools (`image_generate`, `video_generate`)
+### Final-reply tools (`video_generate`)
 
 On success the host **ends the turn** and delivers output automatically (inline
 player/gallery). **Do not** send a follow-up message repeating paths.
+
+Generation tool results are user-facing: keep the copy short and plain (state
+that the media was generated / can be played or downloaded) and never mention
+the model or provider. Their `MEDIA:` lines use session-relative storage keys
+such as `MEDIA:data:attachments/...` — keep them as-is (the host resolves them
+in both local and container sessions); do not rewrite them to absolute paths.
+
+`image_generate` is **not** a final-reply tool: it returns `MEDIA:` lines and the
+run continues — carry those lines into your final reply like any other file.
 
 ### Terminal-produced files
 

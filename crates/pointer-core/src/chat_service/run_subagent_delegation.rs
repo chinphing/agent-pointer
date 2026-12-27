@@ -12,8 +12,7 @@ use crate::models::ChatMessage;
 use crate::models::{AgentTrace, ComputerOperationTarget, StreamEvent};
 use crate::provider::OpenAIProvider;
 use crate::tools::run_subagent::{
-    resolve_computer_operation_target, validate_background_target, validate_run_subagent_workspace,
-    validate_spawn_depth,
+    resolve_computer_operation_target, validate_background_target, validate_spawn_depth,
 };
 use anyhow::Result;
 
@@ -1769,16 +1768,13 @@ pub(super) async fn run_subagent_delegation(
                     Ok(d) => d,
                     Err(msg) => return Ok((format!("ERROR: {msg}"), false, Some(msg))),
                 };
-            if let Err(msg) = validate_run_subagent_workspace(&parsed) {
-                return Ok((format!("ERROR: {msg}"), false, Some(msg)));
-            }
             if let Err(msg) = validate_background_target(&parsed) {
                 return Ok((format!("ERROR: {msg}"), false, Some(msg)));
             }
             let explicit_workspace_root = parsed.explicit_workspace_root().map(str::to_string);
             let agent_id = parsed.agent_id;
             match crate::tools::run_subagent::validate_run_subagent_target(
-                &state.agents(),
+                &state.agents_for_conversation(conversation_id),
                 allow_agents,
                 ctx.current_agent_id,
                 &agent_id,
@@ -2259,6 +2255,7 @@ mod trace_tests {
             config: HashMap::new(),
             ui: AgentUiConfig::default(),
             plugin_id: None,
+            base_agent_id: None,
         };
         let scope = AgentInstanceScope::with_instance_id(
             "run",
@@ -2387,6 +2384,7 @@ mod trace_tests {
             config: HashMap::new(),
             ui: AgentUiConfig::default(),
             plugin_id: None,
+            base_agent_id: None,
         }
     }
 
@@ -3019,6 +3017,7 @@ mod trace_tests {
                 config: HashMap::new(),
                 ui: AgentUiConfig::default(),
                 plugin_id: None,
+                base_agent_id: None,
             },
             system_prompt: "active prompt".into(),
             skill_ids: vec![],
@@ -3140,6 +3139,7 @@ mod trace_tests {
                             config: HashMap::new(),
                             ui: AgentUiConfig::default(),
                             plugin_id: None,
+                            base_agent_id: None,
                         },
                         system_prompt: "active prompt".into(),
                         skill_ids: vec![],

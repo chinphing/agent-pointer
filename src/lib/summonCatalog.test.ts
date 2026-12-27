@@ -13,14 +13,15 @@ import {
   recordSummonUsage,
   sortSummonEntriesByRecent,
   sortSummonItemsByRecent,
+  summonExpertsFromOrgPlugins,
   summonExpertsFromPlugins,
   summonSkillsFromCatalog,
   toSessionSummons,
   type SummonItem,
   type SummonUsageStorage
 } from './summonCatalog'
-import type { PluginView } from '../types/plugin'
-import type { SkillDef } from '../types/chat'
+import type { OrgPluginView, PluginView } from '../types/plugin'
+import type { AvailableOrgSkill, SkillDef } from '../types/chat'
 
 function memoryStorage(initial: Record<string, string> = {}): SummonUsageStorage {
   const data = new Map(Object.entries(initial))
@@ -250,6 +251,16 @@ describe('catalog mapping', () => {
     ])
   })
 
+  it('prefers displayName over slug name for local platform skills', () => {
+    const mapped = summonSkillsFromCatalog([
+      skill({ id: 'teaching-design-toolkit', name: 'teaching-design-toolkit', displayName: '备课教案与教学设计' })
+    ])
+    expect(mapped[0]).toMatchObject({
+      id: 'teaching-design-toolkit',
+      name: '备课教案与教学设计'
+    })
+  })
+
   it('lists expert plugins regardless of isEnabled', () => {
     const mapped = summonExpertsFromPlugins([
       plugin({ pluginId: 'e1', name: 'Expert One', isExpert: true, isEnabled: false }),
@@ -258,6 +269,102 @@ describe('catalog mapping', () => {
     ])
     expect(mapped.map(i => i.id)).toEqual(['e1', 'e2'])
     expect(mapped[0]).toMatchObject({ id: 'e1', name: 'Expert One' })
+  })
+
+  it('carries local and platform avatar metadata for the add menu', () => {
+    const mapped = summonSkillsFromCatalog(
+      [skill({ id: 's1', name: 'Local', avatar: '/tmp/s1.png' })],
+      [
+        {
+          id: 's2',
+          slug: 's2',
+          name: 'Platform',
+          description: '',
+          library: 'org',
+          version: '1.0.0',
+          sizeBytes: 1,
+          enabled: false,
+          avatarUrl: 'https://cdn.example/s2.png'
+        }
+      ]
+    )
+    expect(mapped[0].avatar).toBe('/tmp/s1.png')
+    expect(mapped[1]).toMatchObject({
+      orgSlug: 's2',
+      avatarUrl: 'https://cdn.example/s2.png'
+    })
+  })
+
+  it('merges available platform skills and skips ids already installed locally', () => {
+    const available: AvailableOrgSkill[] = [
+      {
+        id: 'local',
+        slug: 'local',
+        name: 'Local Copy',
+        description: '',
+        library: 'org',
+        version: '1.0.0',
+        sizeBytes: 1,
+        enabled: false
+      },
+      {
+        id: 'platform',
+        slug: 'platform',
+        name: 'Platform Skill',
+        description: 'from catalog',
+        library: 'org',
+        version: '1.0.0',
+        sizeBytes: 1,
+        enabled: false
+      }
+    ]
+    const mapped = summonSkillsFromCatalog([skill({ id: 'local', name: 'Local' })], available)
+    expect(mapped.map(item => item.id)).toEqual(['local', 'platform'])
+    expect(mapped[0].needsEnable).toBeUndefined()
+    expect(mapped[1]).toMatchObject({
+      id: 'platform',
+      name: 'Platform Skill',
+      description: 'from catalog',
+      needsEnable: true
+    })
+  })
+
+  it('maps uninstalled org experts with pending state and slug', () => {
+    const orgPlugins: OrgPluginView[] = [
+      {
+        slug: 'e1',
+        name: 'Expert One',
+        pluginId: 'e1-plugin',
+        description: 'expert desc',
+        version: '1.0.0',
+        sizeBytes: 1,
+        activation: 'optional',
+        installed: false,
+        avatarUrl: ''
+      },
+      {
+        slug: 'e2',
+        name: 'Installed Expert',
+        pluginId: 'e2-plugin',
+        description: '',
+        version: '1.0.0',
+        sizeBytes: 1,
+        activation: 'optional',
+        installed: true,
+        avatarUrl: ''
+      }
+    ]
+    const mapped = summonExpertsFromOrgPlugins(orgPlugins, new Set(['e1']))
+    expect(mapped).toEqual([
+      {
+        id: 'e1-plugin',
+        name: 'Expert One',
+        description: 'expert desc',
+        needsEnable: true,
+        pending: true,
+        orgSlug: 'e1'
+      }
+    ])
   })
 })
 

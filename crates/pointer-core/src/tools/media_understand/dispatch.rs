@@ -1,17 +1,17 @@
 //! Async execution for `media_understand`.
 
 use crate::chat_service::StreamTx;
-use crate::media::audio::{prepare_audio_bytes_for_asr_cached, AudioStorageContext};
+use crate::media::attachment_ref::{
+    audio_storage_for_path, mode_name_hints, resolve_inputs, ResolvedMediaInput,
+};
+use crate::media::audio::prepare_audio_bytes_for_asr_cached;
 use crate::media::exec::MediaInput;
 use crate::media::jpeg_vision::prepare_jpeg_for_vision;
-use crate::media::manifest::{attachment_local_abs_path, attachment_ref_uri};
-use crate::media::store::{conversation_media_abs_to_rel, parse_conversation_media_ids};
 use crate::media::token::MediaTokenContext;
 use crate::media::{
-    clip_video_for_range, conversation_user_attachments, describe_image_with_model,
-    describe_images_with_model, describe_pdf_pages_with_model, describe_video_with_model,
-    download_video_from_url, extract_video_frames_with_range, ffmpeg_available,
-    find_attachment_by_id, find_attachment_by_media_ref, format_image_dir_scope_notice,
+    clip_video_for_range, describe_image_with_model, describe_images_with_model,
+    describe_pdf_pages_with_model, describe_video_with_model, download_video_from_url,
+    extract_video_frames_with_range, ffmpeg_available, format_image_dir_scope_notice,
     format_multi_refs_scope_notice, format_pdf_scope_notice, format_video_scope_notice,
     is_video_file_name, list_image_files_in_dir, probe_video_duration_at, read_media_ref_bytes,
     resolve_media_ref, transcribe_audio_with_model,
@@ -21,7 +21,6 @@ use crate::models::ModelSettings;
 use crate::tools::media_understand::{
     format_goal_block, parse_context, parse_goal, parse_image_dir_range, parse_pdf_page_range,
     parse_ref_inputs_loose, parse_video_time_range, prepend_scope_notice, resolve_mode,
-    validate_ref_inputs_for_mode, MediaRefInput,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -108,145 +107,6 @@ fn resolve_api_key(settings: &ModelSettings) -> Result<String> {
         anyhow::bail!("no API key configured for media understanding");
     }
     Ok(key.to_string())
-}
-
-fn attachment_media_ref(att: &crate::models::MediaAttachment) -> Option<String> {
-    att.storage_rel_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(attachment_ref_uri)
-        .or_else(|| attachment_local_abs_path(att))
-}
-
-fn attachment_candidates(conversation_id: &str, raw: &str) -> String {
-    let needle_name = Path::new(raw.trim())
-        .file_name()
-        .and_then(|v| v.to_str())
-        .unwrap_or(raw.trim())
-        .to_ascii_lowercase();
-    let mut attachments = match conversation_user_attachments(conversation_id) {
-        Ok(attachments) => attachments,
-        Err(error) => {
-            log::warn!(
-                "media_understand: attachment candidates failed conversation_id={conversation_id}: {error:#}"
-            );
-            return String::new();
-        }
-    };
-    attachments.sort_by_key(|att| {
-        let name = att.file_name.to_ascii_lowercase();
-        if name == needle_name {
-            0
-        } else if raw.contains(&att.id) || name.contains(&needle_name) {
-            1
-        } else {
-            2
-        }
-    });
-    attachments.dedup_by(|a, b| a.id == b.id);
-    let candidates: Vec<String> = attachments
-        .into_iter()
-        .filter_map(|att| {
-            attachment_media_ref(&att).map(|media_ref| {
-                format!(
-                    "attachmentId={} fileName={} ref={media_ref}",
-                    att.id, att.file_name
-                )
-            })
-        })
-        .take(3)
-        .collect();
-    if candidates.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nCurrent-conversation attachment candidates:\n- {}",
-            candidates.join("\n- ")
-        )
-    }
-}
-
-fn mode_name_hints(conversation_id: &str, inputs: &[MediaRefInput]) -> Result<Vec<String>> {
-    let mut hints = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        match input {
-            MediaRefInput::Ref(raw) => hints.push(raw.clone()),
-            MediaRefInput::AttachmentId(id) => {
-                let attachment = find_attachment_by_id(conversation_id, id)?.ok_or_else(|| {
-                    anyhow!(
-                        "attachmentId not found in current conversation: {id}{}",
-                        attachment_candidates(conversation_id, id)
-                    )
-                })?;
-                let mut hint = attachment.file_name.clone();
-                if hint.trim().is_empty() {
-                    if let Some(path) = attachment_local_abs_path(&attachment) {
-                        hint = path;
-                    } else if let Some(rel) = attachment.storage_rel_path.as_deref() {
-                        hint = rel.to_string();
-                    }
-                }
-                hints.push(hint);
-            }
-        }
-    }
-    Ok(hints)
-}
-
-/// True for a lone file name (no path separators / URI scheme), as models often emit.
-fn is_bare_media_file_name(raw: &str) -> bool {
-    let t = raw.trim();
-    !t.is_empty() && !t.contains('/') && !t.contains('\\') && !t.contains(':')
-}
-
-fn resolve_ref_inputs(conversation_id: &str, args: &Value, mode: &str) -> Result<Vec<String>> {
-    let inputs = validate_ref_inputs_for_mode(parse_ref_inputs_loose(args)?, mode)?;
-    inputs
-        .into_iter()
-        .map(|input| match input {
-            MediaRefInput::AttachmentId(id) => {
-                let attachment = find_attachment_by_id(conversation_id, &id)?.ok_or_else(|| {
-                    anyhow!(
-                        "attachmentId not found in current conversation: {id}{}",
-                        attachment_candidates(conversation_id, &id)
-                    )
-                })?;
-                attachment_media_ref(&attachment).ok_or_else(|| {
-                    anyhow!("attachmentId {id} has no resolvable local attachment ref")
-                })
-            }
-            MediaRefInput::Ref(raw) => {
-                // Models often pass a bare file name. Remap attachments first so
-                // we do not probe `resolve_media_ref` (and warn) on expected misses.
-                if is_bare_media_file_name(&raw) {
-                    if let Some(att) =
-                        find_attachment_by_media_ref(conversation_id, &raw)?
-                    {
-                        return attachment_media_ref(&att).ok_or_else(|| {
-                            anyhow!(
-                                "media ref {raw} matched an attachment without a storage path"
-                            )
-                        });
-                    }
-                }
-                if resolve_media_ref(&raw).is_ok() {
-                    Ok(raw)
-                } else if let Some(att) =
-                    find_attachment_by_media_ref(conversation_id, &raw)?
-                {
-                    attachment_media_ref(&att).ok_or_else(|| {
-                        anyhow!("media ref {raw} matched an attachment without a storage path")
-                    })
-                } else {
-                    Err(anyhow!(
-                        "media ref not found: {raw}{}",
-                        attachment_candidates(conversation_id, &raw)
-                    ))
-                }
-            }
-        })
-        .collect()
 }
 
 fn mime_from_path(path: &Path) -> String {
@@ -367,16 +227,16 @@ async fn understand_image_refs(
     env: &Arc<dyn Environment>,
     settings: &ModelSettings,
     api_key: &str,
-    refs: &[String],
+    inputs: &[ResolvedMediaInput],
     goal: &str,
     token_ctx: &MediaTokenContext,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    if refs.is_empty() {
+    if inputs.is_empty() {
         anyhow::bail!("no image refs to understand");
     }
-    if refs.len() == 1 {
-        let media_ref = &refs[0];
+    if inputs.len() == 1 {
+        let media_ref = inputs[0].raw.as_str();
         let path = resolve_media_ref(media_ref)
             .with_context(|| format!("resolve media ref {media_ref}"))?;
         if session_path_is_dir(env.as_ref(), &path)? {
@@ -397,9 +257,10 @@ async fn understand_image_refs(
         .await;
     }
 
-    let mut images_base64 = Vec::with_capacity(refs.len());
-    let mut labels = Vec::with_capacity(refs.len());
-    for media_ref in refs {
+    let mut images_base64 = Vec::with_capacity(inputs.len());
+    let mut labels = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let media_ref = input.raw.as_str();
         let path = resolve_media_ref(media_ref)
             .with_context(|| format!("resolve media ref {media_ref}"))?;
         if session_path_is_dir(env.as_ref(), &path)? {
@@ -419,7 +280,7 @@ async fn understand_image_refs(
         labels.push(file_name);
     }
 
-    let notice = format_multi_refs_scope_notice(refs.len());
+    let notice = format_multi_refs_scope_notice(inputs.len());
     let image_model = resolve_media_understanding_model(settings, "image");
     let body = describe_images_with_model(
         settings,
@@ -440,25 +301,25 @@ async fn understand_audio(
     env: &Arc<dyn Environment>,
     settings: &ModelSettings,
     api_key: &str,
+    input: &ResolvedMediaInput,
     path: &Path,
     bytes: &[u8],
-    file_name: &str,
     goal: &str,
     token_ctx: &MediaTokenContext,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let mime = mime_from_path(path);
-    let storage_ctx = conversation_media_abs_to_rel(path).map(|rel| {
-        let (conv, id) =
-            parse_conversation_media_ids(&rel).unwrap_or((String::new(), String::new()));
-        AudioStorageContext {
-            storage_rel_path: Some(rel),
-            conversation_id: conv,
-            attachment_id: id,
+    let file_name = input.file_name.as_str();
+    let path_storage;
+    let storage_ctx = match input.audio_storage.as_ref() {
+        Some(ctx) => Some(ctx),
+        None => {
+            path_storage = audio_storage_for_path(path);
+            path_storage.as_ref()
         }
-    });
+    };
     let prepared =
-        prepare_audio_bytes_for_asr_cached(env, bytes, &mime, file_name, storage_ctx.as_ref())
+        prepare_audio_bytes_for_asr_cached(env, bytes, &mime, file_name, storage_ctx)
             .context("prepare audio for ASR")?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
     let audio_model = resolve_media_understanding_model(settings, "audio");
@@ -664,17 +525,18 @@ pub async fn dispatch_media_understand_async(
         source: crate::llm_token_stats::active_provider_source(ctx.settings),
     };
 
-    let resolved_refs = resolve_ref_inputs(ctx.conversation_id, &ctx.args, mode.as_str())?;
+    let resolved_inputs = resolve_inputs(ctx.conversation_id, &ctx.args, mode.as_str())?;
     let text = match mode.as_str() {
         "image" => {
-            let refs = resolved_refs;
             let goal_preview = crate::text_util::take_chars(&goal, 80);
+            let refs: Vec<&str> = resolved_inputs.iter().map(|i| i.raw.as_str()).collect();
             log::info!(
                 "dispatch_media_understand_async mode=image refs={refs:?} goal={goal_preview}"
             );
-            if refs.len() == 1 {
-                let resolved = resolve_media_ref(&refs[0])
-                    .with_context(|| format!("resolve media ref {}", refs[0]))?;
+            if resolved_inputs.len() == 1 {
+                let raw = resolved_inputs[0].raw.as_str();
+                let resolved = resolve_media_ref(raw)
+                    .with_context(|| format!("resolve media ref {raw}"))?;
                 let path = crate::media::media_ref::session_env_path(env.as_ref(), &resolved)
                     .unwrap_or(resolved);
                 if session_path_is_dir(env.as_ref(), &path)? {
@@ -694,7 +556,7 @@ pub async fn dispatch_media_understand_async(
                         &env,
                         ctx.settings,
                         &api_key,
-                        &refs,
+                        &resolved_inputs,
                         &goal_block,
                         &token_ctx,
                         &ctx.cancel,
@@ -706,7 +568,7 @@ pub async fn dispatch_media_understand_async(
                     &env,
                     ctx.settings,
                     &api_key,
-                    &refs,
+                    &resolved_inputs,
                     &goal_block,
                     &token_ctx,
                     &ctx.cancel,
@@ -715,7 +577,7 @@ pub async fn dispatch_media_understand_async(
             }
         }
         "audio" | "video" | "pdf" => {
-            let media_ref = resolved_refs
+            let input = resolved_inputs
                 .into_iter()
                 .next()
                 .ok_or_else(|| anyhow!("missing refs"))?;
@@ -723,7 +585,7 @@ pub async fn dispatch_media_understand_async(
                 &env,
                 ctx,
                 mode.as_str(),
-                &media_ref,
+                &input,
                 &goal_block,
                 &api_key,
                 &token_ctx,
@@ -740,31 +602,16 @@ async fn dispatch_single_ref_media(
     env: &Arc<dyn Environment>,
     ctx: MediaUnderstandDispatchContext<'_>,
     mode: &str,
-    media_ref: &str,
+    input: &ResolvedMediaInput,
     goal_block: &str,
     api_key: &str,
     token_ctx: &MediaTokenContext,
 ) -> Result<String> {
-    let attachment = find_attachment_by_media_ref(ctx.conversation_id, media_ref)
-        .ok()
-        .flatten();
-    let remote_url = attachment
-        .as_ref()
-        .and_then(|a| a.remote_url.as_deref())
-        .filter(|s| !s.trim().is_empty());
-    let file_name = attachment
-        .as_ref()
-        .map(|a| a.file_name.clone())
-        .unwrap_or_else(|| {
-            std::path::Path::new(media_ref.trim())
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("attachment")
-                .to_string()
-        });
+    let media_ref = input.raw.as_str();
+    let remote_url = input.remote_url.as_deref();
+    let file_name = input.file_name.as_str();
     let resolved = if mode == "video" && remote_url.is_some() {
-        resolve_media_ref(media_ref).unwrap_or_else(|_| std::path::PathBuf::from(&file_name))
+        resolve_media_ref(media_ref).unwrap_or_else(|_| std::path::PathBuf::from(file_name))
     } else {
         resolve_media_ref(media_ref).with_context(|| format!("resolve media ref {media_ref}"))?
     };
@@ -808,9 +655,7 @@ async fn dispatch_single_ref_media(
                     &owned
                 }
             };
-            if attachment.as_ref().is_some_and(|a| a.kind == "video")
-                || is_video_file_name(&file_name)
-            {
+            if input.kind.as_deref() == Some("video") || is_video_file_name(file_name) {
                 log::info!(
                     "media_understand: mode=audio on video file {file_name}; extracting audio track for ASR"
                 );
@@ -819,9 +664,9 @@ async fn dispatch_single_ref_media(
                 env,
                 ctx.settings,
                 api_key,
+                input,
                 &path,
                 bytes,
-                &file_name,
                 goal_block,
                 token_ctx,
                 &ctx.cancel,
@@ -838,7 +683,7 @@ async fn dispatch_single_ref_media(
                 api_key,
                 source.as_ref(),
                 remote_url,
-                &file_name,
+                file_name,
                 goal_block,
                 &ctx.args,
                 token_ctx,
@@ -861,7 +706,7 @@ async fn dispatch_single_ref_media(
                 ctx.settings,
                 api_key,
                 bytes,
-                &file_name,
+                file_name,
                 goal_block,
                 ctx.args.clone(),
                 token_ctx,

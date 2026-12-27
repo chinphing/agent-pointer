@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   cronPromptParts,
   splitCronPromptText,
+  splitSkillInjections,
   stripWireAttachmentFields,
   userMessageDisplayContent
 } from './messageNormalizer'
@@ -204,5 +205,74 @@ describe('cronPromptParts', () => {
         createdAt: 0,
       })
     ).toBe('普通消息')
+  })
+})
+
+describe('splitSkillInjections', () => {
+  const block = (name: string, path: string, body: string) =>
+    `<skill>\n<name>${name}</name>\n<path>${path}</path>\n${body}\n</skill>`
+
+  it('strips a single trailing skill block and returns the user text', () => {
+    const { userText, skills } = splitSkillInjections(
+      `帮我处理文档\n\n${block('pdf', '/skills/pdf/SKILL.md', 'BODY')}`
+    )
+    expect(userText).toBe('帮我处理文档')
+    expect(skills).toEqual([{ name: 'pdf', path: '/skills/pdf/SKILL.md', body: 'BODY' }])
+  })
+
+  it('strips multiple consecutive trailing skill blocks', () => {
+    const content = [
+      '两个技能',
+      block('a', '/a/SKILL.md', 'BODY A'),
+      block('b', '/b/SKILL.md', 'BODY B'),
+    ].join('\n\n')
+    const { userText, skills } = splitSkillInjections(content)
+    expect(userText).toBe('两个技能')
+    expect(skills.map(s => s.name)).toEqual(['a', 'b'])
+  })
+
+  it('is idempotent when there are no skill blocks', () => {
+    const { userText, skills } = splitSkillInjections('普通消息')
+    expect(userText).toBe('普通消息')
+    expect(skills).toEqual([])
+  })
+
+  it('does not strip a <skill> block in the middle of the text', () => {
+    const content = `开头\n\n${block('a', '/a/SKILL.md', 'BODY')}\n\n结尾`
+    const { userText, skills } = splitSkillInjections(content)
+    expect(userText).toBe(content)
+    expect(skills).toEqual([])
+  })
+
+  it('does not treat plain <skill> tags without name/path as injected blocks', () => {
+    const content = '讲讲 <skill> 标签\n\n<skill>plain</skill>'
+    const { userText, skills } = splitSkillInjections(content)
+    expect(userText).toBe(content)
+    expect(skills).toEqual([])
+  })
+
+  it('hides trailing skill blocks from userMessageDisplayContent', () => {
+    expect(
+      userMessageDisplayContent({
+        id: 's1',
+        role: 'user',
+        content: `用户原文\n\n${block('pdf', '/skills/pdf/SKILL.md', 'BODY')}`,
+        status: 'done',
+        createdAt: 0,
+      })
+    ).toBe('用户原文')
+  })
+
+  it('honours an empty bubbleText instead of falling back to content', () => {
+    expect(
+      userMessageDisplayContent({
+        id: 's2',
+        role: 'user',
+        content: `用户原文\n\n${block('pdf', '/skills/pdf/SKILL.md', 'BODY')}`,
+        status: 'done',
+        createdAt: 0,
+        uiBindings: { bubbleText: '' },
+      })
+    ).toBe('')
   })
 })

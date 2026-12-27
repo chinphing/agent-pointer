@@ -9,8 +9,8 @@
  * - Usage timestamps live in localStorage (per kind + id).
  */
 
-import type { SessionSummons, SkillDef } from '../types/chat'
-import type { PluginTag, PluginView } from '../types/plugin'
+import type { AvailableOrgSkill, SessionSummons, SkillDef } from '../types/chat'
+import type { OrgPluginView, PluginTag, PluginView } from '../types/plugin'
 
 export type SummonItemKind = 'skill' | 'expert'
 
@@ -19,14 +19,22 @@ export interface SummonItem {
   name: string
   description?: string
   tags?: readonly string[]
-  /** 专家头像路径（插件 `avatars/*.png` / `assets/avatar.png`）。 */
+  /** 本地技能/专家头像路径，或平台头像解析后的本地缓存路径。 */
   avatar?: string
+  /** 平台目录头像地址；为空时不发起头像请求，回退首字占位。 */
+  avatarUrl?: string
   /** 技能所属插件 id（用于后续按插件取头像/图标）。 */
   pluginId?: string
   /** 专家示例问题。 */
   quickPrompts?: readonly PluginTag[]
   /** 专家召唤时默认填入输入框的示例。 */
   defaultInitPrompt?: PluginTag | null
+  /** 平台目录里尚未启用的条目：选中后需要先启用/下载。 */
+  needsEnable?: boolean
+  /** 正在启用/下载（菜单里显示 loading 并禁止重复点击）。 */
+  pending?: boolean
+  /** 平台专家（未安装插件）的 slug，用于安装后回查。 */
+  orgSlug?: string
 }
 
 export interface SummonEntry extends SummonItem {
@@ -210,16 +218,59 @@ export function nextSummonVisibleCount(
   return safe + Math.max(1, Math.floor(pageSize))
 }
 
-export function summonSkillsFromCatalog(skills: readonly SkillDef[]): SummonItem[] {
+export function summonSkillsFromCatalog(
+  skills: readonly SkillDef[],
+  available: readonly AvailableOrgSkill[] = []
+): SummonItem[] {
   // 专家自带技能随专家召唤加载，不并入常规技能目录。
-  return skills
+  const local = skills
     .filter(skill => !skill.pluginId)
     .map(skill => ({
       id: skill.id,
-      name: skill.name || skill.id,
+      name: skill.displayName?.trim() || skill.name || skill.id,
       description: skill.description,
-      tags: skill.tags
+      tags: skill.tags,
+      ...(skill.avatar ? { avatar: skill.avatar } : {})
     }))
+  const seen = new Set(local.map(item => item.id))
+  const localSlugs = new Set(
+    skills
+      .map(skill => (skill.source ?? '').replace(/\\/g, '/').split('/').filter(Boolean).pop())
+      .filter((slug): slug is string => !!slug)
+  )
+  // 平台目录里还没下载的技能也直接进加号菜单；选中时再触发启用/下载。
+  const remote = available
+    .filter(item => !seen.has(item.id) && !localSlugs.has(item.slug))
+    .map(item => ({
+      id: item.id,
+      name: item.name || item.id,
+      description: item.description,
+      needsEnable: true,
+      orgSlug: item.slug,
+      ...((item.avatarUrl ?? '').trim() ? { avatarUrl: item.avatarUrl } : {})
+    }))
+  return [...local, ...remote]
+}
+
+/** 平台目录里还没安装的企业专家插件：选中时先安装，再召唤。 */
+export function summonExpertsFromOrgPlugins(
+  plugins: readonly OrgPluginView[],
+  pendingSlugs: ReadonlySet<string> = new Set()
+): SummonItem[] {
+  return plugins
+    .filter(plugin => !plugin.installed)
+    .map(plugin => {
+      const id = (plugin.pluginId ?? '').trim() || plugin.slug
+      return {
+        id,
+        name: plugin.name || plugin.slug,
+        description: plugin.description ?? '',
+        needsEnable: true,
+        pending: pendingSlugs.has(plugin.slug),
+        orgSlug: plugin.slug,
+        ...((plugin.avatarUrl ?? '').trim() ? { avatarUrl: plugin.avatarUrl } : {})
+      }
+    })
 }
 
 /** Expert plugins appear even when not globally enabled (`isEnabled` ignored). */

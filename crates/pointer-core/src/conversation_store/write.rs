@@ -159,6 +159,23 @@ pub fn patch_session_agent_in_conn(
     Ok(())
 }
 
+/// 写会话级召唤的专家插件 id（`None` → NULL = 未召唤专家）。
+///
+/// 只落专家选择；技能引用（`skill_ids`）是一次性回合输入，不落库。
+pub fn patch_session_summons_in_conn(
+    conn: &Connection,
+    conversation_id: &str,
+    expert_id: Option<&str>,
+) -> Result<()> {
+    ensure_conversation_row(conn, conversation_id)?;
+    let normalized = expert_id.map(str::trim).filter(|id| !id.is_empty());
+    conn.execute(
+        "UPDATE conversations SET summon_expert_id = ?2 WHERE id = ?1",
+        params![conversation_id, normalized],
+    )?;
+    Ok(())
+}
+
 /// Mint a lead thread id if missing. Reuse it for the life of the conversation.
 pub fn ensure_lead_agent_instance_in_conn(
     conn: &Connection,

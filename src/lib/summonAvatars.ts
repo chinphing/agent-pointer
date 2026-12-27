@@ -26,6 +26,57 @@ export function connectorAvatarSrc(connectorId: string, avatar?: string | null):
   return `${base}/api/connectors/${encodeURIComponent(connectorId)}/avatar`
 }
 
+/** 已安装技能头像：与专家同一逻辑（桌面端 asset 协议，Web 走服务端路由）。 */
+export function skillAvatarSrc(skillId: string, avatar?: string | null): string | null {
+  const path = (avatar ?? '').trim()
+  if (!path) return null
+  if (isTauriRuntime()) return convertFileSrc(path)
+  const base = WEB_API_BASE.replace(/\/$/, '')
+  return `${base}/api/skills/${encodeURIComponent(skillId)}/avatar`
+}
+
+/**
+ * 企业技能（未安装的「可启用」项）头像：与连接器市场头像同一逻辑。
+ *
+ * - 桌面端：`cachedPath` 是核心层带 Bearer 拉取后的本地缓存路径，走 asset 协议；
+ *   尚未拉到 / 拉取失败时返回 null（回退首字占位）。
+ * - Web 端：走本地 server 的 `/api/skills/available/:slug/avatar`（server 代带 Bearer 回源）。
+ */
+export function skillOrgAvatarSrc(slug: string, cachedPath?: string | null): string | null {
+  if (isTauriRuntime()) {
+    const path = (cachedPath ?? '').trim()
+    return path ? convertFileSrc(path) : null
+  }
+  const base = WEB_API_BASE.replace(/\/$/, '')
+  return `${base}/api/skills/available/${encodeURIComponent(slug)}/avatar`
+}
+
+/** 企业插件（未安装项）头像：与连接器市场头像同一逻辑，Web 走 `/api/plugins/org/:slug/avatar`。 */
+export function orgPluginAvatarSrc(slug: string, cachedPath?: string | null): string | null {
+  if (isTauriRuntime()) {
+    const path = (cachedPath ?? '').trim()
+    return path ? convertFileSrc(path) : null
+  }
+  const base = WEB_API_BASE.replace(/\/$/, '')
+  return `${base}/api/plugins/org/${encodeURIComponent(slug)}/avatar`
+}
+
+/**
+ * 连接器市场头像（未安装的市场条目）。
+ *
+ * - 桌面端：`cachedPath` 是核心层带 Bearer 拉取后的本地缓存路径，走 asset 协议；
+ *   尚未拉到 / 拉取失败时返回 null（回退首字占位）。
+ * - Web 端：走本地 server 的 `/api/connectors/market/:slug/avatar`（server 代带 Bearer 回源）。
+ */
+export function connectorMarketAvatarSrc(slug: string, cachedPath?: string | null): string | null {
+  if (isTauriRuntime()) {
+    const path = (cachedPath ?? '').trim()
+    return path ? convertFileSrc(path) : null
+  }
+  const base = WEB_API_BASE.replace(/\/$/, '')
+  return `${base}/api/connectors/market/${encodeURIComponent(slug)}/avatar`
+}
+
 export interface AvatarColors {
   bg: string
   fg: string

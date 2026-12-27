@@ -19,8 +19,10 @@ describe('ConnectorsPanel wiring', () => {
   it('covers list, enable/disable, OAuth authorize and CLI actions', () => {
     for (const fn of [
       'listConnectors',
+      'getConnector',
       'enableConnector',
       'disableConnector',
+      'unbindConnector',
       'authorizeConnector',
       'connectorCliStatus',
       'connectorCliInstall',
@@ -79,15 +81,13 @@ describe('ConnectorsPanel wiring', () => {
     expect(addCard).not.toContain('@click="refresh"')
   })
 
-  it('implements the custom connector modal with local import and marketplace tabs', () => {
+  it('implements the custom connector modal as local-package import only', () => {
     for (const fn of [
       'openCustomModal',
       'closeCustomModal',
-      'switchCustomTab',
-      'loadMarketCatalog',
       'pickLocalDir',
       'submitLocalImport',
-      'submitMarketInstall',
+      'loadMarketCatalog',
       'listConnectorMarket',
       'installConnectorFromMarket',
       'importConnectorLocal'
@@ -97,27 +97,120 @@ describe('ConnectorsPanel wiring', () => {
     expect(panel).toContain('role="dialog"')
     expect(panel).toContain('aria-modal="true"')
     expect(panel).toContain('@tauri-apps/plugin-dialog')
-    expect(panel).toContain("customTab === 'local'")
-    expect(panel).toContain("switchCustomTab('market')")
-    expect(panel).toContain('marketInstalled')
-    expect(panel).toContain('marketDownloadEnable')
-    expect(panel).toContain("item.activation === 'default_on'")
     expect(panel).toContain('localImportFailed')
     expect(panel).toContain('marketLoadFailed')
-    expect(panel).toContain('marketInstallFailed')
     expect(panel).toContain('max-h-[90vh]')
+    // 市场连接器已并入主列表：弹窗里不再有市场 tab / 独立下载按钮。
+    for (const removed of [
+      'customTab',
+      'switchCustomTab',
+      'submitMarketInstall',
+      'installingSlug',
+      'marketInstallLabel',
+      'marketDownloadEnable',
+      'tabLocalPackage',
+      'tabMarket',
+      'marketInstalled',
+      'marketInstalling'
+    ]) {
+      expect(panel, `should not contain ${removed}`).not.toContain(removed)
+    }
+    // 本地导入只刷新本地列表，不重新拉取市场目录。
+    const start = panel.indexOf('async function submitLocalImport')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('// ---- 卡片 / 弹窗视图 ----', start))
+    expect(body).toContain('await refreshLocal()')
+    expect(body).not.toContain('await refresh()')
   })
 
-  it('rescans connector packages before refreshing the list', () => {
+  it('rescans connector packages before refreshing the local list', () => {
     expect(panel).toContain('rescanConnectors')
+    const start = panel.indexOf('async function refreshLocal(')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function loadMarketCatalog', start))
+    const rescanIdx = body.indexOf('await rescanConnectors()')
+    const listIdx = body.indexOf('await listConnectors()')
+    expect(rescanIdx, 'refreshLocal 应先调用 rescanConnectors()').toBeGreaterThanOrEqual(0)
+    expect(listIdx, '重扫后应继续拉取连接器列表').toBeGreaterThan(rescanIdx)
+    expect(panel).toContain('settings.connectors.rescanFailed')
+  })
+
+  it('loads local connectors and the market catalog in parallel on mount', () => {
     const start = panel.indexOf('async function refresh()')
     expect(start).toBeGreaterThanOrEqual(0)
     const body = panel.slice(start, panel.indexOf('onMounted', start))
-    const rescanIdx = body.indexOf('await rescanConnectors()')
-    const listIdx = body.indexOf('await listConnectors()')
-    expect(rescanIdx, 'refresh 应先调用 rescanConnectors()').toBeGreaterThanOrEqual(0)
-    expect(listIdx, '重扫后应继续拉取连接器列表').toBeGreaterThan(rescanIdx)
-    expect(panel).toContain('settings.connectors.rescanFailed')
+    expect(body).toContain('refreshLocal({ rescanFirst: false })')
+    expect(body).toContain('loadMarketCatalog()')
+    expect(body).toContain('Promise.all([local, market])')
+    // 重扫包目录不阻塞首屏，列表加载完成后再后台执行。
+    expect(body).toContain('rescanLocalInBackground()')
+
+    const mount = panel.slice(panel.indexOf('onMounted('), panel.indexOf('function applyCliStatus'))
+    expect(mount).toContain('void refresh()')
+  })
+
+  it('only fetches CLI status for enabled connectors on initial load', () => {
+    const start = panel.indexOf('function fetchEnabledCliStatuses')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function refreshLocal', start))
+    expect(body).toContain('if (!isCli(c) || !c.enabled) continue')
+    expect(body).toContain('fetchCliStatus(c.connectorId, true)')
+    // 未启用的 CLI 连接器在打开详情或点击连接时按需查询，不在首屏批量起进程。
+    expect(panel).toContain("if (isCli(c)) void fetchCliStatus(c.connectorId, true)")
+  })
+
+  it('removes the header refresh button', () => {
+    expect(panel).not.toContain('RefreshCw')
+    expect(panel).not.toContain('rescanTitle')
+    const headerStart = panel.indexOf('<PanelHeader')
+    const header = panel.slice(headerStart, panel.indexOf('</PanelHeader>', headerStart))
+    expect(header).not.toContain('@click="refresh"')
+    expect(header).toContain('@click="openCustomModal"')
+  })
+
+  it('renders connector cards in pages of 20 and loads more on scroll or click', () => {
+    expect(panel).toContain('const PAGE_SIZE = 20')
+    expect(panel).toContain('v-for="c in displayedConnectors"')
+    expect(panel).toContain('filteredConnectors.value.slice(0, visibleCount.value)')
+    expect(panel).toContain('visibleCount.value += PAGE_SIZE')
+    expect(panel).toContain('watch([q, statusFilter]')
+    expect(panel).toContain('ref="loadMoreSentinel"')
+    expect(panel).toContain('@click="loadMoreConnectors"')
+    expect(panel).toContain('t(\'shell.loadMore\')')
+  })
+
+  it('merges not-yet-installed market connectors into the main list', () => {
+    const start = panel.indexOf('const allConnectors = computed<ConnectorView[]>')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('const statusTabs', start))
+    expect(body).toContain('marketCatalog.value?.connectors')
+    expect(body).toContain('item => !item.installed && !localIds.has(item.slug)')
+    expect(body).toContain("kind: 'market'")
+    expect(body).toContain('[...connectors.value, ...marketOnly]')
+    expect(panel).toContain('function isMarketOnly')
+    expect(panel).toContain("return c.kind === 'market'")
+    expect(panel).toContain('allConnectors.value.filter')
+    expect(panel).toContain('allConnectors.value.find')
+  })
+
+  it('auto-installs a market connector when the user connects it', () => {
+    const connectStart = panel.indexOf('async function connectConnector')
+    expect(connectStart).toBeGreaterThanOrEqual(0)
+    const connectBody = panel.slice(connectStart, panel.indexOf('async function installAndConnect', connectStart))
+    expect(connectBody).toContain('if (isMarketOnly(c))')
+    expect(connectBody).toContain('await installAndConnect(c)')
+
+    const installStart = panel.indexOf('async function installAndConnect')
+    const installBody = panel.slice(installStart, panel.indexOf('function markMarketInstalled', installStart))
+    expect(installBody).toContain('await installConnectorFromMarket(id)')
+    expect(installBody).toContain('replaceConnector(installed)')
+    expect(installBody).toContain('markMarketInstalled(id)')
+    expect(installBody).toContain('if (installed.enabled)')
+    expect(installBody).toContain('await connectConnector(installed)')
+
+    // 市场连接器不展示本地连接器类型 / 能力标签。
+    expect(panel).toContain('v-if="!isMarketOnly(c)"')
+    expect(panel).toContain('v-if="!isMarketOnly(detailConnector)"')
   })
 
   it('surfaces loading, empty, load failure and version-not-ok states', () => {
@@ -201,31 +294,64 @@ describe('ConnectorsPanel wiring', () => {
     expect(cancelBody).toContain('autoOpenAuth.delete(c.connectorId)')
   })
 
-  it('exposes only one connect action per connector (connect / connecting / connected)', () => {
-    // 卡片按钮只有三种状态。
-    expect(panel).toContain("type CardActionKey = 'connect' | 'connecting' | 'connected'")
+  it('exposes connect / enable / disable on cards and unbind in detail', () => {
+    // 卡片 hover 入口：连接 / 连接中… / 禁用 / 启用。
+    expect(panel).toContain("type CardActionKey = 'connect' | 'connecting' | 'disable' | 'enable'")
     const cardKeyStart = panel.indexOf('function cardActionKey')
     const cardKeyBody = panel.slice(cardKeyStart, panel.indexOf('function cardActionLabel', cardKeyStart))
     expect(cardKeyBody).toContain('isConnected(c)')
     expect(cardKeyBody).toContain('isConnecting(c)')
+    expect(cardKeyBody).toContain('hasCredential(c)')
     expect(cardKeyBody).not.toContain('oauth-authorize')
     expect(cardKeyBody).not.toContain('cli-install')
     expect(cardKeyBody).not.toContain('cli-auth')
 
-    // 文案：连接 / 连接中… / 已连接 / 断开连接 / 未连接。
-    for (const key of ['connect', 'connecting', 'disconnect', 'statusConnected', 'statusNotConnected']) {
+    // 文案：连接 / 连接中… / 禁用 / 启用 / 已连接 / 已禁用 / 未连接 / 解绑。
+    for (const key of [
+      'connect',
+      'connecting',
+      'disable',
+      'enable',
+      'statusConnected',
+      'statusDisabled',
+      'statusNotConnected',
+      'unbind',
+      'unbindConfirm',
+      'unbindSuccess'
+    ]) {
       expect(panel, `missing locale key ${key}`).toContain(`settings.connectors.${key}`)
     }
-    for (const fn of ['connectConnector', 'cancelConnect', 'disconnectConnector', 'primaryActionLabel', 'onPrimaryAction']) {
+    for (const fn of [
+      'connectConnector',
+      'cancelConnect',
+      'disconnectConnector',
+      'enableConnectorById',
+      'unbindConnectorById',
+      'primaryActionLabel',
+      'onPrimaryAction'
+    ]) {
       expect(panel, `missing ${fn}`).toContain(fn)
     }
 
-    // 不再出现独立的授权 / 启用 / 安装 / 登录 / 退出登录 / 状态按钮文案。
+    // 卡片 hover 切换状态徽标 / 操作按钮；解绑只在详情弹窗出现。
+    expect(panel).toContain('group-hover:opacity-0')
+    expect(panel).toContain('group-hover:opacity-100')
+    expect(panel).toContain('v-if="hasCredential(detailConnector)"')
+    expect(panel).toContain('@click="unbindConnectorById(detailConnector)"')
+    expect(panel).toContain('unbindConnector(c.connectorId)')
+    // 详情里不再提供启用 / 禁用，已授权时只显示解绑。
+    expect(panel).toContain(
+      'v-if="!hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"'
+    )
+    const primaryStart = panel.indexOf('function primaryActionLabel')
+    const primaryBody = panel.slice(primaryStart, panel.indexOf('function onPrimaryAction', primaryStart))
+    expect(primaryBody).not.toContain('settings.connectors.enable')
+    expect(primaryBody).not.toContain('settings.connectors.disable')
+
+    // 不再出现独立的授权 / 安装 / 登录 / 退出登录文案。
     for (const key of [
       'authorize',
       'authorized',
-      'enable',
-      'disable',
       'cliStatus',
       'cliInstall',
       'cliAuth',
@@ -252,8 +378,39 @@ describe('ConnectorsPanel wiring', () => {
     const badgeStart = panel.indexOf('function detailStatusLabel')
     const badgeBody = panel.slice(badgeStart, panel.indexOf('function errText', badgeStart))
     expect(badgeBody).toContain('statusConnected')
+    expect(badgeBody).toContain('statusDisabled')
     expect(badgeBody).toContain('statusNotConnected')
     expect(badgeBody).toContain('connecting')
+  })
+
+  it('hides the duplicated CLI status line when connected with a valid CLI version', () => {
+    const start = panel.indexOf('function showCliStatus')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('function openCustomModal', start))
+    // 非 CLI 不展示；已连接且版本正常时不重复「已连接」；版本过旧仍需展示。
+    expect(body).toContain('if (!isCli(c)) return false')
+    expect(body).toContain(
+      "if (isConnected(c) && cliStatuses[c.connectorId]?.versionOk !== false) return false"
+    )
+    expect(body).toContain('return true')
+    // 卡片不再有独立状态行：状态文案只挂在状态点的 title 上；详情弹窗保留状态行。
+    expect(panel).toContain(':title="showCliStatus(c) ? cliStatusText(c) : undefined"')
+    expect(panel).toContain('v-if="showCliStatus(detailConnector)"')
+    expect(panel).not.toContain('<p v-if="showCliStatus(c)"')
+    expect(panel).not.toContain('<p v-if="isCli(c)"')
+    // 卡片高度一致：类型标签挪到标题行名称右侧，描述固定两行最小高度。
+    expect(panel).toContain('class="mt-1 line-clamp-2 min-h-[40px] text-[12.5px] leading-5 text-muted"')
+    const cardStart = panel.indexOf(':data-connector-card="c.connectorId"')
+    expect(cardStart).toBeGreaterThanOrEqual(0)
+    const cardBody = panel.slice(cardStart, panel.indexOf('v-if="showAddCard"', cardStart))
+    const titleRowStart = cardBody.indexOf('statusDotClass(c)')
+    const descStart = cardBody.indexOf('line-clamp-2')
+    const typeLabelIdx = cardBody.indexOf('connectorTypeLabel(c)')
+    expect(typeLabelIdx).toBeGreaterThan(titleRowStart)
+    expect(typeLabelIdx).toBeLessThan(descStart)
+    expect(cardBody).not.toContain('cliStatusClass(c)')
+    // 版本过旧文案保留在 cliStatusText 中。
+    expect(panel).toContain("if (st.versionOk === false) return t('settings.connectors.cliVersionOutdated')")
   })
 
   it('derives connected / connecting state from enabled + credentials + CLI status', () => {
@@ -326,10 +483,20 @@ describe('ConnectorsPanel wiring', () => {
   it('disconnects by disabling the connector and refreshes the view', () => {
     const start = panel.indexOf('async function disconnectConnector')
     expect(start).toBeGreaterThanOrEqual(0)
-    const body = panel.slice(start, panel.indexOf('async function connectConnector', start))
+    const body = panel.slice(start, panel.indexOf('async function unbindConnectorById', start))
     expect(body).toContain('disableConnector(c.connectorId)')
     expect(body).toContain('replaceConnector(updated)')
     expect(body).toContain('cliAutoConnect.delete(c.connectorId)')
+  })
+
+  it('unbinds from detail after confirmation and clears the connector view', () => {
+    const start = panel.indexOf('async function unbindConnectorById')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function connectConnector', start))
+    expect(body).toContain('window.confirm')
+    expect(body).toContain('unbindConnector(c.connectorId)')
+    expect(body).toContain('replaceConnector(updated)')
+    expect(body).toContain('unbindSuccess')
   })
 
   it('silently refreshes CLI status when opening the detail dialog', () => {
@@ -339,14 +506,72 @@ describe('ConnectorsPanel wiring', () => {
     expect(body).toContain('if (isCli(c)) void fetchCliStatus(c.connectorId, true)')
   })
 
-  it('renders connector avatars in list, detail and auth modal through connectorAvatarSrc', () => {
-    expect(panel).toContain("import { connectorAvatarSrc } from '../../../lib/summonAvatars'")
-    expect(panel).toContain(':src="connectorAvatarSrc(c.connectorId, c.avatar)"')
+  it('loads connector skills and tools on demand when opening detail', () => {
+    const start = panel.indexOf('function openDetail')
+    const body = panel.slice(start, panel.indexOf('function closeDetail', start))
+    expect(body).toContain('void getConnector(id)')
+    expect(panel).toContain('const detailView = ref<ConnectorView | null>(null)')
+    expect(panel).toContain('skills: loaded.skills, tools: loaded.tools')
+  })
+
+  it('renders connector avatars in list, detail and auth modal through connectorAvatarFor', () => {
     expect(panel).toContain(
-      ':src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"'
+      "import { connectorAvatarSrc, connectorMarketAvatarSrc } from '../../../lib/summonAvatars'"
     )
-    expect(panel).toContain(
-      ':src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"'
+    expect(panel).toContain(':src="connectorAvatarFor(c)"')
+    expect(panel).toContain(':src="connectorAvatarFor(detailConnector)"')
+    expect(panel).toContain(':src="connectorAvatarFor(authConnector)"')
+    expect(panel).toContain('connectorAvatarSrc(c.connectorId, c.avatar)')
+    expect(panel).toContain('connectorMarketAvatarSrc(c.connectorId, c.avatar)')
+  })
+
+  it('uses market avatars for not-yet-installed market connectors', () => {
+    // 市场头像只在目录条目带 avatarUrl 时才请求；没有头像的条目回退首字占位。
+    expect(panel).toContain('const marketAvatarSlugs = computed<Set<string>>')
+    expect(panel).toContain("if ((item.avatarUrl ?? '').trim()) out.add(item.slug)")
+    expect(panel).toContain('connectorMarketAvatarPath(slug)')
+    expect(panel).toContain('marketAvatars.value = { ...marketAvatars.value, [slug]: path }')
+    expect(panel).toContain('void resolveMarketAvatar(c.connectorId)')
+    // 市场未安装项不再固定 avatar: null。
+    expect(panel).not.toContain('avatar: null')
+  })
+
+  it('reveals the connect button only on card hover / keyboard focus', () => {
+    // 卡片需带 group，按钮才能用 group-hover 在悬停时显现。
+    const cardStart = panel.indexOf(':data-connector-card="c.connectorId"')
+    expect(cardStart).toBeGreaterThanOrEqual(0)
+    const cardTagStart = panel.lastIndexOf('<div', cardStart)
+    const cardTag = panel.slice(cardTagStart, panel.indexOf('>', cardStart))
+    expect(cardTag).toContain('group')
+
+    // 非连接中状态默认透明，hover / focus-visible 时显示；连接中保持可见。
+    const actionStart = panel.indexOf('cardActionClass(c)')
+    expect(actionStart).toBeGreaterThanOrEqual(0)
+    const actionButton = panel.slice(panel.lastIndexOf('<button', actionStart), actionStart + 500)
+    expect(actionButton).toContain("cardActionKey(c) === 'connecting'")
+    expect(actionButton).toContain('opacity-0')
+    expect(actionButton).toContain('group-hover:opacity-100')
+    expect(actionButton).toContain('focus-visible:opacity-100')
+    // 状态徽标在 hover 时让位给操作按钮。
+    expect(panel).toContain('group-hover:opacity-0')
+  })
+
+  it('ships an avatar image inside the built-in pointer-admin connector package', () => {
+    const avatar = readFileSync(
+      new URL('../../../../system-connectors/pointer-admin/avatars/pointer-admin.png', import.meta.url)
     )
+    expect(avatar.length).toBeGreaterThan(0)
+    // PNG magic number
+    expect(avatar.subarray(0, 4).toString('hex')).toBe('89504e47')
+  })
+
+  it('describes the add-custom-connector card as local package import only', () => {
+    const zh = JSON.parse(readFileSync(new URL('../../../locales/zh-CN.json', import.meta.url), 'utf8'))
+    const en = JSON.parse(readFileSync(new URL('../../../locales/en.json', import.meta.url), 'utf8'))
+    expect(zh.settings.connectors.addCustomConnectorHint).toBe('从本地包导入')
+    expect(en.settings.connectors.addCustomConnectorHint).toBe('Import from a local package')
+    for (const locale of [zh, en]) {
+      expect(locale.settings.connectors.addCustomConnectorHint).not.toMatch(/marketplace|市场/)
+    }
   })
 })

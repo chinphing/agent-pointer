@@ -9,21 +9,41 @@ let loaded = false
 let loadPromise: Promise<AgentDef[]> | null = null
 
 /** Single shared fetch; concurrent callers await the same in-flight request. */
+function fetchAgentsCatalog(): Promise<AgentDef[]> {
+  if (loadPromise) return loadPromise
+  const request = Promise.resolve()
+    .then(() => listAgents())
+    .then(list => {
+      agentsCache.value = list
+      loaded = true
+      return list
+    })
+  loadPromise = request
+  void request.then(
+    () => {
+      if (loadPromise === request) loadPromise = null
+    },
+    () => {
+      if (loadPromise === request) loadPromise = null
+    }
+  )
+  return request
+}
+
+/** Single shared fetch; concurrent callers await the same in-flight request. */
 export function ensureAgentsCatalog(): Promise<AgentDef[]> {
   if (loaded) return Promise.resolve(agentsCache.value)
-  if (!loadPromise) {
-    loadPromise = listAgents()
-      .then(list => {
-        agentsCache.value = list
-        loaded = true
-        return list
-      })
-      .catch(e => {
-        loadPromise = null
-        throw e
-      })
-  }
-  return loadPromise
+  return fetchAgentsCatalog()
+}
+
+/**
+ * Force a fresh `listAgents()` fetch (e.g. after installing an expert plugin so its
+ * agent def with `baseAgentId` shows up). Concurrent callers share the in-flight
+ * request; `loaded` stays true only after a successful fetch.
+ */
+export function refreshAgentsCatalog(): Promise<AgentDef[]> {
+  loaded = false
+  return fetchAgentsCatalog()
 }
 
 export function useAgentsCatalog() {
@@ -50,9 +70,14 @@ export function uiForMessageAgent(
   agents: AgentDef[]
 ): ResolvedAgentUi {
   const id = agentId?.trim()
+  let ui: ResolvedAgentUi
   if (id) {
     const a = agents.find(x => x.id === id)
-    if (a) return resolveAgentUi(a, settings)
+    ui = a ? resolveAgentUi(a, settings) : resolveLeadAgentUi(settings, agents)
+  } else {
+    ui = resolveLeadAgentUi(settings, agents)
   }
-  return resolveLeadAgentUi(settings, agents)
+  // 专家消息：后端 agentId 是 base agent，agentName 才是专家名（如「三维造物师」）。
+  const name = agentName?.trim()
+  return name ? { ...ui, composerLabel: name } : ui
 }

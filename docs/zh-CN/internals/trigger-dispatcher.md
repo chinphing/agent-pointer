@@ -78,6 +78,8 @@
 
 **孤儿 reconcile**：服务启动与每 30s 扫一遍——终态仍占槽则 `force_release_run`；DB 仍为 `queued` 但内存无 cancel token / waiter 的行标为 `cancelled`。
 
+**启动收尾中断回合**：`runs_reconcile_interrupted` 只处理**本次启动时仍为 queued/running** 的会话，把残留 `streaming` / 在途工具调用收成终态。`runs.error = interrupted by server restart` 会永久留在行上，不能再按这个字符串把历史上所有中断会话拉回启动路径，否则大会话库每次启动都会重扫数百 MB JSON。旧库里已经取消、但消息仍停在执行中的残留，由一次性后台修补 `repair_historical_interrupted_messages_once` 处理，完成标记写在 `store_meta.interrupted_message_repair_v1`。
+
 子智能体：用户取消时 `run_subagent` 必须让父 tool pass `Err("已停止生成")`，不能把取消收成 `ERROR` 文本再开下一轮 LLM。并行 self-fork 在取消后不再阻塞在子智能体并发信号量上。
 
 ### 聊天会话出站队列（对齐 Hermes `busy_input_mode: queue`）

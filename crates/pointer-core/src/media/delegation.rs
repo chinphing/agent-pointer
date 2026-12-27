@@ -2,7 +2,7 @@
 
 use crate::models::{ChatMessage, MediaAttachment, Role};
 
-use super::attachment_lookup::{find_attachment_by_id, find_attachment_by_media_ref};
+use super::manager::AttachmentManager;
 use super::manifest::{
     attachment_has_remote, attachment_local_abs_path, format_user_attachments_api_manifest,
 };
@@ -144,7 +144,9 @@ fn resolve_one_spec(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match find_attachment_by_media_ref(conversation_id, ref_uri) {
+        match AttachmentManager::new()
+            .and_then(|manager| manager.find_by_media_ref(conversation_id, ref_uri))
+        {
             Ok(Some(att)) => return Some(att),
             Ok(None) => {
                 log::warn!("delegation: attachment ref not found: {ref_uri}");
@@ -160,7 +162,8 @@ fn resolve_one_spec(
                 return Some(att);
             }
         }
-        match find_attachment_by_id(conversation_id, id) {
+        match AttachmentManager::new().and_then(|manager| manager.find_by_id(conversation_id, id))
+        {
             Ok(Some(att)) => return Some(att),
             Ok(None) => {}
             Err(error) => {

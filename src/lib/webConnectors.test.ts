@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   listConnectors,
+  getConnector,
   rescanConnectors,
   enableConnector,
   disableConnector,
+  unbindConnector,
   authorizeConnector,
   connectorCliStatus,
   connectorCliInstall,
@@ -14,7 +16,12 @@ import {
   connectorCliLogout,
   listConnectorMarket,
   installConnectorFromMarket,
-  importConnectorLocal
+  connectorMarketAvatarPath,
+  skillOrgAvatarPath,
+  getSkillDetailContent,
+  orgPluginAvatarPath,
+  importConnectorLocal,
+  refreshOrgCatalog
 } from './web'
 
 /** 连接器 API 的前端封装：路径、方法与参数编码必须与 pointer-server 路由一致。 */
@@ -47,6 +54,13 @@ describe('web connector API', () => {
     expect((init?.method ?? 'GET').toUpperCase()).toBe('GET')
   })
 
+  it('loads a connector detail from GET /api/connectors/:id', async () => {
+    await getConnector('a/b')
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/connectors/a%2Fb')
+    expect((init?.method ?? 'GET').toUpperCase()).toBe('GET')
+  })
+
   it('posts rescan to /api/connectors/rescan and returns the scanned count', async () => {
     fetchMock.mockImplementation(
       async () =>
@@ -67,6 +81,11 @@ describe('web connector API', () => {
     await disableConnector('getnote')
     call = lastCall()
     expect(call.url.pathname).toBe('/api/connectors/getnote/disable')
+    expect(call.init?.method).toBe('POST')
+
+    await unbindConnector('a/b')
+    call = lastCall()
+    expect(call.url.pathname).toBe('/api/connectors/a%2Fb/unbind')
     expect(call.init?.method).toBe('POST')
   })
 
@@ -114,12 +133,52 @@ describe('web connector API', () => {
     expect(init?.method).toBe('POST')
   })
 
+  it('returns the local market avatar route with an encoded slug', async () => {
+    await expect(connectorMarketAvatarPath('a/b')).resolves.toBe(
+      '/api/connectors/market/a%2Fb/avatar'
+    )
+  })
+
+  it('returns the local org-skill avatar route with an encoded slug', async () => {
+    await expect(skillOrgAvatarPath('a/b')).resolves.toBe('/api/skills/available/a%2Fb/avatar')
+  })
+
+  it('reads skill detail content via POST /api/skills/detail with a key body', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ body: '# 正文', path: '/skills/travel/SKILL.md' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    )
+    await expect(getSkillDetailContent('travel')).resolves.toEqual({
+      body: '# 正文',
+      path: '/skills/travel/SKILL.md'
+    })
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/skills/detail')
+    expect(init?.method).toBe('POST')
+    expect(JSON.parse(String(init?.body))).toEqual({ key: 'travel' })
+  })
+
+  it('returns the local org-plugin avatar route with an encoded slug', async () => {
+    await expect(orgPluginAvatarPath('a/b')).resolves.toBe('/api/plugins/org/a%2Fb/avatar')
+  })
+
   it('imports a local connector with a JSON path body', async () => {
     await importConnectorLocal('/tmp/connector')
     const { url, init } = lastCall()
     expect(url.pathname).toBe('/api/connectors/import-local')
     expect(init?.method).toBe('POST')
     expect(JSON.parse(String(init?.body))).toEqual({ path: '/tmp/connector' })
+  })
+
+  it('refreshes the org catalog via POST /api/org/refresh and tolerates 204', async () => {
+    fetchMock.mockImplementation(async () => new Response(null, { status: 204 }))
+    await expect(refreshOrgCatalog()).resolves.toBeUndefined()
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/org/refresh')
+    expect(init?.method).toBe('POST')
   })
 
   it('passes through CLI status streaming fields', async () => {

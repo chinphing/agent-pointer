@@ -13,6 +13,7 @@ import { computed, ref, watch } from 'vue'
 import { useNotice } from '../lib/notice'
 import { useI18n } from 'vue-i18n'
 import { api, errText } from '../api'
+import { tierModelOptionsForScene } from '../lib/tierModelFilter'
 
 const { t } = useI18n()
 
@@ -42,6 +43,8 @@ const GROUPS = [
       { key: 'image', labelKey: 'tier.scene_image', group: 'mediaUnderstanding' },
       { key: 'audio', labelKey: 'tier.scene_audio', group: 'mediaUnderstanding' },
       { key: 'video', labelKey: 'tier.scene_video', group: 'mediaUnderstanding' },
+      { key: 'image', labelKey: 'tier.scene_imageGeneration', group: 'mediaGeneration' },
+      { key: 'video', labelKey: 'tier.scene_videoGeneration', group: 'mediaGeneration' },
     ],
   },
 ]
@@ -104,21 +107,33 @@ const providerSlugById = computed(() => {
 const modelOptions = computed(() =>
   (props.models || [])
     .filter((m: any) => providerSlugById.value[m.parentId])
-    .map((m: any) => ({
-      slug: m.slug,
-      label: m.name || m.slug,
-      providerId: providerSlugById.value[m.parentId],
-    }))
+    .map((m: any) => {
+      const payload = m.payload || {}
+      return {
+        slug: m.slug,
+        label: m.name || m.slug,
+        providerId: providerSlugById.value[m.parentId],
+        caps: {
+          canGenerateImage: payload.canGenerateImage === true,
+          canGenerateVideo: payload.canGenerateVideo === true,
+        },
+      }
+    })
 )
+
+function modelOptionsFor(group: string, scene: string) {
+  return tierModelOptionsForScene(modelOptions.value, group, scene)
+}
 
 /**
  * 单模型（无档位）的分组：
  * - `mediaUnderstanding.<类型>`：媒体理解
+ * - `mediaGeneration.<类型>`：图片/视频生成
  * - `agentDefaultModels.<agent>`：各 agent 的默认模型（形状与媒体同款）
  * - `webSearchLlm`：联网搜索只有一份，直接挂顶层
  */
 const FLAT_GROUP = 'mediaUnderstanding'
-const FLAT_GROUPS = new Set([FLAT_GROUP, 'agentDefaultModels'])
+const FLAT_GROUPS = new Set([FLAT_GROUP, 'mediaGeneration', 'agentDefaultModels'])
 const FLAT_TOP = 'webSearchLlm'
 
 function isFlat(group: string) {
@@ -390,7 +405,7 @@ async function createDefault() {
                 @change="setModel(s.key, s.group, '', ($event.target as HTMLSelectElement).value)"
               >
                 <option value="">{{ t('tier.inherit') }}</option>
-                <option v-for="m in modelOptions" :key="m.slug" :value="m.slug">{{ m.label }}</option>
+                <option v-for="m in modelOptionsFor(s.group, s.key)" :key="m.slug" :value="m.slug">{{ m.label }}</option>
               </select>
               <select
                 v-if="modelOf(s.key, s.group, '')"

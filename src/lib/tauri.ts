@@ -380,6 +380,35 @@ export async function listAvailableOrgSkills(): Promise<
   return await invoke<import('../types/chat').AvailableOrgSkill[]>('list_available_org_skills')
 }
 
+/** 按需查询若干平台技能键是否已落盘（下载轮询用；只读内存注册表，不重扫）。 */
+export async function getOrgSkillInstallStatus(
+  keys: string[]
+): Promise<import('../types/chat').OrgSkillInstallStatus[]> {
+  return await invoke<import('../types/chat').OrgSkillInstallStatus[]>(
+    'org_skill_install_status',
+    { keys }
+  )
+}
+
+/** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
+export async function refreshOrgCatalog(): Promise<void> {
+  await invoke('refresh_org_catalog')
+}
+
+/** 设置页技能详情正文：读 `SKILL.md`（未安装且无缓存时返回空正文）。 */
+export async function getSkillDetailContent(
+  key: string
+): Promise<import('../types/chat').SkillDetailContent> {
+  return await invoke<import('../types/chat').SkillDetailContent>('skill_detail_content', { key })
+}
+
+/** 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地缓存，不联网）。 */
+export async function getOrgRecommendations(): Promise<
+  import('../types/chat').OrgRecommendations
+> {
+  return await invoke<import('../types/chat').OrgRecommendations>('get_org_recommendations')
+}
+
 export async function importSkillZip(file: File): Promise<SkillImportResult> {
   const data = Array.from(new Uint8Array(await file.arrayBuffer()))
   return await invoke<SkillImportResult>('import_skill_zip', { zipData: data })
@@ -457,6 +486,11 @@ export async function listConnectors(): Promise<ConnectorView[]> {
   return await invoke<ConnectorView[]>('list_connectors')
 }
 
+/** 单个连接器详情：列表只返回元数据，技能名 / 工具名打开详情时按需读取。 */
+export async function getConnector(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('get_connector', { connectorId })
+}
+
 /** 重新扫描连接器包目录：运行中新导入的包重扫后才会出现在列表里。返回扫描到的数量。 */
 export async function rescanConnectors(): Promise<number> {
   return await invoke<number>('rescan_connectors')
@@ -468,6 +502,11 @@ export async function enableConnector(connectorId: string): Promise<ConnectorVie
 
 export async function disableConnector(connectorId: string): Promise<ConnectorView> {
   return await invoke<ConnectorView>('disable_connector', { connectorId })
+}
+
+/** 解绑连接器：撤销远端授权并清除本地凭据。 */
+export async function unbindConnector(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('unbind_connector', { connectorId })
 }
 
 export async function authorizeConnector(connectorId: string): Promise<ConnectorAuthorizeStart> {
@@ -508,6 +547,18 @@ export async function listConnectorMarket(): Promise<ConnectorMarketCatalog> {
 
 export async function installConnectorFromMarket(slug: string): Promise<ConnectorView> {
   return await invoke<ConnectorView>('connector_market_install', { slug })
+}
+
+export async function connectorMarketAvatarPath(slug: string): Promise<string | null> {
+  return await invoke<string | null>('connector_market_avatar', { slug })
+}
+
+export async function skillOrgAvatarPath(slug: string): Promise<string | null> {
+  return await invoke<string | null>('skill_org_avatar', { slug })
+}
+
+export async function orgPluginAvatarPath(slug: string): Promise<string | null> {
+  return await invoke<string | null>('org_plugin_avatar', { slug })
 }
 
 export async function importConnectorLocal(path: string): Promise<ConnectorView> {
@@ -1154,6 +1205,12 @@ export async function revealWebhookSourceToken(
 
 export async function listOrgPlugins(): Promise<import('../types/plugin').OrgPluginView[]> {
   return await invoke<import('../types/plugin').OrgPluginView[]>('list_org_plugins')
+}
+
+export async function previewOrgPlugin(
+  slug: string
+): Promise<import('../types/plugin').OrgPluginPreview> {
+  return await invoke<import('../types/plugin').OrgPluginPreview>('preview_org_plugin', { slug })
 }
 
 export async function installOrgPlugin(slug: string): Promise<void> {

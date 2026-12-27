@@ -7,8 +7,8 @@ use serde::Serialize;
 use crate::media::layout::parse_storage_rel;
 use crate::media::reply_attachments::{infer_attachment_kind, infer_attachment_mime};
 use crate::media::store::{
-    media_abs_path_unscoped, save_attachment_bytes, short_attachment_id_from_sandbox_rel,
-    SESSION_SANDBOXES_PREFIX,
+    media_abs_path_unscoped, save_attachment_bytes_with_source,
+    short_attachment_id_from_sandbox_rel, SESSION_SANDBOXES_PREFIX,
 };
 use crate::models::MediaAttachment;
 use crate::storage::sanitize_storage_dir_segment;
@@ -49,7 +49,8 @@ pub fn save_webhook_upload(
     }
     let kind = infer_attachment_kind(file_name);
     let mime_type = infer_attachment_mime(file_name, mime_hint);
-    let storage_rel_path = save_attachment_bytes(conversation_id, "webhook", bytes, file_name)?;
+    let storage_rel_path =
+        save_attachment_bytes_with_source(conversation_id, bytes, file_name, "webhook")?;
     let attachment_id = short_attachment_id_from_sandbox_rel(&storage_rel_path)
         .ok_or_else(|| anyhow!("saved webhook attachment has no short ID"))?;
     log::info!(
@@ -143,6 +144,23 @@ fn validate_storage_rel_for_conversation(conversation_id: &str, rel: &str) -> Re
     if conv.is_empty() {
         anyhow::bail!("invalid conversationId");
     }
+    // New id-bucket layout (`data:attachments/{id[..4]}/{id}_{name}`): the second
+    // segment is an id prefix, so ownership comes from the attachments row.
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(rel) {
+        if let Some(id) = crate::media::layout::bucketed_attachment_id_from_user_rel(&stored) {
+            let manager = crate::media::manager::AttachmentManager::new()?;
+            let record = manager
+                .get(&id)?
+                .ok_or_else(|| anyhow!("unknown attachment id `{id}`"))?;
+            let scope = crate::media::scope::MediaScope::for_conversation(conversation_id)?;
+            if !crate::media::manager::record_visible_to_scope(&record, &scope) {
+                anyhow::bail!(
+                    "storageRelPath must be under this webhook conversation (attachment `{id}` belongs to another owner)"
+                );
+            }
+            return Ok(());
+        }
+    }
     let parsed = parse_storage_rel(rel)?;
     if parsed.conversation_segment != conv {
         anyhow::bail!(
@@ -214,19 +232,24 @@ mod tests {
         let saved =
             save_webhook_upload(&conv, "note.txt", Some("text/plain"), b"via-env").expect("save");
 
-        // 落盘坐标由环境给：`data_root()/attachments/{conv}`，与 rel 的编码一致。
+        // 落盘坐标由环境给：新布局 `data_root()/attachments/{id[..4]}/{id}_{name}`，
+        // 与 rel 的编码一致（第二段是 id 前缀，不是会话 id）。
         let env = crate::env::session_env::user_host_view_env_for("", &conv)
             .expect("user volume env");
-        let conv_seg = sanitize_storage_dir_segment(conv.trim());
+        let bucket = &saved.attachment_id[..4];
         let file_name = saved
             .storage_rel_path
             .rsplit('/')
             .next()
             .expect("stored file name");
+        assert_eq!(
+            saved.storage_rel_path,
+            format!("data:attachments/{bucket}/{file_name}")
+        );
         let file = env
             .data_root()
             .join("attachments")
-            .join(&conv_seg)
+            .join(bucket)
             .join(file_name);
         assert_eq!(
             env.read_file(&file).expect("read via env"),

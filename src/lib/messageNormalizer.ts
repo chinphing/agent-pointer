@@ -206,6 +206,63 @@ export function cronPromptParts(message: ChatMessage): CronPromptParts | null {
   return splitCronPromptText(message.content)
 }
 
+/** 用户消息末尾的 `<skill>` 注入块（后端 Codex 同款注入）。 */
+export interface InjectedSkillBlock {
+  name: string
+  path: string
+  body: string
+}
+
+const SKILL_OPEN_TAG = '<skill>'
+const SKILL_CLOSE_TAG = '</skill>'
+
+/**
+ * 解析用户消息末尾连续的 `<skill>` 注入块。
+ *
+ * 只识别块头含 `<name>` / `<path>` 两行的标准块；正文中间或普通文本里的
+ * `<skill>` / `</skill>` 不解析。返回 `userText`（剥掉块后的用户原文）与
+ * `skills`（按出现顺序）。
+ */
+export function splitSkillInjections(content: string | undefined): {
+  userText: string
+  skills: InjectedSkillBlock[]
+} {
+  let text = content ?? ''
+  const skills: InjectedSkillBlock[] = []
+  for (;;) {
+    const trimmedEnd = text.trimEnd()
+    if (!trimmedEnd.endsWith(SKILL_CLOSE_TAG)) break
+    const head = trimmedEnd.slice(0, trimmedEnd.length - SKILL_CLOSE_TAG.length)
+    let found: { start: number; skill: InjectedSkillBlock } | null = null
+    let searchEnd = head.length
+    while (searchEnd > 0) {
+      const pos = head.lastIndexOf(SKILL_OPEN_TAG, searchEnd - 1)
+      if (pos < 0) break
+      const inner = head.slice(pos + SKILL_OPEN_TAG.length).replace(/^[\r\n]+/, '')
+      const nl1 = inner.indexOf('\n')
+      const nameLine = nl1 < 0 ? inner : inner.slice(0, nl1)
+      const rest1 = nl1 < 0 ? '' : inner.slice(nl1 + 1)
+      const nl2 = rest1.indexOf('\n')
+      const pathLine = nl2 < 0 ? rest1 : rest1.slice(0, nl2)
+      const body = nl2 < 0 ? '' : rest1.slice(nl2 + 1)
+      const nameMatch = /^<name>([\s\S]*?)<\/name>$/.exec(nameLine)
+      const pathMatch = /^<path>([\s\S]*?)<\/path>$/.exec(pathLine)
+      if (nameMatch && pathMatch) {
+        found = {
+          start: pos,
+          skill: { name: nameMatch[1], path: pathMatch[1], body: body.trim() }
+        }
+        break
+      }
+      searchEnd = pos
+    }
+    if (!found) break
+    skills.unshift(found.skill)
+    text = head.slice(0, found.start).replace(/\s+$/, '')
+  }
+  return { userText: text, skills }
+}
+
 /** Hide model injection blocks from the user bubble (ASR under player, path hints, etc.). */
 export function userMessageDisplayContent(message: ChatMessage): string {
   if (message.uiBindings?.hostKind === IDLE_JOB_PUSH_HOST_KIND) {
@@ -213,9 +270,10 @@ export function userMessageDisplayContent(message: ChatMessage): string {
   }
   const cron = cronPromptParts(message)
   if (cron) return cron.taskPrompt
-  const bubble = message.uiBindings?.bubbleText?.trim()
-  if (bubble) return bubble
-  let content = stripSavedAttachmentHints(message.content?.trim() ?? '')
+  // bubbleText 一旦写入就以它为准（空字符串也生效，不回落 content）。
+  if (message.uiBindings?.bubbleText !== undefined) return message.uiBindings.bubbleText
+  const { userText } = splitSkillInjections(message.content)
+  let content = stripSavedAttachmentHints(userText.trim())
   content = stripOutboundMediaMarkers(content)
   if (!content) return ''
   const attachments = message.attachments ?? []

@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod curator;
 pub mod external;
 pub mod external_probe;
+pub mod inject;
 pub mod migrate;
 pub mod org_sync;
 pub mod provenance;
@@ -35,6 +36,15 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Default)]
 pub struct SkillRegistry {
     inner: RwLock<HashMap<String, SkillDef>>,
+}
+
+/// 技能原始正文（`<skill>` 块注入用，不带 `【Skill：…】` 装饰）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSkillInstructions {
+    pub name: String,
+    /// `SKILL.md` 的路径（按环境映射后的展示形态）；没有源目录时为 `None`。
+    pub path: Option<String>,
+    pub body: String,
 }
 
 impl SkillRegistry {
@@ -99,14 +109,26 @@ impl SkillRegistry {
     ) -> anyhow::Result<usize> {
         let external = external::load_external_skills(env)?;
         let platform = org_sync::platform_skill_ids();
-        let external: Vec<_> = external
+        // 平台技能按 slug 建目录，`SkillDef.id` 就是 slug：启用集合只按 id 判。
+        let mut external: Vec<_> = external
             .into_iter()
             .filter(|skill| {
-                !platform.contains(&skill.id)
-                    || enabled.contains(&skill.id)
-                    || skill.default_enabled
+                if !platform.contains(&skill.id) || skill.default_enabled {
+                    return true;
+                }
+                enabled.contains(&skill.id)
             })
             .collect();
+        // 包内没有 display_name 时，用平台目录的中文名补齐展示名（只做展示，不参与 id 匹配）。
+        let catalog_names = catalog_display_names();
+        for skill in &mut external {
+            if !skill.display_name.trim().is_empty() {
+                continue;
+            }
+            if let Some(name) = catalog_names.get(&skill.id) {
+                skill.display_name = name.clone();
+            }
+        }
         let count = external.len();
         let mut g = self.inner.write();
         g.retain(|_, s| s.builtin || s.plugin_id.is_some());
@@ -207,6 +229,23 @@ impl SkillRegistry {
         self.inner.read().get(id).cloned()
     }
 
+    /// 去重排序技能 id。id 就是注册表 key（slug），不做别名映射；注册表里
+    /// 找不到的 id 原样保留，交给上层报 missing。
+    pub fn canonicalize_ids(&self, ids: Vec<String>) -> Vec<String> {
+        let mut out = ids;
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// 单个 id 是否在注册表里；没有则返回 `None`。
+    pub fn resolve_id(&self, id: &str) -> Option<String> {
+        self.inner
+            .read()
+            .contains_key(id)
+            .then(|| id.to_string())
+    }
+
     pub fn progressive_context(
         &self,
         env: &dyn crate::env::Environment,
@@ -214,19 +253,18 @@ impl SkillRegistry {
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let g = self.inner.read();
         let mut missing = Vec::new();
-        let selected: Vec<_> = ids
-            .iter()
-            .filter_map(|id| match g.get(id) {
-                Some(skill) => Some(skill),
+        let mut selected = Vec::new();
+        for id in ids {
+            match g.get(id) {
+                Some(skill) => selected.push(skill.clone()),
                 None => {
                     log::warn!(
                         "skill_resolve: missing id={id}（注册表里没有：检查启用列表、企业默认启用或包是否下载）"
                     );
                     missing.push(id.clone());
-                    None
                 }
-            })
-            .collect();
+            }
+        }
         let mut prompts = Vec::new();
         if !ids.is_empty() {
             prompts.push(build_available_skills_prompt(env, &g, ids));
@@ -280,6 +318,43 @@ impl SkillRegistry {
         } else {
             self.read_resource(env, id, path)
         }
+    }
+
+    /// 读取技能原始正文（Codex 同款 `<skill>` 块注入用）。
+    ///
+    /// 与 [`Self::read`] 不同：不包 `【Skill：…】` 装饰、不附凭证提示；
+    /// 优先从源目录重新读 SKILL.md 并做 base dir 替换，没有源目录时回退
+    /// 注册表缓存的 `system_prompt`。读取失败返回 `Err`，由调用方决定跳过。
+    pub fn read_raw_instructions(
+        &self,
+        env: &dyn crate::env::Environment,
+        id: &str,
+    ) -> Result<RawSkillInstructions> {
+        let skill = self
+            .get(id)
+            .ok_or_else(|| anyhow!("未找到 Skill: {id}"))?;
+        let dir = skill
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let path = skill_manifest_path(env, &skill).map(|manifest| {
+            let compact = compact_skill_location(env, &manifest);
+            map_skill_location(env, &manifest, compact)
+        });
+        let (name, body) = match dir {
+            Some(dir) => {
+                let (disk_name, raw_body) =
+                    external::read_skill_instructions_from_dir(env, Path::new(dir))
+                        .map_err(|e| anyhow!("读取 Skill 失败 ({id}): {e:#}"))?;
+                (
+                    disk_name,
+                    substitute_base_dir_in_skill_body(&raw_body, Path::new(dir)),
+                )
+            }
+            None => (skill.name.clone(), skill.system_prompt.clone()),
+        };
+        Ok(RawSkillInstructions { name, path, body })
     }
 
     fn load_instructions(&self, env: &dyn crate::env::Environment, id: &str) -> Result<String> {
@@ -486,6 +561,17 @@ fn escape_xml_attr(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn catalog_display_names() -> HashMap<String, String> {
+    org_sync::read_catalog_cache(org_sync::PackageKind::Skill)
+        .into_iter()
+        .filter_map(|item| {
+            let slug = item.slug.trim().to_string();
+            let name = item.name.trim().to_string();
+            (!slug.is_empty() && !name.is_empty()).then_some((slug, name))
+        })
+        .collect()
+}
+
 fn build_available_skills_prompt(
     env: &dyn crate::env::Environment,
     registry: &HashMap<String, SkillDef>,
@@ -506,16 +592,18 @@ fn build_available_skills_prompt(
 
     let mut installed: Vec<_> = ids
         .iter()
-        .filter_map(|id| registry.get(id).map(|s| (id.as_str(), s)))
+        .filter_map(|id| registry.get(id).map(|skill| (id.as_str(), skill)))
         // P0-10：`disable-model-invocation` 与 `user-invocable=false` 的技能
         // 不进模型可见的 available_skills 提示；注册表条目保留，仍可显式 skill_read。
         .filter(|(_, s)| !s.disable_model_invocation && s.user_invocable)
         .collect();
-    installed.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    // `<name>` 是模型传给 `skill_read` 的 `skill_id`，必须用注册表 id（slug）；
+    // 展示名 `skill.name` 与 id 可能不同，不能混用。
+    installed.sort_by(|a, b| a.0.cmp(b.0));
 
-    for (_id, skill) in installed {
+    for (id, skill) in installed {
         lines.push("  <skill>".to_string());
-        lines.push(format!("    <name>{}</name>", escape_xml_attr(&skill.name)));
+        lines.push(format!("    <name>{}</name>", escape_xml_attr(id)));
         lines.push(format!(
             "    <description>{}</description>",
             escape_xml_attr(&skill.description)
@@ -550,7 +638,7 @@ fn build_available_skills_prompt(
     lines.join("\n")
 }
 
-fn substitute_base_dir_in_skill_body(body: &str, skill_dir: &Path) -> String {
+pub(crate) fn substitute_base_dir_in_skill_body(body: &str, skill_dir: &Path) -> String {
     let base = skill_dir.to_string_lossy();
     body.replace("{baseDir}", base.as_ref())
         .replace("${POINTER_SKILL_DIR}", base.as_ref())
@@ -661,6 +749,98 @@ mod tests {
         assert!(block.contains("<name>demo</name>"));
         assert!(block.contains("<location>/tmp/demo-skill/SKILL.md</location>"));
         assert!(block.contains("parent of `<location>`"));
+    }
+
+    /// 技能索引里的 `<name>` 必须是 `skill_read` 能用的 id（slug），
+    /// 不能用展示名 `name`：两者不同时模型会拿着显示名读不到技能。
+    #[test]
+    fn progressive_context_name_uses_skill_id_not_display_name() {
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "dev-expert".into(),
+            name: "编程专家".into(),
+            display_name: "编程专家".into(),
+            description: "d".into(),
+            ..Default::default()
+        });
+        let (prompts, _tools, missing) =
+            reg.progressive_context(crate::env::process_io().as_ref(), &["dev-expert".into()]);
+        assert!(missing.is_empty(), "missing: {missing:?}");
+        let block = &prompts[0];
+        assert!(block.contains("<name>dev-expert</name>"), "{block}");
+        assert!(!block.contains("<name>编程专家</name>"), "{block}");
+    }
+
+    #[test]
+    fn read_raw_instructions_returns_plain_body_with_manifest_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("raw-demo");
+        fs::create_dir_all(&skill_dir).expect("mkdir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: raw-demo\ndescription: d\n---\nUse {baseDir}/refs.\n",
+        )
+        .expect("write manifest");
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "raw-demo".into(),
+            name: "raw-demo".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: "cached".into(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            provenance: "user".into(),
+            mutable: true,
+            plugin_id: None,
+            default_enabled: false,
+            ..Default::default()
+        });
+        let raw = reg
+            .read_raw_instructions(crate::env::process_io().as_ref(), "raw-demo")
+            .expect("raw instructions");
+        assert_eq!(raw.name, "raw-demo");
+        assert_eq!(
+            raw.body.trim(),
+            format!("Use {}/refs.", skill_dir.to_string_lossy())
+        );
+        assert!(!raw.body.contains("【Skill："), "不应带装饰：{}", raw.body);
+        let path = raw.path.expect("manifest path");
+        assert!(path.ends_with("SKILL.md"), "{path}");
+    }
+
+    #[test]
+    fn read_raw_instructions_falls_back_to_system_prompt_and_errors_when_missing() {
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "cached-only".into(),
+            name: "Cached Only".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: "cached body".into(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: true,
+            resource_files: vec![],
+            source: None,
+            provenance: "system".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+            ..Default::default()
+        });
+        let raw = reg
+            .read_raw_instructions(crate::env::process_io().as_ref(), "cached-only")
+            .expect("fallback body");
+        assert_eq!(raw.name, "Cached Only");
+        assert_eq!(raw.body, "cached body");
+        assert!(raw.path.is_none());
+        assert!(reg
+            .read_raw_instructions(crate::env::process_io().as_ref(), "ghost")
+            .is_err());
     }
 
     #[test]

@@ -231,6 +231,7 @@ impl IdleJobPush {
             .ok()
             .flatten();
         let req = TriggerRequest {
+            turn_summons: None,
             run_id: None,
             idempotency_key: None,
             conversation_id: Some(conversation_id.to_string()),

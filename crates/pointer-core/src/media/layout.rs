@@ -7,6 +7,7 @@
 use anyhow::{bail, Result};
 
 use crate::session_sandbox::ANONYMOUS_SEGMENT;
+use crate::user_data_paths::{UserRelPath, UserRootKind};
 use crate::user_key::user_key;
 use crate::user_storage::user_storage_segment;
 
@@ -93,6 +94,39 @@ pub fn parse_storage_rel(storage_rel_path: &str) -> Result<ParsedMediaRel> {
             kind: None,
         }),
     }
+}
+
+/// New id-bucketed attachment layout: `data:attachments/{id[..4]}/{id}_{name}`.
+///
+/// Returns the 12-hex attachment id when `stored` matches the layout. The bucket
+/// segment is the id prefix, never a conversation id — callers must resolve the
+/// owner from the `attachments` table instead of treating it as a conversation.
+pub fn bucketed_attachment_id_from_user_rel(stored: &UserRelPath) -> Option<String> {
+    if stored.root != UserRootKind::Data {
+        return None;
+    }
+    let parts: Vec<&str> = stored
+        .rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let ["attachments", bucket, file] = parts.as_slice() else {
+        return None;
+    };
+    let (id, _) = file.split_once('_')?;
+    if id.len() != crate::media::store::SHORT_ATTACHMENT_ID_LEN
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let id = id.to_ascii_lowercase();
+    if bucket.len() != 4 || !bucket.eq_ignore_ascii_case(&id[..4]) {
+        return None;
+    }
+    Some(id)
 }
 
 /// 校验媒体路径属于 `actor`（新布局路径）。`actor = None` → **拒绝**。

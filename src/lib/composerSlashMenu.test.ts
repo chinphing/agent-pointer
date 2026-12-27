@@ -4,8 +4,14 @@ import {
   clampSlashMenuIndex,
   detectSlashTrigger,
   filterSlashSkills,
+  isSlashMenuSuppressed,
   moveSlashMenuIndex,
-  type SlashMenuSkill
+  reconcileSlashSuppression,
+  resetSlashSuppression,
+  slashTriggerKey,
+  suppressSlashTrigger,
+  type SlashMenuSkill,
+  type SlashSuppression
 } from './composerSlashMenu'
 
 describe('detectSlashTrigger', () => {
@@ -104,5 +110,61 @@ describe('menu index helpers', () => {
     expect(clampSlashMenuIndex(5, 3)).toBe(2)
     expect(clampSlashMenuIndex(-1, 3)).toBe(0)
     expect(clampSlashMenuIndex(1, 0)).toBe(0)
+  })
+})
+
+describe('Esc suppression (slashTriggerKey + reconcileSlashSuppression)', () => {
+  it('keys a trigger by start, end and query', () => {
+    expect(slashTriggerKey(null)).toBe('')
+    expect(slashTriggerKey({ start: 0, end: 3, query: 'al' })).toBe('0:3:al')
+  })
+
+  it('keeps suppressing the same /... token while the user keeps typing', () => {
+    const trigger = detectSlashTrigger('/al', 3)!
+    let suppression: SlashSuppression | null = suppressSlashTrigger(trigger)
+    // 继续打字：同一个 `/` 起点，query 变长，仍然压制。
+    const typed = detectSlashTrigger('/alph', 5)!
+    suppression = reconcileSlashSuppression(suppression, typed)
+    expect(isSlashMenuSuppressed(suppression, typed)).toBe(true)
+    // 删字也仍属同一个 token。
+    const deleted = detectSlashTrigger('/a', 2)!
+    suppression = reconcileSlashSuppression(suppression, deleted)
+    expect(isSlashMenuSuppressed(suppression, deleted)).toBe(true)
+  })
+
+  it('re-enables for a new slash after whitespace', () => {
+    const trigger = detectSlashTrigger('/al', 3)!
+    const suppression = suppressSlashTrigger(trigger)
+    const fresh = detectSlashTrigger('/al /', 5)!
+    expect(fresh.start).toBe(4)
+    const next = reconcileSlashSuppression(suppression, fresh)
+    expect(next).toBeNull()
+    expect(isSlashMenuSuppressed(next, fresh)).toBe(false)
+  })
+
+  it('clears suppression when the trigger disappears (input cleared / whitespace / caret left the token)', () => {
+    const trigger = detectSlashTrigger('/al', 3)!
+    const suppression = suppressSlashTrigger(trigger)
+    expect(reconcileSlashSuppression(suppression, detectSlashTrigger('', 0))).toBeNull()
+    expect(reconcileSlashSuppression(suppression, detectSlashTrigger('/al ', 4))).toBeNull()
+    // 清空后重新输入 `/` 是新起点（或从空状态出发）→ 菜单恢复。
+    const fresh = detectSlashTrigger('/', 1)!
+    expect(reconcileSlashSuppression(null, fresh)).toBeNull()
+    expect(isSlashMenuSuppressed(null, fresh)).toBe(false)
+  })
+
+  it('blur / focus resets suppression via resetSlashSuppression', () => {
+    const trigger = detectSlashTrigger('/al', 3)!
+    const suppression = suppressSlashTrigger(trigger)
+    expect(isSlashMenuSuppressed(suppression, trigger)).toBe(true)
+    const cleared = resetSlashSuppression()
+    expect(cleared).toBeNull()
+    expect(isSlashMenuSuppressed(cleared, trigger)).toBe(false)
+  })
+
+  it('does not treat a null trigger as suppressed', () => {
+    const suppression = suppressSlashTrigger({ start: 0, end: 3, query: 'al' })
+    expect(isSlashMenuSuppressed(suppression, null)).toBe(false)
+    expect(isSlashMenuSuppressed(null, null)).toBe(false)
   })
 })

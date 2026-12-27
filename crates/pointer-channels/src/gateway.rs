@@ -1,14 +1,16 @@
 use anyhow::Result;
 use parking_lot::RwLock;
 use pointer_core::chat_service::AppState;
+use pointer_core::process_entry::ProcessEntry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::weixin::context_token;
 use crate::config::{
-    load_all_owner_configs, load_channels_config, migrate_legacy_config_to, save_channels_config,
-    ChannelAccountConfig, ChannelsConfig, OwnerId, ScopedAccountKey,
+    load_all_owner_configs, load_channels_config, migrate_legacy_config_to,
+    migrate_owner_config_to, save_channels_config, ChannelAccountConfig, ChannelsConfig, OwnerId,
+    ScopedAccountKey,
 };
 use crate::monitor_supervisor::MonitorSupervisor;
 use crate::registration::{apply_registration_session_to_config, RegistrationSession};
@@ -33,11 +35,30 @@ pub struct ChannelGateway {
 impl ChannelGateway {
     pub fn new(core: Arc<AppState>, registry: ChannelRegistry) -> Result<Self> {
         pointer_core::tls::ensure_rustls_crypto_provider();
-        let legacy_owner = OwnerId::local_admin();
+        let is_desktop = core.entry == ProcessEntry::Desktop;
+        let legacy_owner = if is_desktop {
+            OwnerId::desktop(&core.active_platform_auth())
+        } else {
+            OwnerId::local_admin()
+        };
+        let pairing = PairingStore::new();
+        if is_desktop && legacy_owner != OwnerId::local_admin() {
+            let local_admin = OwnerId::local_admin();
+            if let Err(e) = migrate_owner_config_to(&local_admin, &legacy_owner) {
+                log::warn!("desktop channels config owner migration failed: {e:#}");
+            }
+            if let Err(e) = pairing.migrate_owner_to(&local_admin, &legacy_owner) {
+                log::warn!("desktop pairing owner migration failed: {e:#}");
+            }
+            if let Err(e) =
+                crate::credentials::migrate_owner_credentials_to(&local_admin, &legacy_owner)
+            {
+                log::warn!("desktop credentials owner migration failed: {e:#}");
+            }
+        }
         if let Err(e) = migrate_legacy_config_to(&legacy_owner) {
             log::warn!("legacy channels config migration failed: {e:#}");
         }
-        let pairing = PairingStore::new();
         if let Err(e) = pairing.migrate_legacy_to(&legacy_owner) {
             log::warn!("legacy pairing migration failed: {e:#}");
         }
@@ -72,6 +93,43 @@ impl ChannelGateway {
 
     pub fn registry(&self) -> &ChannelRegistry {
         &self.registry
+    }
+
+    /// Desktop channel owner: the current logged-in Pointer user id (falling
+    /// back to `local-admin` when no identity is available). `None` on server
+    /// entries, where channel config stays per platform user.
+    pub fn desktop_owner(&self) -> Option<OwnerId> {
+        (self.core.entry == ProcessEntry::Desktop)
+            .then(|| OwnerId::desktop(&self.core.active_platform_auth()))
+    }
+
+    /// Re-resolve the desktop owner after a login/session restore and move the
+    /// legacy `local-admin` config/pairing/credentials to it. Returns the new
+    /// owner when the in-memory config map changed and monitors should restart.
+    pub fn sync_desktop_owner(&self) -> Result<Option<OwnerId>> {
+        if self.core.entry != ProcessEntry::Desktop {
+            return Ok(None);
+        }
+        let owner = OwnerId::desktop(&self.core.active_platform_auth());
+        let local_admin = OwnerId::local_admin();
+        let mut changed = false;
+        if owner != local_admin {
+            changed |= migrate_owner_config_to(&local_admin, &owner)?;
+            self.pairing.migrate_owner_to(&local_admin, &owner)?;
+            crate::credentials::migrate_owner_credentials_to(&local_admin, &owner)?;
+        }
+        changed |= migrate_legacy_config_to(&owner)?;
+        self.pairing.migrate_legacy_to(&owner)?;
+        self.pairing.load_all()?;
+        if changed {
+            let cfg = load_channels_config(&owner)?;
+            let mut configs = self.configs.write();
+            configs.insert(owner.as_str().to_string(), cfg);
+            if owner != local_admin {
+                configs.remove(local_admin.as_str());
+            }
+        }
+        Ok(changed.then_some(owner))
     }
 
     /// Test-only gateway with in-memory pairing state (no app-data writes).

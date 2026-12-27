@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { createApp, nextTick, type App } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -31,7 +33,11 @@ const chatMock = vi.hoisted(() => ({
 
 vi.mock('../../stores/chat', () => ({ useChatStore: () => chatMock }))
 vi.mock('../../lib/webBranding', () => ({ resolveBrandName: () => 'Pointer' }))
-vi.mock('../../lib/api', () => ({ createProject: vi.fn() }))
+vi.mock('../../lib/api', () => ({
+  createProject: vi.fn(),
+  getConversationSummons: vi.fn(),
+  setConversationSummons: vi.fn()
+}))
 vi.mock('../layout/WindowDragRegion.vue', () => ({
   default: { name: 'WindowDragRegion', template: '<div class="drag-region"><slot /></div>' }
 }))
@@ -126,5 +132,19 @@ describe('workspacePanel store git branch cache', () => {
     store.setGitBranch('/ws', 'c1', '')
     expect(store.gitBranchFor('/ws', 'c1')).toBe('')
     expect(store.gitBranchFor('/ws', 'c2')).toBe('dev')
+  })
+})
+
+describe('ChatTopBar skill directory select', () => {
+  it('clears the conversation expert summon after switching to coder', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/components/chat/ChatTopBar.vue'), 'utf8')
+    const start = src.indexOf('async function onSkillDirectorySelect')
+    const end = src.indexOf('const workspaceChooserOpen', start)
+    const body = src.slice(start, end)
+    const switchAt = body.indexOf("chat.setConversationAgent('coder')")
+    const clearAt = body.indexOf('await clearConversationSummonExpert(chat.current?.id)')
+    expect(body).toContain('if (ok && !projectLocked.value) {')
+    expect(switchAt).toBeGreaterThan(-1)
+    expect(clearAt).toBeGreaterThan(switchAt)
   })
 })

@@ -12,6 +12,8 @@ use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::models::MediaAttachment;
+
 /// Recurring schedule stored as a 6-field cron expression.
 pub const SCHEDULE_KIND_CRON: &str = "cron";
 /// One-shot delay / absolute time; soft-completes after fire (row kept, disabled).
@@ -63,6 +65,16 @@ pub struct CronJobRecord {
     /// `agentPerformanceModes` → `standard`). Write paths validate the value;
     /// legacy rows read back as `None`, so their behaviour is unchanged.
     pub performance_mode: Option<String>,
+    /// Task-level expert plugin id. Passed to the runtime as a one-turn
+    /// summons override; never read from / written to the conversation's
+    /// `session_summons`.
+    pub expert_id: Option<String>,
+    /// Task-level skill references (normalized: trimmed, non-empty, deduped).
+    pub skill_ids: Vec<String>,
+    /// Task attachments injected into the user message on each run. Only the
+    /// runtime-relevant fields are stored (`contentBase64` / `localAbsPath`
+    /// are cleared before writing).
+    pub attachments: Vec<MediaAttachment>,
 }
 
 /// Input for creating a new cron job.
@@ -100,6 +112,106 @@ pub struct NewCronJob<'a> {
     /// with [`crate::mode_llm::parse_performance_mode`] before insert; `None` /
     /// empty is stored as NULL (= follow the agent default chain).
     pub performance_mode: Option<&'a str>,
+    /// Task-level expert plugin id. `None` / empty is stored as NULL.
+    pub expert_id: Option<&'a str>,
+    /// Task-level skill references; normalized before insert (trim / drop
+    /// empty / dedupe).
+    pub skill_ids: &'a [String],
+    /// Task attachments. `contentBase64` / `localAbsPath` are cleared before
+    /// the JSON is written to the row.
+    pub attachments: &'a [MediaAttachment],
+}
+
+/// Dedicated conversation id that owns a cron job's uploaded attachments:
+/// `cronjob-{job_id}`. Uploads for a job use this conversation id so
+/// `ensure_session_user_id` puts the files under the job owner's user tree.
+pub fn attachment_conversation_id(job_id: &str) -> String {
+    format!("cronjob-{}", job_id.trim())
+}
+
+/// Normalize skill ids: trim, drop empty, dedupe (first-seen order kept).
+pub fn normalize_skill_ids(ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(ids.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Parse the `skill_ids` column (JSON array text). Tolerates NULL / empty /
+/// corrupt values (corrupt logs a warning and yields an empty list).
+pub fn parse_skill_ids_json(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<String>>(raw) {
+        Ok(ids) => normalize_skill_ids(&ids),
+        Err(err) => {
+            log::warn!("cron_jobs: corrupt skill_ids JSON: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// Parse the `attachments` column (JSON array of [`MediaAttachment`]).
+/// Tolerates NULL / empty / corrupt values; `contentBase64` is always cleared.
+pub fn parse_attachments_json(raw: Option<&str>) -> Vec<MediaAttachment> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<MediaAttachment>>(raw) {
+        Ok(mut list) => {
+            for att in &mut list {
+                att.content_base64 = None;
+                att.local_abs_path = None;
+            }
+            list
+        }
+        Err(err) => {
+            log::warn!("cron_jobs: corrupt attachments JSON: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// Storage-safe copy of task attachments: bulky `contentBase64` and
+/// machine-specific `localAbsPath` never go into the `cron_jobs` row (both are
+/// re-derived at runtime from `storageRelPath`).
+pub fn attachments_for_storage(attachments: &[MediaAttachment]) -> Vec<MediaAttachment> {
+    attachments
+        .iter()
+        .map(|att| {
+            let mut copy = att.clone();
+            copy.content_base64 = None;
+            copy.local_abs_path = None;
+            copy
+        })
+        .collect()
+}
+
+fn serialize_skill_ids_json(ids: &[String]) -> Option<String> {
+    let normalized = normalize_skill_ids(ids);
+    if normalized.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&normalized).ok()
+    }
+}
+
+fn serialize_attachments_json(attachments: &[MediaAttachment]) -> Option<String> {
+    let stored = attachments_for_storage(attachments);
+    if stored.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&stored).ok()
+    }
 }
 
 /// Derive the stable cron session *key* for a job (`cron:{job_id}`). This is
@@ -221,12 +333,18 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
         .origin_conversation_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let expert_id = job
+        .expert_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let skill_ids_json = serialize_skill_ids_json(job.skill_ids);
+    let attachments_json = serialize_attachments_json(job.attachments);
     let affected = conn.execute(
         "INSERT OR IGNORE INTO cron_jobs
            (id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, prompt_text,
             lead_agent_id, enabled, next_run_at_ms, created_at_ms, deliver, owner_user_id,
-            performance_mode, origin_conversation_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            performance_mode, origin_conversation_id, expert_id, skill_ids, attachments)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             job.id,
             job.label,
@@ -243,6 +361,9 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
             owner_user_id,
             performance_mode,
             origin_conversation_id,
+            expert_id,
+            skill_ids_json,
+            attachments_json,
         ],
     )?;
     if affected == 0 {
@@ -266,7 +387,8 @@ pub fn list_due(conn: &Connection, now_ms: i64) -> Result<Vec<CronJobRecord>> {
         "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
                 next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                performance_mode, origin_conversation_id
+                performance_mode, origin_conversation_id,
+                expert_id, skill_ids, attachments
            FROM cron_jobs
           WHERE enabled = 1
             AND (next_run_at_ms IS NULL OR next_run_at_ms <= ?1)",
@@ -283,7 +405,8 @@ pub fn list_all(conn: &Connection) -> Result<Vec<CronJobRecord>> {
         "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
                 next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                performance_mode, origin_conversation_id
+                performance_mode, origin_conversation_id,
+                expert_id, skill_ids, attachments
            FROM cron_jobs
           ORDER BY created_at_ms ASC",
     )?;
@@ -299,7 +422,8 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<CronJobRecord>> {
             "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                     prompt_text, lead_agent_id, enabled, last_run_at_ms,
                     next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                    performance_mode, origin_conversation_id
+                    performance_mode, origin_conversation_id,
+                    expert_id, skill_ids, attachments
                FROM cron_jobs WHERE id = ?1",
             params![id],
             row_to_record,
@@ -415,6 +539,18 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobRecord> {
         owner_user_id: r.get(15)?,
         performance_mode: r.get(16)?,
         origin_conversation_id: r.get(17)?,
+        expert_id: r
+            .get::<_, Option<String>>(18)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        skill_ids: {
+            let raw: Option<String> = r.get(19)?;
+            parse_skill_ids_json(raw.as_deref())
+        },
+        attachments: {
+            let raw: Option<String> = r.get(20)?;
+            parse_attachments_json(raw.as_deref())
+        },
     })
 }
 
@@ -454,6 +590,12 @@ pub struct CronJobView {
     /// Per-job model tier (`fast` / `standard` / `expert`); serialized as
     /// `performanceMode`. `None` = follow the agent default chain.
     pub performance_mode: Option<String>,
+    /// Task-level expert plugin id (serialized as `expertId`).
+    pub expert_id: Option<String>,
+    /// Task-level skill references (serialized as `skillIds`).
+    pub skill_ids: Vec<String>,
+    /// Task attachments injected into each run's user message.
+    pub attachments: Vec<MediaAttachment>,
 }
 
 impl CronJobView {
@@ -495,6 +637,9 @@ impl CronJobView {
             last_delivery_error: r.last_delivery_error.clone(),
             owner_user_id: r.owner_user_id.clone(),
             performance_mode: r.performance_mode.clone(),
+            expert_id: r.expert_id.clone(),
+            skill_ids: r.skill_ids.clone(),
+            attachments: r.attachments.clone(),
         }
     }
 }
@@ -587,7 +732,8 @@ pub fn find_by_session_id(conn: &Connection, session_id: &str) -> Result<Option<
             "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                     prompt_text, lead_agent_id, enabled, last_run_at_ms,
                     next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                    performance_mode, origin_conversation_id
+                    performance_mode, origin_conversation_id,
+                    expert_id, skill_ids, attachments
                FROM cron_jobs
               WHERE current_session_id = ?1 OR conversation_id = ?1
               LIMIT 1",
@@ -610,6 +756,13 @@ pub struct UpdateCronJob<'a> {
     pub lead_agent_id: Option<&'a str>,
     /// Friendly schedule string or 6-field cron expression.
     pub schedule: Option<&'a str>,
+    /// `Some("")` clears the task-level expert; `None` leaves it unchanged.
+    pub expert_id: Option<&'a str>,
+    /// `Some(&[])` clears the task-level skill references; `None` leaves them
+    /// unchanged.
+    pub skill_ids: Option<&'a [String]>,
+    /// `Some(&[])` clears the task attachments; `None` leaves them unchanged.
+    pub attachments: Option<&'a [MediaAttachment]>,
 }
 
 /// Update editable content fields (label / prompt / agent / schedule).
@@ -638,6 +791,29 @@ pub fn update_job(conn: &Connection, id: &str, fields: &UpdateCronJob<'_>) -> Re
     let lead_agent_id = match fields.lead_agent_id {
         Some(v) => Some(v.trim().to_string()).filter(|s| !s.is_empty()),
         None => current.lead_agent_id.clone(),
+    };
+
+    let expert_id = match fields.expert_id {
+        Some(v) => Some(v.trim().to_string()).filter(|s| !s.is_empty()),
+        None => current.expert_id.clone(),
+    };
+    let skill_ids = match fields.skill_ids {
+        Some(ids) => normalize_skill_ids(ids),
+        None => current.skill_ids.clone(),
+    };
+    let attachments = match fields.attachments {
+        Some(list) => attachments_for_storage(list),
+        None => current.attachments.clone(),
+    };
+    let skill_ids_json = if skill_ids.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&skill_ids)?)
+    };
+    let attachments_json = if attachments.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&attachments)?)
     };
 
     let mut cron_expr = current.cron_expr.clone();
@@ -692,7 +868,10 @@ pub fn update_job(conn: &Connection, id: &str, fields: &UpdateCronJob<'_>) -> Re
                 cron_expr = ?5,
                 schedule_kind = ?6,
                 schedule_raw = ?7,
-                next_run_at_ms = ?8
+                next_run_at_ms = ?8,
+                expert_id = ?9,
+                skill_ids = ?10,
+                attachments = ?11
           WHERE id = ?1",
         params![
             id,
@@ -702,15 +881,21 @@ pub fn update_job(conn: &Connection, id: &str, fields: &UpdateCronJob<'_>) -> Re
             cron_expr,
             schedule_kind,
             schedule_raw,
-            next_run_at_ms
+            next_run_at_ms,
+            expert_id,
+            skill_ids_json,
+            attachments_json
         ],
     )?;
     if affected > 0 {
         log::info!(
-            "cron_jobs: id={} updated label={:?} schedule={:?}",
+            "cron_jobs: id={} updated label={:?} schedule={:?} expert={:?} skills={} attachments={}",
             id,
             fields.label,
-            fields.schedule
+            fields.schedule,
+            expert_id,
+            skill_ids.len(),
+            attachments.len()
         );
     }
     Ok(affected > 0)
@@ -777,7 +962,10 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
            last_delivery_error TEXT,
            owner_user_id TEXT,
            performance_mode TEXT,
-           origin_conversation_id TEXT
+           origin_conversation_id TEXT,
+           expert_id TEXT,
+           skill_ids TEXT,
+           attachments TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_cron_jobs_by_conv
            ON cron_jobs(conversation_id);",
@@ -785,6 +973,9 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
     migrate_owner_user_id(conn)?;
     migrate_performance_mode(conn)?;
     migrate_origin_conversation_id(conn)?;
+    migrate_expert_id(conn)?;
+    migrate_skill_ids(conn)?;
+    migrate_attachments(conn)?;
     Ok(())
 }
 
@@ -849,6 +1040,39 @@ fn migrate_origin_conversation_id(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Add the `expert_id` column (task-level expert plugin id). Existing rows stay
+/// NULL (= no expert override).
+fn migrate_expert_id(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "cron_jobs", "expert_id")? {
+        return Ok(());
+    }
+    super::add_column_if_missing(conn, "cron_jobs", "expert_id", "TEXT")?;
+    log::info!("conversation_store: added cron_jobs.expert_id");
+    Ok(())
+}
+
+/// Add the `skill_ids` column (JSON array of task-level skill references).
+/// Existing rows stay NULL (= no skill override).
+fn migrate_skill_ids(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "cron_jobs", "skill_ids")? {
+        return Ok(());
+    }
+    super::add_column_if_missing(conn, "cron_jobs", "skill_ids", "TEXT")?;
+    log::info!("conversation_store: added cron_jobs.skill_ids");
+    Ok(())
+}
+
+/// Add the `attachments` column (JSON array of task attachments). Existing rows
+/// stay NULL (= no attachments).
+fn migrate_attachments(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "cron_jobs", "attachments")? {
+        return Ok(());
+    }
+    super::add_column_if_missing(conn, "cron_jobs", "attachments", "TEXT")?;
+    log::info!("conversation_store: added cron_jobs.attachments");
+    Ok(())
+}
+
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
     let found: Option<String> = conn
         .query_row(
@@ -904,6 +1128,9 @@ mod tests {
     fn insert_and_list_due() {
         let conn = mem();
         let job = NewCronJob {
+            expert_id: None,
+            skill_ids: &[],
+            attachments: &[],
             id: "j1",
             label: "every-minute",
             cron_expr: "0 * * * * *",
@@ -934,6 +1161,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "j2",
                 label: "off",
                 cron_expr: "0 * * * * *",
@@ -963,6 +1193,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "j3",
                 label: "adv",
                 cron_expr: "0 * * * * *",
@@ -996,6 +1229,9 @@ mod tests {
         assert!(insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "once1",
                 label: "remind",
                 cron_expr: "@once",
@@ -1103,6 +1339,9 @@ mod tests {
             last_delivery_error: None,
             owner_user_id: None,
             performance_mode: None,
+            expert_id: None,
+            skill_ids: vec![],
+            attachments: vec![],
         };
         let view = CronJobView::from_record(&r);
         assert_eq!(
@@ -1179,6 +1418,9 @@ mod tests {
             insert(
                 &conn,
                 &NewCronJob {
+                    expert_id: None,
+                    skill_ids: &[],
+                    attachments: &[],
                     id,
                     label: id,
                     cron_expr: "0 * * * * *",
@@ -1229,6 +1471,9 @@ mod tests {
             insert(
                 &conn,
                 &NewCronJob {
+                    expert_id: None,
+                    skill_ids: &[],
+                    attachments: &[],
                     id,
                     label: id,
                     cron_expr: "0 * * * * *",
@@ -1308,6 +1553,9 @@ mod tests {
             insert(
                 &conn,
                 &NewCronJob {
+                    expert_id: None,
+                    skill_ids: &[],
+                    attachments: &[],
                     id,
                     label: id,
                     cron_expr: "0 * * * * *",
@@ -1357,6 +1605,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "u1",
                 label: "u1",
                 cron_expr: "0 * * * * *",
@@ -1392,6 +1643,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "edit1",
                 label: "old",
                 cron_expr: "0 * * * * *",
@@ -1415,6 +1669,9 @@ mod tests {
             &conn,
             "edit1",
             &UpdateCronJob {
+                expert_id: None,
+                skill_ids: None,
+                attachments: None,
                 label: Some("  new label  "),
                 prompt_text: Some("new prompt"),
                 lead_agent_id: Some("agent-b"),
@@ -1436,6 +1693,9 @@ mod tests {
             &conn,
             "missing",
             &UpdateCronJob {
+                expert_id: None,
+                skill_ids: None,
+                attachments: None,
                 label: Some("x"),
                 prompt_text: None,
                 lead_agent_id: None,
@@ -1451,6 +1711,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "bad1",
                 label: "bad",
                 cron_expr: "0 * * * * *",
@@ -1472,6 +1735,9 @@ mod tests {
             &conn,
             "bad1",
             &UpdateCronJob {
+                expert_id: None,
+                skill_ids: None,
+                attachments: None,
                 label: None,
                 prompt_text: None,
                 lead_agent_id: None,
@@ -1494,6 +1760,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "once-edit",
                 label: "once",
                 cron_expr: crate::tools::cron_job::schedule::ONCE_CRON_PLACEHOLDER,
@@ -1517,6 +1786,9 @@ mod tests {
             &conn,
             "once-edit",
             &UpdateCronJob {
+                expert_id: None,
+                skill_ids: None,
+                attachments: None,
                 label: None,
                 prompt_text: None,
                 lead_agent_id: None,
@@ -1536,6 +1808,9 @@ mod tests {
             &conn,
             "once-edit",
             &UpdateCronJob {
+                expert_id: None,
+                skill_ids: None,
+                attachments: None,
                 label: Some("renamed"),
                 prompt_text: Some("new prompt"),
                 lead_agent_id: None,
@@ -1555,6 +1830,9 @@ mod tests {
         insert(
             &conn,
             &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
                 id: "origin1",
                 label: "origin",
                 cron_expr: "0 * * * * *",
@@ -1633,5 +1911,297 @@ mod tests {
         assert_eq!(sync_origin_deliver_token(Some("origin"), None), None);
         assert_eq!(sync_origin_deliver_token(None, Some("conv-1")).as_deref(), Some("origin"));
         assert_eq!(sync_origin_deliver_token(None, None), None);
+    }
+
+    fn sample_attachment(id: &str, rel: &str) -> MediaAttachment {
+        MediaAttachment {
+            id: id.to_string(),
+            kind: "file".to_string(),
+            mime_type: "application/pdf".to_string(),
+            file_name: "report.pdf".to_string(),
+            size_bytes: 42,
+            storage_rel_path: Some(rel.to_string()),
+            content_base64: Some("QUJD".to_string()),
+            derived_text: None,
+            local_abs_path: Some("/host/tmp/report.pdf".to_string()),
+            remote_url: Some("https://oss.example/report.pdf".to_string()),
+            oss_object_key: Some("obj/report.pdf".to_string()),
+        }
+    }
+
+    #[test]
+    fn normalize_and_parse_helpers_tolerate_bad_input() {
+        let ids = vec![
+            " b ".to_string(),
+            "a".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+        ];
+        assert_eq!(normalize_skill_ids(&ids), vec!["b".to_string(), "a".to_string()]);
+        assert!(parse_skill_ids_json(None).is_empty());
+        assert!(parse_skill_ids_json(Some("   ")).is_empty());
+        assert!(parse_skill_ids_json(Some("not json")).is_empty());
+        assert_eq!(
+            parse_skill_ids_json(Some("[\"x\", \" x \", \"\", \"y\"]")),
+            vec!["x".to_string(), "y".to_string()]
+        );
+        assert!(parse_attachments_json(None).is_empty());
+        assert!(parse_attachments_json(Some("oops")).is_empty());
+        let parsed = parse_attachments_json(Some(
+            "[{\"id\":\"abc\",\"kind\":\"file\",\"mimeType\":\"text/plain\",\"fileName\":\"a.txt\",\
+              \"storageRelPath\":\"data:attachments/abcd/abc_a.txt\",\"contentBase64\":\"QUJD\",\
+              \"localAbsPath\":\"/host/a.txt\"}]",
+        ));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "abc");
+        assert!(parsed[0].content_base64.is_none());
+        assert!(parsed[0].local_abs_path.is_none());
+        assert_eq!(
+            parsed[0].storage_rel_path.as_deref(),
+            Some("data:attachments/abcd/abc_a.txt")
+        );
+        assert_eq!(attachment_conversation_id("job-1"), "cronjob-job-1");
+    }
+
+    #[test]
+    fn insert_persists_turn_config_and_view_is_camel_case() {
+        let conn = mem();
+        let skills = vec![
+            " s1 ".to_string(),
+            "".to_string(),
+            "s2".to_string(),
+            "s1".to_string(),
+        ];
+        let attachments = vec![sample_attachment(
+            "abcdef123456",
+            "data:attachments/abcd/abcdef123456_report.pdf",
+        )];
+        assert!(insert(
+            &conn,
+            &NewCronJob {
+                expert_id: Some("  workbuddy.demo  "),
+                skill_ids: &skills,
+                attachments: &attachments,
+                id: "cfg1",
+                label: "configured",
+                cron_expr: "0 * * * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: None,
+                next_run_at_ms: None,
+                conversation_id: "",
+                origin_conversation_id: None,
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: Some("alice"),
+                performance_mode: None,
+            },
+        )
+        .unwrap());
+
+        // Every read path must decode the new columns.
+        let rec = get(&conn, "cfg1").unwrap().unwrap();
+        for candidate in [
+            rec.clone(),
+            list_due(&conn, i64::MAX).unwrap().into_iter().next().unwrap(),
+            list_all(&conn).unwrap().into_iter().next().unwrap(),
+            find_by_session_id(&conn, "cron:cfg1")
+                .unwrap()
+                .unwrap(),
+        ] {
+            assert_eq!(candidate.expert_id.as_deref(), Some("workbuddy.demo"));
+            assert_eq!(candidate.skill_ids, vec!["s1".to_string(), "s2".to_string()]);
+            assert_eq!(candidate.attachments.len(), 1);
+            let att = &candidate.attachments[0];
+            assert_eq!(att.id, "abcdef123456");
+            assert_eq!(
+                att.storage_rel_path.as_deref(),
+                Some("data:attachments/abcd/abcdef123456_report.pdf")
+            );
+            assert!(att.content_base64.is_none(), "base64 must never be persisted");
+            assert!(att.local_abs_path.is_none(), "host path is derived at runtime");
+            assert_eq!(att.remote_url.as_deref(), Some("https://oss.example/report.pdf"));
+            assert_eq!(att.oss_object_key.as_deref(), Some("obj/report.pdf"));
+            assert_eq!(att.size_bytes, 42);
+        }
+
+        // Raw row: no base64 payload anywhere in the JSON column.
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT attachments FROM cron_jobs WHERE id = 'cfg1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let raw = raw.expect("attachments column written");
+        assert!(!raw.contains("contentBase64"), "raw={raw}");
+        assert!(!raw.contains("QUJD"), "raw={raw}");
+
+        let view = CronJobView::from_record(&rec);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["expertId"].as_str(), Some("workbuddy.demo"));
+        assert_eq!(json["skillIds"], serde_json::json!(["s1", "s2"]));
+        assert_eq!(json["attachments"][0]["id"].as_str(), Some("abcdef123456"));
+        assert_eq!(
+            json["attachments"][0]["storageRelPath"].as_str(),
+            Some("data:attachments/abcd/abcdef123456_report.pdf")
+        );
+        assert!(json["attachments"][0].get("contentBase64").is_none());
+    }
+
+    #[test]
+    fn update_job_sets_and_clears_turn_config() {
+        let conn = mem();
+        insert(
+            &conn,
+            &NewCronJob {
+                expert_id: Some("expert-a"),
+                skill_ids: &["s1".to_string()],
+                attachments: &[sample_attachment(
+                    "aaaaaaaaaaaa",
+                    "data:attachments/aaaa/aaaaaaaaaaaa_report.pdf",
+                )],
+                id: "turn1",
+                label: "turn",
+                cron_expr: "0 * * * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: None,
+                next_run_at_ms: None,
+                conversation_id: "",
+                origin_conversation_id: None,
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: None,
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+
+        // None on every field → nothing changes (label still required to be Some
+        // here so the call mirrors an edit that only touches the label).
+        assert!(update_job(
+            &conn,
+            "turn1",
+            &UpdateCronJob {
+                expert_id: None,
+                skill_ids: None,
+                attachments: None,
+                label: Some("renamed"),
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: None,
+            },
+        )
+        .unwrap());
+        let rec = get(&conn, "turn1").unwrap().unwrap();
+        assert_eq!(rec.label, "renamed");
+        assert_eq!(rec.expert_id.as_deref(), Some("expert-a"));
+        assert_eq!(rec.skill_ids, vec!["s1".to_string()]);
+        assert_eq!(rec.attachments.len(), 1);
+
+        // Some values replace (skills normalized, attachment base64 stripped).
+        let new_skills = vec![" s2 ".to_string(), "s2".to_string(), "s3".to_string()];
+        let new_attachments = vec![sample_attachment(
+            "bbbbbbbbbbbb",
+            "data:attachments/bbbb/bbbbbbbbbbbb_report.pdf",
+        )];
+        assert!(update_job(
+            &conn,
+            "turn1",
+            &UpdateCronJob {
+                expert_id: Some("expert-b"),
+                skill_ids: Some(&new_skills),
+                attachments: Some(&new_attachments),
+                label: None,
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: None,
+            },
+        )
+        .unwrap());
+        let rec = get(&conn, "turn1").unwrap().unwrap();
+        assert_eq!(rec.expert_id.as_deref(), Some("expert-b"));
+        assert_eq!(rec.skill_ids, vec!["s2".to_string(), "s3".to_string()]);
+        assert_eq!(rec.attachments.len(), 1);
+        assert_eq!(rec.attachments[0].id, "bbbbbbbbbbbb");
+        assert!(rec.attachments[0].content_base64.is_none());
+
+        // Some("") / Some(&[]) clear each field back to NULL / empty.
+        assert!(update_job(
+            &conn,
+            "turn1",
+            &UpdateCronJob {
+                expert_id: Some("   "),
+                skill_ids: Some(&[]),
+                attachments: Some(&[]),
+                label: None,
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: None,
+            },
+        )
+        .unwrap());
+        let rec = get(&conn, "turn1").unwrap().unwrap();
+        assert_eq!(rec.expert_id, None);
+        assert!(rec.skill_ids.is_empty());
+        assert!(rec.attachments.is_empty());
+        let raw_skills: Option<String> = conn
+            .query_row(
+                "SELECT skill_ids FROM cron_jobs WHERE id = 'turn1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_skills, None, "cleared skills stored as NULL");
+    }
+
+    #[test]
+    fn migration_adds_turn_config_columns_to_legacy_schema() {
+        let conn = legacy_schema_conn();
+        for col in ["expert_id", "skill_ids", "attachments"] {
+            assert!(
+                !table_has_column(&conn, "cron_jobs", col).unwrap(),
+                "fixture must not have {col} yet"
+            );
+        }
+        ensure_schema(&conn).unwrap();
+        for col in ["expert_id", "skill_ids", "attachments"] {
+            assert!(table_has_column(&conn, "cron_jobs", col).unwrap());
+        }
+        let legacy = get(&conn, "legacy").unwrap().unwrap();
+        assert_eq!(legacy.expert_id, None);
+        assert!(legacy.skill_ids.is_empty());
+        assert!(legacy.attachments.is_empty());
+        // Idempotent on later startups.
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        let legacy = get(&conn, "legacy").unwrap().unwrap();
+        assert_eq!(legacy.expert_id, None);
+        assert!(legacy.skill_ids.is_empty());
+        assert!(legacy.attachments.is_empty());
+        // Legacy rows can gain the new config afterwards.
+        let skills = vec!["s1".to_string()];
+        assert!(update_job(
+            &conn,
+            "legacy",
+            &UpdateCronJob {
+                expert_id: Some("expert-x"),
+                skill_ids: Some(&skills),
+                attachments: Some(&[]),
+                label: None,
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: None,
+            },
+        )
+        .unwrap());
+        let legacy = get(&conn, "legacy").unwrap().unwrap();
+        assert_eq!(legacy.expert_id.as_deref(), Some("expert-x"));
+        assert_eq!(legacy.skill_ids, vec!["s1".to_string()]);
     }
 }

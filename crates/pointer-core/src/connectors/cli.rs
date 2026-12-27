@@ -7,7 +7,7 @@
 use super::manifest::{
     CliAuthSpec, CliAuthStep, CliConfig, PlatformCommand, VersionCheckSpec,
 };
-use crate::env::{Environment, ExecOptions};
+use crate::env::{EnvKind, Environment, ExecOptions, SpawnOptions};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -425,6 +425,19 @@ fn cli_extra_env_for(env: &dyn Environment, cli: &CliConfig) -> BTreeMap<String,
         .collect()
 }
 
+/// 合并包内 `cli.env` 与调用方注入的连接器运行环境（`CONNECTOR_DIR` / `POINTER_API_BASE` /
+/// `POINTER_ADMIN_TOKEN_FILE`）；注入值优先。
+fn merge_extra_env(
+    base: BTreeMap<String, String>,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = base;
+    for (k, v) in extra {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
 /// 运行 `status` 命令并判定连接状态。
 pub fn check_status(
     env: &dyn Environment,
@@ -432,10 +445,22 @@ pub fn check_status(
     platform: &str,
     timeout: Duration,
 ) -> Result<CliStatus> {
+    check_status_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`check_status`]，额外注入连接器运行环境（`CONNECTOR_DIR` 等）。
+pub fn check_status_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<CliStatus> {
     let Some(cmd) = status_command(cli, platform) else {
         return Ok(CliStatus::Unknown);
     };
-    let out = run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)?;
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    let out = run_shell_command(env, &cmd, &extra, timeout)?;
     Ok(if status_output_matches(cli, &out) {
         CliStatus::Connected
     } else {
@@ -450,10 +475,22 @@ pub fn check_version(
     platform: &str,
     timeout: Duration,
 ) -> Result<Option<bool>> {
+    check_version_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`check_version`]，额外注入连接器运行环境。
+pub fn check_version_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<Option<bool>> {
     let Some((cmd, min)) = version_check_spec(cli, platform) else {
         return Ok(None);
     };
-    let out = run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)?;
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    let out = run_shell_command(env, &cmd, &extra, timeout)?;
     let Some(actual) = parse_version(&out.stdout).or_else(|| parse_version(&out.stderr)) else {
         return Ok(Some(false));
     };
@@ -470,9 +507,21 @@ pub fn run_init(
     platform: &str,
     timeout: Duration,
 ) -> Result<CliRunOutput> {
+    run_init_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`run_init`]，额外注入连接器运行环境。
+pub fn run_init_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<CliRunOutput> {
     let cmd = init_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 init 命令"))?;
-    run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    run_shell_command(env, &cmd, &extra, timeout)
 }
 
 /// 执行 `unAuth` 命令。
@@ -482,9 +531,21 @@ pub fn run_un_auth(
     platform: &str,
     timeout: Duration,
 ) -> Result<CliRunOutput> {
+    run_un_auth_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`run_un_auth`]，额外注入连接器运行环境。
+pub fn run_un_auth_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<CliRunOutput> {
     let cmd = un_auth_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 unAuth 命令"))?;
-    run_shell_command(env, &cmd, &cli_extra_env_for(env, cli), timeout)
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
+    run_shell_command(env, &cmd, &extra, timeout)
 }
 
 /// 依次执行 `auth` 步骤：`skipIf` 成功则跳过；某步失败即停止并返回错误。
@@ -494,11 +555,22 @@ pub fn run_auth_steps(
     platform: &str,
     timeout: Duration,
 ) -> Result<Vec<CliRunOutput>> {
+    run_auth_steps_with_env(env, cli, platform, timeout, &BTreeMap::new())
+}
+
+/// 同 [`run_auth_steps`]，额外注入连接器运行环境。
+pub fn run_auth_steps_with_env(
+    env: &dyn Environment,
+    cli: &CliConfig,
+    platform: &str,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<Vec<CliRunOutput>> {
     let steps = auth_steps(cli, platform);
     if steps.is_empty() {
         return Err(anyhow!("该连接器在平台 `{platform}` 上没有 auth 命令"));
     }
-    let extra = cli_extra_env_for(env, cli);
+    let extra = merge_extra_env(cli_extra_env_for(env, cli), extra_env);
     let mut outputs = Vec::new();
     for step in steps {
         if let Some(skip) = &step.skip_if {
@@ -749,12 +821,32 @@ fn pump_reader<R: std::io::Read>(
 
 /// 流式执行一条 shell 命令（CLI 连接器登录 / 安装用）。
 ///
-/// 为什么不用 `Environment::exec`：登录命令是宿主本地**交互进程**——打印授权
-/// URL / ASCII 二维码后阻塞等待用户在浏览器完成操作，`exec` 只在进程退出后一次性
-/// 返回输出，前端既看不到授权链接也无法取消。这里直接用本地子进程 + 管道实时
-/// 读取 stdout/stderr，并支持取消 / 超时终止整个进程组（Unix 用 `process_group`
-/// + `SIGKILL`，Windows 用 `taskkill /T` 尽力终止子进程树）。
+/// 登录命令会打印授权 URL / ASCII 二维码后阻塞等待用户操作，`Environment::exec`
+/// 只在进程退出后一次性返回输出，前端看不到授权链接也无法取消。因此这里需要
+/// 流式执行：
+///
+/// - **容器 / 远端档位**：在用户会话环境内 `Environment::spawn`，CLI 安装和登录态
+///   都落在该用户自己的 home，不共享宿主 HOME；
+/// - **local 档位**：会话环境就是宿主，沿用本地子进程（保留进程组终止与 stderr 分流）。
+///
+/// 容器档位的 `ChildHandle` 只有一路输出流，命令通过 `2>&1` 合并 stderr。
 pub fn run_shell_command_streaming(
+    env: &dyn Environment,
+    command: &str,
+    extra_env: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_output: impl FnMut(&str),
+) -> Result<CliRunOutput> {
+    if env.kind() == EnvKind::Local {
+        run_shell_command_streaming_host(env, command, extra_env, timeout, cancel, on_output)
+    } else {
+        run_shell_command_streaming_in_env(env, command, extra_env, timeout, cancel, on_output)
+    }
+}
+
+fn run_shell_command_streaming_host(
+    env: &dyn Environment,
     command: &str,
     extra_env: &BTreeMap<String, String>,
     timeout: Duration,
@@ -768,6 +860,11 @@ pub fn run_shell_command_streaming(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.envs(extra_env);
+    // local 档位的 env.home_root 就是该用户的 home（桌面为真实家目录，web local 为
+    // 用户树）；显式传入，避免子进程继承到服务端进程的 HOME。
+    cmd.env("HOME", env.home_root());
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", env.home_root());
     crate::env::process::configure_process_group(&mut cmd);
     crate::env::process::suppress_console_window(&mut cmd);
     let mut child = cmd
@@ -860,19 +957,120 @@ pub fn run_shell_command_streaming(
     })
 }
 
+/// 在会话环境内流式执行（容器 / 远端档位）。`ChildHandle` 只暴露 stdout，
+/// 因此把 stderr 合并进 stdout；输出仍按块实时回调。
+fn run_shell_command_streaming_in_env(
+    env: &dyn Environment,
+    command: &str,
+    extra_env: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    mut on_output: impl FnMut(&str),
+) -> Result<CliRunOutput> {
+    let wrapped = if cfg!(target_os = "windows") {
+        format!("({command}) 2>&1")
+    } else {
+        format!("{{ {command}; }} 2>&1")
+    };
+    let argv = shell_argv(&wrapped);
+    let mut opts = SpawnOptions::default();
+    opts.env = extra_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    // 显式固定 HOME 到该用户会话环境的 home，避免容器默认环境缺失时回落到别的目录。
+    opts.env.push((
+        "HOME".to_string(),
+        env.home_root().to_string_lossy().into_owned(),
+    ));
+    let mut child = env
+        .spawn(&argv, opts)
+        .map_err(|e| anyhow!("在会话环境启动 CLI 命令失败（{command}）: {e:#}"))?;
+    let _ = child.close_stdin();
+    let reader = child
+        .reader()
+        .map_err(|e| anyhow!("无法读取 CLI 输出（{command}）: {e:#}"))?;
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    std::thread::spawn(move || pump_reader(reader, tx, false));
+
+    let mut output_buf: Vec<u8> = Vec::new();
+    let started = Instant::now();
+    let mut timed_out = false;
+    let exit_code;
+
+    let drain = |rx: &std::sync::mpsc::Receiver<(bool, Vec<u8>)>,
+                     output_buf: &mut Vec<u8>,
+                     on_output: &mut dyn FnMut(&str)| {
+        while let Ok((_, bytes)) = rx.try_recv() {
+            let text = strip_ansi(&String::from_utf8_lossy(&bytes));
+            output_buf.extend_from_slice(&bytes);
+            if !text.is_empty() {
+                on_output(&text);
+            }
+        }
+    };
+
+    loop {
+        drain(&rx, &mut output_buf, &mut on_output);
+        match child.try_wait() {
+            Ok(Some(code)) => {
+                exit_code = code;
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(anyhow!("等待 CLI 进程失败（{command}）: {e}")),
+        }
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled || started.elapsed() >= timeout {
+            timed_out = !cancelled;
+            let _ = child.kill();
+            exit_code = -1;
+            break;
+        }
+        std::thread::sleep(STREAM_POLL_INTERVAL);
+    }
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok((_, bytes)) => {
+                let text = strip_ansi(&String::from_utf8_lossy(&bytes));
+                output_buf.extend_from_slice(&bytes);
+                if !text.is_empty() {
+                    on_output(&text);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    Ok(CliRunOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&output_buf).into_owned(),
+        stderr: String::new(),
+        timed_out,
+    })
+}
+
 /// 流式执行 `auth` 步骤：`skipIf` 成功则跳过；某步失败 / 超时 / 被取消即停止。
+///
+/// `extra_env` 为连接器运行环境（`CONNECTOR_DIR` / `POINTER_API_BASE` /
+/// `POINTER_ADMIN_TOKEN_FILE`，容器档位为环境内路径，local 档位为宿主路径），
+/// 覆盖包内 `cli.env` 同名键。
 pub fn run_auth_steps_streaming(
+    env: &dyn Environment,
     cli: &CliConfig,
     platform: &str,
     timeout: Duration,
     cancel: &AtomicBool,
+    extra_env: &BTreeMap<String, String>,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<Vec<CliRunOutput>> {
     let steps = auth_steps(cli, platform);
     if steps.is_empty() {
         return Err(anyhow!("该连接器在平台 `{platform}` 上没有 auth 命令"));
     }
-    let extra = cli_extra_env(cli);
+    let extra = merge_extra_env(cli_extra_env(cli), extra_env);
     let mut outputs = Vec::new();
     for step in steps {
         if cancel.load(Ordering::Relaxed) {
@@ -880,6 +1078,7 @@ pub fn run_auth_steps_streaming(
         }
         if let Some(skip) = &step.skip_if {
             let probe = run_shell_command_streaming(
+                env,
                 skip,
                 &extra,
                 timeout,
@@ -898,7 +1097,7 @@ pub fn run_auth_steps_streaming(
             }
         }
         log::info!("connector cli: 执行 auth 步骤: {}", step.command);
-        let out = run_shell_command_streaming(&step.command, &extra, timeout, cancel, |chunk| {
+        let out = run_shell_command_streaming(env, &step.command, &extra, timeout, cancel, |chunk| {
             on_output(chunk)
         })?;
         if cancel.load(Ordering::Relaxed) {
@@ -920,17 +1119,23 @@ pub fn run_auth_steps_streaming(
 }
 
 /// 流式执行 `init` 命令（安装 CLI），实时回传安装进度。
+///
+/// `extra_env` 为连接器运行环境（`CONNECTOR_DIR` / `POINTER_API_BASE` /
+/// `POINTER_ADMIN_TOKEN_FILE`，容器档位为环境内路径，local 档位为宿主路径），
+/// 覆盖包内 `cli.env` 同名键。
 pub fn run_init_streaming(
+    env: &dyn Environment,
     cli: &CliConfig,
     platform: &str,
     timeout: Duration,
     cancel: &AtomicBool,
+    extra_env: &BTreeMap<String, String>,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<CliRunOutput> {
     let cmd = init_command(cli, platform)
         .ok_or_else(|| anyhow!("该连接器在平台 `{platform}` 上没有 init 命令"))?;
-    let extra = cli_extra_env(cli);
-    run_shell_command_streaming(&cmd, &extra, timeout, cancel, on_output)
+    let extra = merge_extra_env(cli_extra_env(cli), extra_env);
+    run_shell_command_streaming(env, &cmd, &extra, timeout, cancel, on_output)
 }
 
 #[cfg(test)]
@@ -1293,9 +1498,11 @@ mod tests {
         if crate::env::skip_test_without_posix_shell("connector cli streaming") {
             return;
         }
+        let env = crate::env::process_io();
         let cancel = AtomicBool::new(false);
         let mut chunks = String::new();
         let out = run_shell_command_streaming(
+            env.as_ref(),
             "echo 'visit https://open.feishu.cn/page/cli?x=1'; echo progress >&2",
             &BTreeMap::new(),
             Duration::from_secs(5),
@@ -1315,6 +1522,7 @@ mod tests {
         if crate::env::skip_test_without_posix_shell("connector cli streaming cancel") {
             return;
         }
+        let env = crate::env::process_io();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         std::thread::spawn(move || {
@@ -1323,6 +1531,7 @@ mod tests {
         });
         let started = Instant::now();
         let out = run_shell_command_streaming(
+            env.as_ref(),
             "echo started; sleep 30",
             &BTreeMap::new(),
             Duration::from_secs(20),
@@ -1344,9 +1553,11 @@ mod tests {
         if crate::env::skip_test_without_posix_shell("connector cli streaming timeout") {
             return;
         }
+        let env = crate::env::process_io();
         let cancel = AtomicBool::new(false);
         let started = Instant::now();
         let out = run_shell_command_streaming(
+            env.as_ref(),
             "sleep 30",
             &BTreeMap::new(),
             Duration::from_millis(300),
@@ -1360,10 +1571,34 @@ mod tests {
     }
 
     #[test]
+    fn streaming_in_env_merges_stderr_and_preserves_exit_code() {
+        if crate::env::skip_test_without_posix_shell("connector cli env streaming") {
+            return;
+        }
+        let env = crate::env::process_io();
+        let cancel = AtomicBool::new(false);
+        let mut chunks = String::new();
+        let out = run_shell_command_streaming_in_env(
+            env.as_ref(),
+            "echo out; echo err >&2; exit 3",
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+            &cancel,
+            |c| chunks.push_str(c),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 3, "{out:?}");
+        assert!(out.stdout.contains("out"), "{out:?}");
+        assert!(out.stdout.contains("err"), "{out:?}");
+        assert!(chunks.contains("err"), "{chunks:?}");
+    }
+
+    #[test]
     fn auth_steps_streaming_captures_url_and_failure() {
         if crate::env::skip_test_without_posix_shell("connector cli streaming auth") {
             return;
         }
+        let env = crate::env::process_io();
         let platform = if cfg!(target_os = "windows") { "win32" } else { "linux" };
         let ok_cmd = "echo 'https://accounts.feishu.cn/login?code=42'";
         let ok_cli = parse_cli_config(&format!(
@@ -1374,10 +1609,12 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut output = String::new();
         let outs = run_auth_steps_streaming(
+            env.as_ref(),
             &ok_cli,
             platform,
             Duration::from_secs(5),
             &cancel,
+            &BTreeMap::new(),
             &mut |c| output.push_str(c),
         )
         .unwrap();
@@ -1395,10 +1632,12 @@ mod tests {
         ))
         .unwrap();
         let err = run_auth_steps_streaming(
+            env.as_ref(),
             &bad_cli,
             platform,
             Duration::from_secs(5),
             &cancel,
+            &BTreeMap::new(),
             &mut |_| {},
         )
         .unwrap_err();
@@ -1406,10 +1645,79 @@ mod tests {
     }
 
     #[test]
+    fn env_injection_reaches_status_un_auth_and_streaming_auth() {
+        if crate::env::skip_test_without_posix_shell("connector cli env injection") {
+            return;
+        }
+        let env = crate::env::process_io();
+        let platform = if cfg!(target_os = "windows") { "win32" } else { "linux" };
+        let cli = parse_cli_config(&format!(
+            r#"{{
+                "status": {{"{platform}":"echo $CONNECTOR_DIR"}},
+                "statusMatch": "system-connectors/pointer-admin",
+                "unAuth": {{"{platform}":"echo $POINTER_ADMIN_TOKEN_FILE"}}
+            }}"#
+        ))
+        .unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CONNECTOR_DIR".to_string(),
+            "/data/system-connectors/pointer-admin".to_string(),
+        );
+        extra.insert(
+            "POINTER_ADMIN_TOKEN_FILE".to_string(),
+            "/data/pointer-admin/auth.json".to_string(),
+        );
+
+        let status = check_status_with_env(
+            env.as_ref(),
+            &cli,
+            platform,
+            Duration::from_secs(5),
+            &extra,
+        )
+        .unwrap();
+        assert_eq!(status, CliStatus::Connected);
+
+        let out = run_un_auth_with_env(
+            env.as_ref(),
+            &cli,
+            platform,
+            Duration::from_secs(5),
+            &extra,
+        )
+        .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert!(out.stdout.contains("/data/pointer-admin/auth.json"), "{out:?}");
+
+        let auth_cli = parse_cli_config(&format!(
+            r#"{{"auth":{{"{platform}":"echo $CONNECTOR_DIR"}}}}"#
+        ))
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut output = String::new();
+        run_auth_steps_streaming(
+            env.as_ref(),
+            &auth_cli,
+            platform,
+            Duration::from_secs(5),
+            &cancel,
+            &extra,
+            &mut |c| output.push_str(c),
+        )
+        .unwrap();
+        assert!(
+            output.contains("/data/system-connectors/pointer-admin"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
     fn init_streaming_streams_install_progress() {
         if crate::env::skip_test_without_posix_shell("connector cli streaming init") {
             return;
         }
+        let env = crate::env::process_io();
         let platform = if cfg!(target_os = "windows") { "win32" } else { "linux" };
         let init_cmd = "echo installing; echo done";
         let cli = parse_cli_config(&format!(
@@ -1420,15 +1728,52 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut output = String::new();
         let out = run_init_streaming(
+            env.as_ref(),
             &cli,
             platform,
             Duration::from_secs(5),
             &cancel,
+            &BTreeMap::new(),
             &mut |c| output.push_str(c),
         )
         .unwrap();
         assert!(out.success(), "{out:?}");
         assert!(output.contains("installing"), "{output:?}");
         assert!(output.contains("done"), "{output:?}");
+    }
+
+    #[test]
+    fn init_streaming_injects_connector_runtime_env() {
+        if crate::env::skip_test_without_posix_shell("connector cli streaming init env") {
+            return;
+        }
+        let env = crate::env::process_io();
+        let platform = if cfg!(target_os = "windows") { "win32" } else { "linux" };
+        let cli = parse_cli_config(&format!(
+            r#"{{"init":{{"{platform}":"echo $CONNECTOR_DIR"}}}}"#
+        ))
+        .unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CONNECTOR_DIR".to_string(),
+            "/data/system-connectors/pointer-admin".to_string(),
+        );
+        let cancel = AtomicBool::new(false);
+        let mut output = String::new();
+        let out = run_init_streaming(
+            env.as_ref(),
+            &cli,
+            platform,
+            Duration::from_secs(5),
+            &cancel,
+            &extra,
+            &mut |c| output.push_str(c),
+        )
+        .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert!(
+            output.contains("/data/system-connectors/pointer-admin"),
+            "{output:?}"
+        );
     }
 }

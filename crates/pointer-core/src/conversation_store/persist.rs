@@ -589,6 +589,7 @@ pub fn load_all_from_conn(conn: &Connection) -> Result<Vec<Conversation>> {
          FROM conversations
          WHERE id NOT LIKE 'cron:%'
            AND id NOT LIKE 'webhook:%'
+           AND id NOT LIKE 'cronjob-%'
          ORDER BY is_pinned DESC, updated_at_ms DESC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -1588,11 +1589,14 @@ pub(crate) fn patch_agent_trace_json(
     Ok(n)
 }
 
-/// Conversations whose `runs` rows were reconciled after a process restart
+/// `store_meta` flag: the one-shot historical interrupted-message repair has completed.
+pub(crate) const INTERRUPTED_MESSAGE_REPAIR_META: &str = "interrupted_message_repair_v1";
+
+/// Conversations whose `runs` rows were ever reconciled after a process restart
 /// (`reconcile_interrupted` stamps `error = 'interrupted by server restart'`).
 ///
-/// Scopes the startup message-row repair to conversations that actually had a
-/// run killed by the restart, avoiding a full scan of `messages`.
+/// The stamp stays on the row forever, so this list is only for the one-shot
+/// historical repair. Startup itself uses [`super::runs::non_terminal_conversation_ids`].
 pub(crate) fn interrupted_conversation_ids(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT conversation_id FROM runs
@@ -1604,6 +1608,26 @@ pub(crate) fn interrupted_conversation_ids(conn: &Connection) -> Result<Vec<Stri
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(crate) fn interrupted_message_repair_done_in_conn(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = ?1",
+            params![INTERRUPTED_MESSAGE_REPAIR_META],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("1"))
+}
+
+pub(crate) fn mark_interrupted_message_repair_done_in_conn(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO store_meta(key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![INTERRUPTED_MESSAGE_REPAIR_META],
+    )?;
+    Ok(())
 }
 
 /// Finalize assistant rows left looking live by a dead process.
@@ -2183,7 +2207,7 @@ pub fn load_project_metas_from_conn(
                 workspace_inherit_disabled, lead_agent_id, performance_mode,
                 session_user_id, is_pinned
          FROM conversations
-         WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%'
+         WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'cronjob-%'
            AND project_id = ?3
            AND (?6 IS NULL OR session_user_id = ?6)
            AND (?1 IS NULL
@@ -2252,6 +2276,7 @@ pub fn load_metas_from_conn(
          FROM conversations
          WHERE id NOT LIKE 'cron:%'
            AND id NOT LIKE 'webhook:%'
+           AND id NOT LIKE 'cronjob-%'
            AND (?5 IS NULL OR session_user_id = ?5)
            AND (?1 IS NULL
              OR is_pinned < ?4
@@ -2637,7 +2662,18 @@ pub fn conversation_preview(messages: &[ChatMessage]) -> String {
             continue;
         }
         if matches!(msg.role, Role::User) {
-            let t = msg.content.trim();
+            // 气泡展示原文优先（`<skill>` 注入块不进预览）。
+            if let Some(bubble) = msg
+                .ui_bindings
+                .as_ref()
+                .and_then(|b| b.bubble_text.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return truncate_chars(bubble, 160);
+            }
+            let content = crate::skills::inject::strip_trailing_skill_blocks(&msg.content);
+            let t = content.trim();
             if !t.is_empty() {
                 return truncate_chars(t, 160);
             }

@@ -26,7 +26,7 @@
 |------|------|------|
 | 该 id 已显式写入 `allowAgents` | 保持 registered 路径 | fork（继承当前快照）与新实例语义不同，显式配置优先 |
 
-`workspaceRoot` 对**任何** target 都生效（`coder` / `explore` / `general` / self fork），且优先于父会话工作区（历史上只对 `coder` 生效，其它 target 会静默退回父工作区或会话沙箱）。运行时会按所有子代理共用的规则校验它为存在的绝对目录并 canonicalize；无效路径会明确报错，不会静默回退到父工作区。给 **`general`** 委派时建议**不传** `workspaceRoot`（沿用当前工作区 / 会话沙箱）；只有**用户明确指定路径**时才按用户给的路径传，其余情况若要落文件则指向**默认工作目录的子目录**（如 `<workspace>/<task>/`），不要指向仓库根或技能仓库根，避免散落垃圾文件。
+`workspaceRoot` 对**任何** target 都生效（`coder` / `explore` / `general` / self fork），且优先于父会话工作区；**省略时一律继承父会话工作区**（父会话没有工作区时才落到身份默认工作区），`coder` 不再强制要求显式传。运行时会按所有子代理共用的规则校验显式传入的路径为存在的绝对目录并 canonicalize；无效路径会明确报错，不会静默回退到父工作区。给 **`general`** 委派时建议**不传** `workspaceRoot`（沿用当前工作区 / 会话沙箱）；只有**用户明确指定路径**时才按用户给的路径传，其余情况若要落文件则指向**默认工作目录的子目录**（如 `<workspace>/<task>/`），不要指向仓库根或技能仓库根，避免散落垃圾文件。
 
 示例（`crates/pointer-core/src/agents/coder/AGENT.md`）：
 
@@ -72,8 +72,8 @@ general 无 Composer 工作区选择器。委派 **coder** 前应在对话中询
 
 | 用户回复 | `run_subagent` 参数 | 宿主行为 |
 |----------|---------------------|----------|
-| 给出路径 | **`workspaceRoot`** = 该绝对路径（**必填**） | 校验目录存在，作为 coder 工作区 |
-| 未指定项目路径 | **`workspaceRoot`** = 当前会话工作区（**必填**，不可省略） | 使用 Composer 已选目录或默认沙箱（见 [workspace-root.md](workspace-root.md)） |
+| 给出路径 | **`workspaceRoot`** = 该绝对路径（可选） | 校验目录存在，作为 coder 工作区 |
+| 未指定项目路径 | 省略 **`workspaceRoot`**（推荐） | 继承父会话工作区：使用 Composer 已选目录，没有时落到默认工作区（见 [workspace-root.md](workspace-root.md)） |
 
 运行时通过 **`workspace_updated`** 流事件同步到前端 `conversation.workspaceRoot`（临时目录会 toast 提示）。子 agent 结束后会再次 emit 以**恢复父 agent 工作区**（后端由子 agent 自己的回合快照 `session_snapshot::run_scoped` 承载，作用域出栈即恢复）。实现：`workspace_delegation.rs`、`run_subagent_delegation.rs`。
 

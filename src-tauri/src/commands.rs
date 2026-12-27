@@ -531,6 +531,7 @@ pub async fn save_turn_file_changes(
 /// trigger source stays consistent with HTTP / webhook / cron paths.
 pub(crate) fn trigger_request_from_payload(payload: SendChatPayload) -> TriggerRequest {
     TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(payload.conversation_id),
@@ -823,6 +824,43 @@ pub fn list_available_org_skills(
         .map_err(|e| e.to_string())
 }
 
+/// 按需查询若干平台技能键是否已落盘（下载轮询用；只读内存注册表，不重扫）。
+#[tauri::command]
+pub fn org_skill_install_status(
+    state: State<'_, Arc<AppState>>,
+    keys: Vec<String>,
+) -> Result<Vec<pointer_core::skills::org_sync::OrgSkillInstallStatus>, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    state
+        .org_skill_install_status_for_ui(&keys)
+        .map_err(|e| e.to_string())
+}
+
+/// 技能详情正文（设置页详情弹窗）：读 `SKILL.md`，未安装且无缓存返回空正文。
+#[tauri::command]
+pub fn skill_detail_content(
+    state: State<'_, Arc<AppState>>,
+    key: String,
+) -> Result<pointer_core::models::SkillDetailContent, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    state
+        .skill_detail_content_for_ui(&key)
+        .map_err(|e| e.to_string())
+}
+
+/// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
+///
+/// 后台不再按周期轮询；打开设置面板时调它把「可启用」列表刷到最新。
+#[tauri::command]
+pub async fn refresh_org_catalog(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    state
+        .inner()
+        .refresh_org_catalog()
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub fn import_skill_zip(
     state: State<'_, Arc<AppState>>,
@@ -893,12 +931,38 @@ pub struct OrgPluginView {
     pub name: String,
     #[serde(rename = "pluginId")]
     pub plugin_id: Option<String>,
+    /// 简介（控制面目录可能不下发，缺省空串）。
+    #[serde(default)]
+    pub description: String,
     pub version: String,
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
     /// `optional` / `default_on`
     pub activation: String,
     pub installed: bool,
+    /// 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。
+    #[serde(rename = "avatarUrl")]
+    pub avatar_url: String,
+    /// 目录随附的详情预览（标签 / 示例问题 / 自带技能）；旧缓存可能没有。
+    #[serde(default)]
+    pub preview: Option<pointer_core::skills::org_sync::OrgPluginPreview>,
+}
+
+/// 管理端配置的推荐位（技能 / 专家，有序 slug 列表）。
+#[derive(serde::Serialize)]
+pub struct OrgRecommendationsView {
+    pub skills: Vec<String>,
+    pub experts: Vec<String>,
+}
+
+/// 读上次同步下来的推荐位（不联网）。未配置 / 老控制面 → 空列表。
+#[tauri::command]
+pub fn get_org_recommendations() -> OrgRecommendationsView {
+    use pointer_core::skills::org_sync::{read_catalog_recommended, PackageKind};
+    OrgRecommendationsView {
+        skills: read_catalog_recommended(PackageKind::Skill),
+        experts: read_catalog_recommended(PackageKind::Plugin),
+    }
 }
 
 /// 列出企业提供的插件（读上次同步下来的目录缓存，不联网）。
@@ -918,11 +982,57 @@ pub fn list_org_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<OrgPlugin
             slug: item.slug,
             name: item.name,
             plugin_id: item.plugin_id,
+            description: item.description.trim().to_string(),
             version: item.version,
             size_bytes: item.size_bytes,
             activation: item.activation,
+            avatar_url: item.avatar_url.trim().to_string(),
+            preview: item.preview,
         })
         .collect())
+}
+
+/// 企业技能（未安装的「可启用」项）头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径。
+#[tauri::command]
+pub async fn skill_org_avatar(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Option<String>, String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let path = state
+        .inner()
+        .skill_org_avatar_path(&slug)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// 企业插件（未安装项）头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径。
+#[tauri::command]
+pub async fn org_plugin_avatar(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Option<String>, String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let path = state
+        .inner()
+        .org_plugin_avatar_path(&slug)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不安装）。
+#[tauri::command]
+pub async fn preview_org_plugin(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<pointer_core::skills::org_sync::OrgPluginPreview, String> {
+    use pointer_core::skills::org_sync::{preview_package, PackageKind};
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    preview_package(state.platform_auth.as_ref(), PackageKind::Plugin, &slug)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// 按需安装一个企业插件（`optional` 的走这里；`default_on` 后台已自动下过）。
@@ -1944,7 +2054,7 @@ pub fn load_conversation_meta(
     storage::load_conversation_meta(&scope, &conversation_id).map_err(|e| e.to_string())
 }
 
-/// 会话级召唤状态（专家插件 + 技能，内存态）。
+/// 会话级召唤状态（专家插件已落库，技能为内存态一次性引用）。
 #[tauri::command]
 pub fn get_conversation_summons(
     state: State<'_, Arc<AppState>>,
@@ -1964,8 +2074,14 @@ pub fn set_conversation_summons(
 }
 
 #[tauri::command]
-pub fn delete_conversation(conversation_id: String) -> Result<(), String> {
-    storage::delete_conversation(&conversation_id).map_err(|e| e.to_string())
+pub fn delete_conversation(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+) -> Result<(), String> {
+    storage::delete_conversation(&conversation_id).map_err(|e| e.to_string())?;
+    // 会话删了，内存态召唤状态与 skill/agent overlay 一并清掉（不留孤儿）。
+    state.clear_session_summons(&conversation_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2057,6 +2173,17 @@ pub struct CreateCronJobArgs {
     /// None = no override: every firing follows the agent default chain.
     #[serde(default)]
     pub performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Blank / None = no expert for the
+    /// job's runs (never falls back to the conversation's own summons).
+    #[serde(default)]
+    pub expert_id: Option<String>,
+    /// Optional task-level skill ids (normalized: trimmed / non-empty / deduped).
+    #[serde(default)]
+    pub skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Each entry must carry a `storageRelPath`
+    /// uploaded into the job's own `cronjob-{id}` attachment conversation.
+    #[serde(default)]
+    pub attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 fn default_true() -> bool {
@@ -2151,7 +2278,8 @@ pub fn create_cron_job(
         deliver.as_deref(),
         origin_conversation_id.as_deref(),
     );
-    let channel_owner = pointer_channels::config::OwnerId::local_admin();
+    let channel_owner =
+        pointer_channels::config::OwnerId::desktop(state.active_platform_auth().as_ref());
     let channel_cfg = channel_gateway.config_for(&channel_owner);
     pointer_channels::im_delivery::validate_deliver_spec(
         deliver.as_deref(),
@@ -2159,7 +2287,22 @@ pub fn create_cron_job(
         &channel_cfg,
     )?;
     let performance_mode = parse_cron_performance_mode(args.performance_mode.as_deref())?;
+    let expert_id = args
+        .expert_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let skill_ids = pointer_core::conversation_store::cron_jobs::normalize_skill_ids(
+        args.skill_ids.as_deref().unwrap_or(&[]),
+    );
+    let attachments = args.attachments.unwrap_or_default();
+    pointer_core::media::manager::validate_cron_job_attachments(&args.id, &attachments)
+        .map_err(|e| e.to_string())?;
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
+        expert_id: expert_id.as_deref(),
+        skill_ids: &skill_ids,
+        attachments: &attachments,
         id: &args.id,
         label: &args.label,
         cron_expr: &cron_expr,
@@ -2227,6 +2370,18 @@ pub struct UpdateCronJobArgs {
     /// Optional per-job model tier. Pass empty string to clear the override,
     /// a tier name to change it, or omit the field to leave it untouched.
     pub performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Pass empty string to clear it, or
+    /// omit the field to leave it unchanged.
+    #[serde(default)]
+    pub expert_id: Option<String>,
+    /// Optional task-level skill ids. Pass `[]` to clear, or omit the field to
+    /// leave them unchanged.
+    #[serde(default)]
+    pub skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Pass `[]` to clear (files / `attachments`
+    /// rows are never deleted), or omit the field to leave them unchanged.
+    #[serde(default)]
+    pub attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 #[tauri::command]
@@ -2241,14 +2396,31 @@ pub fn update_cron_job(
         .cron_jobs_get(&job_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("cron job not found: {job_id}"))?;
+    // Task-level expert / skill summons: `Some("")` / `Some([])` clears,
+    // `None` leaves the stored value untouched.
+    let expert_update = args.expert_id.as_deref().map(|s| s.trim().to_string());
+    let skill_update = args
+        .skill_ids
+        .as_deref()
+        .map(pointer_core::conversation_store::cron_jobs::normalize_skill_ids);
+    if let Some(attachments) = args.attachments.as_deref() {
+        pointer_core::media::manager::validate_cron_job_attachments(&job_id, attachments)
+            .map_err(|e| e.to_string())?;
+    }
     if args.label.is_some()
         || args.prompt_text.is_some()
         || args.lead_agent_id.is_some()
         || args.schedule.is_some()
         || args.cron_expr.is_some()
+        || expert_update.is_some()
+        || skill_update.is_some()
+        || args.attachments.is_some()
     {
         let schedule = args.schedule.as_deref().or(args.cron_expr.as_deref());
         let fields = pointer_core::conversation_store::cron_jobs::UpdateCronJob {
+            expert_id: expert_update.as_deref(),
+            skill_ids: skill_update.as_deref(),
+            attachments: args.attachments.as_deref(),
             label: args.label.as_deref(),
             prompt_text: args.prompt_text.as_deref(),
             lead_agent_id: args.lead_agent_id.as_deref(),
@@ -2307,7 +2479,8 @@ pub fn update_cron_job(
             base_deliver.as_deref(),
             target_origin.as_deref(),
         );
-        let channel_owner = pointer_channels::config::OwnerId::local_admin();
+        let channel_owner =
+            pointer_channels::config::OwnerId::desktop(state.active_platform_auth().as_ref());
         let channel_cfg = channel_gateway.config_for(&channel_owner);
         pointer_channels::im_delivery::validate_deliver_spec(
             deliver.as_deref(),
@@ -2352,9 +2525,10 @@ pub fn update_cron_job(
 
 #[tauri::command]
 pub fn list_cron_delivery_targets(
+    state: State<'_, Arc<AppState>>,
     channel_gateway: State<'_, Arc<pointer_channels::ChannelGateway>>,
 ) -> Result<Vec<pointer_channels::im_delivery::DeliveryTargetInfo>, String> {
-    let owner = pointer_channels::config::OwnerId::local_admin();
+    let owner = pointer_channels::config::OwnerId::desktop(state.active_platform_auth().as_ref());
     let cfg = channel_gateway.config_for(&owner);
     Ok(pointer_channels::im_delivery::list_home_delivery_targets(
         &cfg,
@@ -2503,6 +2677,20 @@ pub async fn list_connectors(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// 连接器：单个连接器详情（技能名 / 工具名按需读取）。
+#[tauri::command]
+pub async fn get_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.connector_view(&uid, &connector_id))
+        .await
+        .map_err(|e| format!("连接器详情任务失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// 连接器：重新扫描包目录，发现运行期间新导入的连接器包，返回扫描到的数量。
 #[tauri::command]
 pub async fn rescan_connectors(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
@@ -2528,6 +2716,24 @@ pub async fn disable_connector(
     connector_id: String,
 ) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
     set_connector_enabled(state, connector_id, false).await
+}
+
+/// 解绑连接器：撤销远端授权、清除本地凭据并禁用。
+#[tauri::command]
+pub async fn unbind_connector(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        core.connector_unbind(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))?;
+        core.connector_view(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("连接器解绑任务失败: {e}"))?
 }
 
 async fn set_connector_enabled(
@@ -2665,6 +2871,21 @@ pub async fn connector_market_install(
         .connector_market_install(&uid, &slug)
         .await
         .map_err(|e| format!("{e:#}"))
+}
+
+/// 连接器市场头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径；无头像 / 失败返回 null。
+#[tauri::command]
+pub async fn connector_market_avatar(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Option<String>, String> {
+    crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let path = state
+        .inner()
+        .connector_market_avatar_path(&slug)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
 }
 
 /// 连接器：导入本地目录包（目录名作 id），进阻塞池。

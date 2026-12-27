@@ -4488,6 +4488,90 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_interrupted_skips_historically_interrupted_conversations() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store
+            .save_all(&[stale_streaming_conv("c-historical")])
+            .unwrap();
+        store
+            .runs_insert_queued(
+                "run-old",
+                "c-historical",
+                crate::dispatcher::TriggerSource::Ipc,
+                "{}",
+                None,
+            )
+            .unwrap();
+        {
+            let conn = store.db.conn.lock();
+            conn.execute(
+                "UPDATE runs
+                 SET status = 'cancelled',
+                     error = 'interrupted by server restart'
+                 WHERE run_id = 'run-old'",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(store.runs_reconcile_interrupted().unwrap(), 0);
+
+        let loaded = store.load_messages("c-historical").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(
+            asst.status, "streaming",
+            "startup reconcile must not rescan conversations whose interrupt stamp is only historical"
+        );
+    }
+
+    #[test]
+    fn historical_interrupted_message_repair_finalizes_leftover_streaming_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store
+            .save_all(&[stale_streaming_conv("c-leftover")])
+            .unwrap();
+        store
+            .runs_insert_queued(
+                "run-leftover",
+                "c-leftover",
+                crate::dispatcher::TriggerSource::Ipc,
+                "{}",
+                None,
+            )
+            .unwrap();
+        {
+            let conn = store.db.conn.lock();
+            conn.execute(
+                "UPDATE runs
+                 SET status = 'cancelled',
+                     error = 'interrupted by server restart'
+                 WHERE run_id = 'run-leftover'",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .repair_historical_interrupted_messages_once()
+                .unwrap(),
+            1
+        );
+        let loaded = store.load_messages("c-leftover").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(asst.status, "done");
+        assert_eq!(
+            store
+                .repair_historical_interrupted_messages_once()
+                .unwrap(),
+            0,
+            "the store_meta flag must short-circuit a replay"
+        );
+    }
+
+    #[test]
     fn finalize_interrupted_messages_skips_conversation_with_live_run() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
@@ -4534,5 +4618,120 @@ mod tests {
         let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
         assert_eq!(asst.status, "done");
         assert_eq!(asst.tool_calls.as_ref().unwrap()[0].status, "failed");
+    }
+
+    #[test]
+    fn conversation_preview_prefers_bubble_text_and_strips_skill_blocks() {
+        let mut with_bubble = msg(
+            "u1",
+            Role::User,
+            "原文\n\n<skill>\n<name>x</name>\n<path>p</path>\nbody\n</skill>",
+            1,
+        );
+        with_bubble.ui_bindings = Some(MessageUiBindings {
+            bubble_text: Some("气泡原文".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            crate::conversation_store::conversation_preview(&[with_bubble]),
+            "气泡原文"
+        );
+
+        let with_block = msg(
+            "u2",
+            Role::User,
+            "只取原文\n\n<skill>\n<name>x</name>\n<path>p</path>\nbody\n</skill>",
+            2,
+        );
+        assert_eq!(
+            crate::conversation_store::conversation_preview(&[with_block]),
+            "只取原文"
+        );
+    }
+
+    #[test]
+    fn session_summons_expert_id_roundtrips_and_survives_reopen() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let conv = sample_conv("conv-summon", "Summon", "hello");
+        store.sync_conversations(&[conv]).unwrap();
+
+        // 默认无专家。
+        assert_eq!(store.session_summons_expert_id("conv-summon").unwrap(), None);
+
+        store
+            .patch_session_summons_expert_id("conv-summon", Some("com.example.expert"))
+            .unwrap();
+        assert_eq!(
+            store.session_summons_expert_id("conv-summon").unwrap(),
+            Some("com.example.expert".to_string())
+        );
+
+        // 重开库（模拟重启）后仍能读回。
+        let reopened = ConversationStore::open_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            reopened.session_summons_expert_id("conv-summon").unwrap(),
+            Some("com.example.expert".to_string())
+        );
+
+        // 空白 / 空串归一为 None。
+        reopened
+            .patch_session_summons_expert_id("conv-summon", Some("   "))
+            .unwrap();
+        assert_eq!(reopened.session_summons_expert_id("conv-summon").unwrap(), None);
+
+        // 清除后重开仍为 None。
+        reopened
+            .patch_session_summons_expert_id("conv-summon", Some("com.example.expert"))
+            .unwrap();
+        reopened
+            .patch_session_summons_expert_id("conv-summon", None)
+            .unwrap();
+        let reopened_again = ConversationStore::open_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            reopened_again
+                .session_summons_expert_id("conv-summon")
+                .unwrap(),
+            None
+        );
+    }
+
+    /// `cronjob-{job_id}` 是定时任务的附件归属会话，必须像 `cron:` 一样从
+    /// 会话列表 / 全量加载 / 搜索里隐藏；按 id 仍可直接读回（附件访问需要）。
+    #[test]
+    fn cronjob_attachment_conversations_are_hidden_from_list_and_search() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let convs = vec![
+            sample_conv("conv-visible", "Visible chat", "hello"),
+            sample_conv("cronjob-job-1", "Cron attachments", "cronjob_token"),
+            sample_conv("cron:job-1:20261227", "Cron session", "cronjob_token"),
+        ];
+        store.sync_conversations(&convs).unwrap();
+
+        let metas = store.load_metas(&ListScope::All, None, 50).unwrap();
+        let ids: Vec<_> = metas.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["conv-visible"]);
+
+        let all: Vec<_> = store
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(all, vec!["conv-visible"]);
+
+        let hits = store
+            .search_conversations(&ListScope::All, "cronjob_token", 10)
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "cronjob conversations must stay hidden from search"
+        );
+
+        assert!(
+            store.load_meta("cronjob-job-1").unwrap().is_some(),
+            "direct id lookup must still work for attachments"
+        );
     }
 }

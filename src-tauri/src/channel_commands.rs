@@ -8,14 +8,15 @@ use pointer_channels::config::{
 use pointer_channels::credentials::load_encrypted_json;
 use pointer_channels::registration::{ChannelRegistrationState, RegistrationSession};
 use pointer_channels::ChannelGateway;
+use pointer_core::chat_service::AppState;
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
 
-/// Desktop is the single-user local-admin surface; legacy channel data is
-/// migrated into this owner.
-fn desktop_owner() -> OwnerId {
-    OwnerId::local_admin()
+/// Desktop channel owner follows the current logged-in Pointer user id; legacy
+/// `local-admin` data is migrated to it by the gateway on login.
+fn desktop_owner(state: &AppState) -> OwnerId {
+    OwnerId::desktop(state.active_platform_auth().as_ref())
 }
 
 #[derive(Debug, Serialize)]
@@ -101,19 +102,21 @@ pub fn update_channel_global_settings(
 
 #[tauri::command]
 pub fn get_channels_config(
+    state: State<'_, Arc<AppState>>,
     gateway: State<'_, Arc<ChannelGateway>>,
 ) -> Result<ChannelsConfig, String> {
-    Ok(gateway.config_for(&desktop_owner()))
+    Ok(gateway.config_for(&desktop_owner(state.inner())))
 }
 
 #[tauri::command]
 pub fn update_channels_config(
+    state: State<'_, Arc<AppState>>,
     gateway: State<'_, Arc<ChannelGateway>>,
     monitors: State<'_, Arc<ChannelMonitorHandle>>,
     cfg: ChannelsConfig,
     restart_monitors: Option<bool>,
 ) -> Result<(), String> {
-    let owner = desktop_owner();
+    let owner = desktop_owner(state.inner());
     if restart_monitors.unwrap_or(false) {
         gateway
             .update_config_and_restart(&owner, cfg, monitors.supervisor().as_ref())
@@ -129,45 +132,52 @@ pub fn update_channels_config(
 
 #[tauri::command]
 pub fn list_channel_status(
+    state: State<'_, Arc<AppState>>,
     gateway: State<'_, Arc<ChannelGateway>>,
 ) -> Result<ChannelsStatusResponse, String> {
-    let owner = desktop_owner();
+    let owner = desktop_owner(state.inner());
     let cfg = gateway.config_for(&owner);
     Ok(build_status(&owner, &cfg))
 }
 
 #[tauri::command]
 pub fn get_channel_webhook_url(
+    state: State<'_, Arc<AppState>>,
     gateway: State<'_, Arc<ChannelGateway>>,
     channel: String,
     account_id: String,
 ) -> Result<String, String> {
-    let cfg = gateway.config_for(&desktop_owner());
+    let cfg = gateway.config_for(&desktop_owner(state.inner()));
     Ok(cfg.webhook_url(&channel, &account_id))
 }
 
 #[tauri::command]
 pub async fn start_weixin_login(
+    state: State<'_, Arc<AppState>>,
     qr: State<'_, Arc<QrLoginState>>,
     account_id: String,
 ) -> Result<QrLoginSession, String> {
-    qr.start(&desktop_owner(), &account_id)
+    qr.start(&desktop_owner(state.inner()), &account_id)
         .await
         .map_err(|e| format!("微信扫码登录启动失败: {e:#}"))
 }
 
 #[tauri::command]
 pub async fn get_weixin_login_status(
+    state: State<'_, Arc<AppState>>,
     qr: State<'_, Arc<QrLoginState>>,
     account_id: String,
 ) -> Result<Option<QrLoginSession>, String> {
-    Ok(qr.get(&desktop_owner(), &account_id).await)
+    Ok(qr.get(&desktop_owner(state.inner()), &account_id).await)
 }
 
 #[tauri::command]
-pub fn has_weixin_credentials(account_id: String) -> Result<bool, String> {
+pub fn has_weixin_credentials(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> Result<bool, String> {
     let creds = load_encrypted_json::<WeixinCredentials>(
-        &desktop_owner(),
+        &desktop_owner(state.inner()),
         "weixin",
         &account_id,
     )
@@ -191,6 +201,7 @@ pub struct PairingPendingItem {
 
 #[tauri::command]
 pub fn approve_channel_pairing(
+    state: State<'_, Arc<AppState>>,
     gateway: State<'_, Arc<ChannelGateway>>,
     channel: String,
     account_id: String,
@@ -201,7 +212,7 @@ pub fn approve_channel_pairing(
         code.trim()
     );
     let ok = gateway
-        .approve_pairing(&desktop_owner(), &channel, &account_id, &code)
+        .approve_pairing(&desktop_owner(state.inner()), &channel, &account_id, &code)
         .map_err(|e| format!("配对审批失败: {e:#}"))?;
     if ok {
         Ok(())
@@ -212,36 +223,39 @@ pub fn approve_channel_pairing(
 
 #[tauri::command]
 pub async fn start_channel_registration(
+    state: State<'_, Arc<AppState>>,
     registration: State<'_, Arc<ChannelRegistrationState>>,
     channel: String,
     account_id: String,
 ) -> Result<RegistrationSession, String> {
     registration
-        .start(&desktop_owner(), &channel, &account_id)
+        .start(&desktop_owner(state.inner()), &channel, &account_id)
         .await
         .map_err(|e| format!("{channel} 扫码注册启动失败: {e:#}"))
 }
 
 #[tauri::command]
 pub async fn get_channel_registration_status(
+    state: State<'_, Arc<AppState>>,
     registration: State<'_, Arc<ChannelRegistrationState>>,
     channel: String,
     account_id: String,
 ) -> Result<Option<RegistrationSession>, String> {
     Ok(registration
-        .get(&desktop_owner(), &channel, &account_id)
+        .get(&desktop_owner(state.inner()), &channel, &account_id)
         .await)
 }
 
 #[tauri::command]
 pub fn list_channel_pairing_pending(
+    state: State<'_, Arc<AppState>>,
     gateway: State<'_, Arc<ChannelGateway>>,
     channel: String,
     account_id: String,
 ) -> Result<PairingPendingResponse, String> {
     let pending = gateway
         .pairing
-        .list_pending(&desktop_owner(), &channel, &account_id)
+        .list_pending(&desktop_owner(state.inner()), &channel, &account_id)
         .into_iter()
         .map(|(code, sender_id, issued_at)| PairingPendingItem {
             code,

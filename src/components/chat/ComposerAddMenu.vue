@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Cable, Check, ChevronRight, Paperclip, Search, Sparkles, UserRound, Zap } from 'lucide-vue-next'
+import { Cable, Check, ChevronRight, Loader2, Paperclip, Search, Sparkles, UserRound, Zap } from 'lucide-vue-next'
 import PanelGlyph from '../settings/PanelGlyph.vue'
 import {
   SUMMON_PAGE_SIZE,
@@ -18,18 +18,29 @@ import {
 import {
   connectorAvatarSrc,
   expertAvatarSrc,
-  skillAvatarInitial,
-  skillAvatarStyle
+  orgPluginAvatarSrc,
+  skillAvatarSrc,
+  skillOrgAvatarSrc
 } from '../../lib/summonAvatars'
 import {
   buildConnectorEntries,
   connectorNeedsAuth,
   connectorToggleAction,
-  isConnectorConnected
+  isConnectorConnected,
+  isMarketOnlyConnector
 } from '../../lib/connectorAddMenu'
 import type { ConnectorView } from '../../types/connector'
 import type { ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
 import type { PerformanceMode } from '../../types/chat'
+import {
+  addMenuAnchorStyle,
+  addMenuMaxHeight,
+  addMenuSpaces,
+  chooseMenuDirection,
+  preferredMenuDirection,
+  type MenuDirection,
+  type MenuPlacement
+} from '../../lib/composerAddMenuLayout'
 
 interface AddMenuAgentOption {
   id: string
@@ -43,24 +54,38 @@ interface AddMenuModeOption {
   icon: Component
 }
 
-const props = defineProps<{
-  skills: readonly SummonItem[]
-  experts: readonly SummonItem[]
-  connectors: readonly ConnectorView[]
-  connectorsLoading?: boolean
-  connectorBusyId?: string | null
-  connectorAuthPending?: Readonly<Record<string, boolean>>
-  connectorAuthPhase?: Readonly<Record<string, ConnectorAuthPhase>>
-  usage: SummonUsage
-  selectedSkillIds: readonly string[]
-  selectedExpertId: string | null
-  /** 移动端左侧菜单的「执行智能体」可选项；桌面端底部已有独立选择器。 */
-  agentOptions?: readonly AddMenuAgentOption[]
-  selectedAgentId?: string
-  /** 移动端左侧菜单的「模式」可选项。 */
-  modeOptions?: readonly AddMenuModeOption[]
-  selectedMode?: PerformanceMode
-}>()
+const props = withDefaults(
+  defineProps<{
+    skills: readonly SummonItem[]
+    experts: readonly SummonItem[]
+    connectors: readonly ConnectorView[]
+    /** 是否显示「连接器」入口；默认 true。定时任务等只需要技能/专家的场景可关闭。 */
+    showConnectors?: boolean
+    connectorsLoading?: boolean
+    connectorBusyId?: string | null
+    connectorAuthPending?: Readonly<Record<string, boolean>>
+    connectorAuthPhase?: Readonly<Record<string, ConnectorAuthPhase>>
+    usage: SummonUsage
+    selectedSkillIds: readonly string[]
+    selectedExpertId: string | null
+    /** 移动端左侧菜单的「执行智能体」可选项；桌面端底部已有独立选择器。 */
+    agentOptions?: readonly AddMenuAgentOption[]
+    selectedAgentId?: string
+    /** 移动端左侧菜单的「模式」可选项。 */
+    modeOptions?: readonly AddMenuModeOption[]
+    selectedMode?: PerformanceMode
+    /** 菜单所属的 shell 元素；非聊天容器（如设置面板）可传入自己的容器。默认向上找 `.composer-shell`。 */
+    containerRef?: HTMLElement | null
+    /** 未传 `containerRef` 时用于查找 shell 的 CSS 选择器。 */
+    shellSelector?: string
+    /**
+     * 与工具栏其他下拉一致：`footer`（会话底部）朝上加号按钮上方展开，
+     * `inline`（欢迎页、定时任务等内嵌输入框）朝下加号按钮下方展开。
+     */
+    placement?: MenuPlacement
+  }>(),
+  { shellSelector: '.composer-shell', showConnectors: true, placement: 'footer' }
+)
 
 const emit = defineEmits<{
   uploadFile: []
@@ -68,6 +93,7 @@ const emit = defineEmits<{
   selectExpert: [id: string]
   toggleConnector: [id: string]
   authorizeConnector: [id: string]
+  installConnector: [id: string]
   openConnectors: []
   selectAgent: [id: string]
   selectMode: [mode: PerformanceMode]
@@ -86,23 +112,26 @@ const searchQuery = ref('')
 const visibleCount = ref(SUMMON_PAGE_SIZE)
 const recentCount = ref(SUMMON_PAGE_SIZE)
 const maxHeight = ref<number | null>(null)
+/** 锚定在加号按钮上的内联定位；找不到可见的加号按钮时为 null，回退到 shell 边缘。 */
+const anchorStyle = ref<{ left: string; top?: string; bottom?: string } | null>(null)
+/** 解析后的实际展开方向：按上下可用空间自适应（默认朝下）。 */
+const resolvedDirection = ref<MenuDirection>('down')
 const leftPanelHeight = ref<number | null>(null)
-const isDark = ref(
-  typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
-)
 const brokenAvatars = ref<Set<string>>(new Set())
 const showAllOverride = ref(false)
-let themeObserver: MutationObserver | null = null
 let shellObserver: ResizeObserver | null = null
 let leftPanelObserver: ResizeObserver | null = null
 
-function syncTheme() {
-  isDark.value = document.documentElement.classList.contains('dark')
-}
-
 function entryAvatarSrc(entry: SummonEntry): string | null {
-  if (entry.kind !== 'expert' || brokenAvatars.value.has(entry.id)) return null
-  return expertAvatarSrc(entry.id, entry.avatar)
+  if (brokenAvatars.value.has(entry.id)) return null
+  if (entry.orgSlug) {
+    if (!(entry.avatarUrl ?? '').trim()) return null
+    return entry.kind === 'expert'
+      ? orgPluginAvatarSrc(entry.orgSlug, entry.avatar)
+      : skillOrgAvatarSrc(entry.orgSlug, entry.avatar)
+  }
+  if (entry.kind === 'expert') return expertAvatarSrc(entry.id, entry.avatar)
+  return skillAvatarSrc(entry.id, entry.avatar)
 }
 
 function markAvatarBroken(entry: SummonEntry) {
@@ -111,25 +140,82 @@ function markAvatarBroken(entry: SummonEntry) {
   brokenAvatars.value = next
 }
 
+/** 菜单所属的 shell：优先用调用方传入的容器，否则按选择器向上找。 */
+function resolveShell(): HTMLElement | null {
+  if (props.containerRef) return props.containerRef
+  const selector = props.shellSelector || '.composer-shell'
+  return (menuRef.value?.closest(selector) as HTMLElement | null) ?? null
+}
+
+/**
+ * shell 内可见的加号按钮：菜单根节点也带 `data-composer-add-root`（用于外部点击判断），
+ * 因此限定到 `button`，并按宽高 > 0 跳过隐藏的那一个（移动端 / 桌面端各一个）。
+ */
+function resolveAnchor(shell: HTMLElement): HTMLElement | null {
+  const buttons = shell.querySelectorAll<HTMLElement>('button[data-composer-add-root]')
+  for (const button of buttons) {
+    const rect = button.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) return button
+  }
+  return null
+}
+
 function updateMaxHeight() {
   const menu = menuRef.value
-  const shell = menu?.closest('.composer-shell')
+  const shell = resolveShell()
   if (!menu || !shell) return
-  // 菜单向上展开，顶部可能被聊天区/视口的 overflow-hidden 裁掉；用所有裁剪祖先的
-  // 顶边作为安全上界（例如 chat-topbar 的 40px），而不是只按视口顶边 0 计算。
+  const shellRect = shell.getBoundingClientRect()
+  const anchor = resolveAnchor(shell)
+  const anchorRect = anchor ? anchor.getBoundingClientRect() : null
+  // 菜单锚定在加号按钮上：顶部可能被聊天区/视口的 overflow-hidden 裁掉（如 chat-topbar 的 40px），
+  // 底部可能被裁剪祖先 / 视口底边裁掉（如设置面板底边）。用所有裁剪祖先的边作为安全界。
   let topLimit = 0
+  let bottomLimit = typeof window !== 'undefined' ? window.innerHeight : Number.POSITIVE_INFINITY
   let parent = menu.parentElement
   while (parent) {
     const style = getComputedStyle(parent)
     if (style.overflow !== 'visible' || style.overflowY !== 'visible') {
-      topLimit = Math.max(topLimit, parent.getBoundingClientRect().top)
+      const rect = parent.getBoundingClientRect()
+      topLimit = Math.max(topLimit, rect.top)
+      bottomLimit = Math.min(bottomLimit, rect.bottom)
     }
     parent = parent.parentElement
   }
   const topbar = menu.closest('.chat-main')?.querySelector('.chat-topbar')
   if (topbar) topLimit = Math.max(topLimit, topbar.getBoundingClientRect().bottom)
-  const shellTop = shell.getBoundingClientRect().top
-  maxHeight.value = Math.max(120, Math.floor(shellTop - topLimit - 16))
+
+  if (!anchorRect) {
+    // 找不到可见加号：回退到挂在 shell 边缘（按偏好方向），按 shell 边计算可用高度。
+    const direction = preferredMenuDirection(props.placement)
+    const spaces = addMenuSpaces(shellRect, { topLimit, bottomLimit })
+    resolvedDirection.value = direction
+    anchorStyle.value = null
+    maxHeight.value = addMenuMaxHeight(
+      direction === 'down' ? spaces.belowSpace : spaces.aboveSpace
+    )
+    return
+  }
+
+  // 加号上方 / 下方的可用空间：已扣掉与加号的间距和 16px 边缘留白，
+  // 与 maxHeight 同口径（“放得下”判断不再与 maxHeight 差 16px）。
+  const { aboveSpace, belowSpace } = addMenuSpaces(anchorRect, { topLimit, bottomLimit })
+  // 期望高度取菜单内容实际高度：菜单实测高度可能被上一轮 maxHeight 压小，因此与左菜单
+  // 实测高度取较大值，避免压小后误判方向；都量不到时兜底 180。
+  const measured = menu.getBoundingClientRect().height
+  const desiredHeight = Math.max(measured, leftPanelHeight.value ?? 0) || 180
+  const direction = chooseMenuDirection(desiredHeight, aboveSpace, belowSpace)
+  const nextAnchorStyle = addMenuAnchorStyle(direction, shellRect, anchorRect)
+  resolvedDirection.value = direction
+  // 值不变时不写回，避免与 ResizeObserver / leftPanelHeight 监听互相触发。
+  if (
+    !anchorStyle.value ||
+    anchorStyle.value.left !== nextAnchorStyle.left ||
+    anchorStyle.value.top !== nextAnchorStyle.top ||
+    anchorStyle.value.bottom !== nextAnchorStyle.bottom
+  ) {
+    anchorStyle.value = nextAnchorStyle
+  }
+  maxHeight.value = addMenuMaxHeight(direction === 'down' ? belowSpace : aboveSpace)
 }
 
 function syncLeftPanelHeight() {
@@ -139,12 +225,17 @@ function syncLeftPanelHeight() {
   if (height > 0) leftPanelHeight.value = Math.round(height)
 }
 
+// 左菜单高度变化（如列表内容变化）会影响期望高度，从而可能改变展开方向。
+watch(leftPanelHeight, () => updateMaxHeight())
+
 onMounted(() => {
   updateMaxHeight()
   syncLeftPanelHeight()
-  syncTheme()
   window.addEventListener('resize', updateMaxHeight)
-  const shell = menuRef.value?.closest('.composer-shell')
+  // 菜单打开期间滚动父容器（聊天列表 / 设置面板）会改变加号的可用空间，需要实时重算方向与位置。
+  window.addEventListener('scroll', updateMaxHeight, { capture: true, passive: true })
+  window.visualViewport?.addEventListener('resize', updateMaxHeight)
+  const shell = resolveShell()
   if (shell && typeof ResizeObserver !== 'undefined') {
     shellObserver = new ResizeObserver(updateMaxHeight)
     shellObserver.observe(shell)
@@ -153,19 +244,12 @@ onMounted(() => {
     leftPanelObserver = new ResizeObserver(syncLeftPanelHeight)
     leftPanelObserver.observe(leftPanelRef.value)
   }
-  if (typeof MutationObserver !== 'undefined') {
-    themeObserver = new MutationObserver(syncTheme)
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class']
-    })
-  }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateMaxHeight)
-  themeObserver?.disconnect()
-  themeObserver = null
+  window.removeEventListener('scroll', updateMaxHeight, { capture: true })
+  window.visualViewport?.removeEventListener('resize', updateMaxHeight)
   shellObserver?.disconnect()
   shellObserver = null
   leftPanelObserver?.disconnect()
@@ -308,6 +392,12 @@ const flyoutStyle = computed(() => {
   const height = Math.min(baseHeight, maxHeight.value ?? baseHeight)
   return { height: `${height}px` }
 })
+/** 根节点对齐与回退定位：跟随解析后的方向（down 朝下 / up 朝上）。 */
+const menuPlacementClass = computed(() => {
+  const down = resolvedDirection.value === 'down'
+  if (anchorStyle.value) return down ? 'items-start' : 'items-end'
+  return down ? 'items-start top-full left-0 mt-1' : 'items-end bottom-full left-0 mb-2'
+})
 const searchPlaceholder = computed(() => {
   if (kindFilter.value === 'skill') return t('chat.addMenuSearchSkills')
   if (kindFilter.value === 'expert') return t('chat.addMenuSearchExperts')
@@ -338,6 +428,7 @@ function isSelected(entry: SummonEntry): boolean {
 }
 
 function selectEntry(entry: SummonEntry) {
+  if (entry.pending) return
   if (entry.kind === 'expert') emit('selectExpert', entry.id)
   else emit('selectSkill', entry.id)
 }
@@ -352,6 +443,7 @@ function connectorStatusLabel(c: ConnectorView): string {
       ? t('chat.addMenuConnectorInstalling')
       : t('chat.addMenuConnectorAuthorizing')
   }
+  if (isMarketOnlyConnector(c)) return t('chat.addMenuConnectorNotInstalled')
   if (isConnectorConnected(c)) return t('chat.addMenuConnectorConnected')
   if (connectorNeedsAuth(c)) return t('chat.addMenuConnectorNeedsAuth')
   return t('chat.addMenuConnectorDisconnected')
@@ -363,6 +455,10 @@ function isConnectorBusy(c: ConnectorView): boolean {
 
 function onConnectorClick(c: ConnectorView) {
   if (isConnectorBusy(c)) return
+  if (isMarketOnlyConnector(c)) {
+    emit('installConnector', c.connectorId)
+    return
+  }
   if (connectorToggleAction(c) === 'authorize') {
     emit('authorizeConnector', c.connectorId)
     return
@@ -389,7 +485,9 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
 <template>
   <div
     ref="menuRef"
-    class="composer-add-menu absolute bottom-full left-0 z-50 mb-2 flex items-end gap-2"
+    class="composer-add-menu absolute z-50 flex gap-2"
+    :class="menuPlacementClass"
+    :style="anchorStyle ?? undefined"
     role="menu"
     :aria-label="t('chat.composerAdd')"
     @mouseleave="resetKind"
@@ -435,6 +533,7 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
         </button>
         <button
+          v-if="showConnectors"
           type="button"
           class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"
           :class="kindFilter === 'connector' ? 'composer-dropdown-item-active' : ''"
@@ -447,7 +546,10 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
         </button>
         <!-- 移动端底部工具栏隐藏了智能体/档位按钮，这里补上入口；桌面端不显示。 -->
-        <div class="mt-0.5 space-y-0.5 border-t border-border pt-0.5 md:hidden">
+        <div
+          v-if="agentChoices.length || modeChoices.length"
+          class="mt-0.5 space-y-0.5 border-t border-border pt-0.5 md:hidden"
+        >
           <button
             type="button"
             class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"
@@ -484,7 +586,11 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             :key="`recent-${entry.kind}-${entry.id}`"
             type="button"
             class="composer-dropdown-item gap-2 px-2 py-1.5 text-[13px]"
-            :class="isSelected(entry) ? 'composer-dropdown-item-active' : ''"
+            :class="[
+              isSelected(entry) ? 'composer-dropdown-item-active' : '',
+              entry.pending ? 'cursor-wait opacity-60' : ''
+            ]"
+            :disabled="entry.pending"
             :role="entry.kind === 'expert' ? 'menuitemradio' : 'menuitemcheckbox'"
             :aria-checked="isSelected(entry)"
             :title="entry.description || entry.name"
@@ -506,14 +612,21 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
                 <Sparkles class="h-3 w-3" />
               </span>
             </template>
-            <span
+            <PanelGlyph
               v-else
-              class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold leading-none"
-              :style="skillAvatarStyle(entry.name, isDark)"
-            >
-              {{ skillAvatarInitial(entry.name) }}
-            </span>
+              :name="entry.name"
+              :seed="entry.id"
+              size="xs"
+              :src="entryAvatarSrc(entry)"
+            />
             <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
+            <span
+              v-if="entry.pending"
+              class="flex shrink-0 items-center gap-1 whitespace-nowrap text-[10.5px] text-muted"
+            >
+              <Loader2 class="h-3 w-3 animate-spin" aria-hidden="true" />
+              {{ t('chat.addMenuDownloading') }}
+            </span>
             <span class="shrink-0 whitespace-nowrap text-[10.5px] text-muted">
               {{ kindLabel(entry) }} · {{ lastUsedLabel(entry) }}
             </span>
@@ -675,7 +788,11 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           :key="`${entry.kind}-${entry.id}`"
           type="button"
           class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
-          :class="isSelected(entry) ? 'composer-dropdown-item-active' : ''"
+          :class="[
+            isSelected(entry) ? 'composer-dropdown-item-active' : '',
+            entry.pending ? 'cursor-wait opacity-60' : ''
+          ]"
+          :disabled="entry.pending"
           :role="entry.kind === 'expert' ? 'menuitemradio' : 'menuitemcheckbox'"
           :aria-checked="isSelected(entry)"
           :title="entry.description || entry.name"
@@ -697,14 +814,21 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
               <Sparkles class="h-3 w-3" />
             </span>
           </template>
-          <span
+          <PanelGlyph
             v-else
-            class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold leading-none"
-            :style="skillAvatarStyle(entry.name, isDark)"
-          >
-            {{ skillAvatarInitial(entry.name) }}
-          </span>
+            :name="entry.name"
+            :seed="entry.id"
+            size="xs"
+            :src="entryAvatarSrc(entry)"
+          />
           <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
+          <span
+            v-if="entry.pending"
+            class="flex shrink-0 items-center gap-1 whitespace-nowrap text-[10.5px] text-muted"
+          >
+            <Loader2 class="h-3 w-3 animate-spin" aria-hidden="true" />
+            {{ t('chat.addMenuDownloading') }}
+          </span>
           <Check v-if="isSelected(entry)" class="h-3.5 w-3.5 shrink-0 text-muted" />
         </button>
 

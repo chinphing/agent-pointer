@@ -3,6 +3,15 @@
 // Pin the composer "+" add-menu wiring without mounting Composer.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import {
+  MENU_EDGE_GAP_PX,
+  MENU_FOOTER_GAP_PX,
+  MENU_INLINE_GAP_PX,
+  addMenuAnchorStyle,
+  addMenuMaxHeight,
+  addMenuSpaces,
+  chooseMenuDirection
+} from '../../lib/composerAddMenuLayout'
 
 function source(path: string): string {
   return readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -12,6 +21,8 @@ describe('composer add menu', () => {
   const composer = source('./Composer.vue')
   const menu = source('./ComposerAddMenu.vue')
   const chip = source('./SummonChip.vue')
+  const slashMenu = source('./ComposerSlashMenu.vue')
+  const catalogs = source('../../composables/useSummonCatalogs.ts')
   const api = source('../../lib/api.ts')
   const web = source('../../lib/web.ts')
   const tauri = source('../../lib/tauri.ts')
@@ -30,8 +41,8 @@ describe('composer add menu', () => {
     expect(composer).toContain('<ComposerAddMenu')
     expect(composer).toContain('v-if="composerAttachments.length || hasSummonChips"')
     expect(composer).toContain('<SummonChip')
-    expect(composer).toContain('removeSummonSkill')
-    expect(composer).toContain('removeSummonExpert')
+    expect(composer).toContain('clearSummonSkill')
+    expect(composer).toContain('clearSummonExpert')
   })
 
   it('menu exposes the four top-level entries and lists skills / experts', () => {
@@ -50,8 +61,13 @@ describe('composer add menu', () => {
 
   it('chip renders avatar/initial, label and a remove button', () => {
     expect(chip).toContain('Sparkles')
-    expect(chip).toContain('skillAvatarInitial')
+    // 技能 chip 与设置页 / 加号菜单共用 PanelGlyph，不再走旧的 skillAvatarInitial 色块
+    expect(chip).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
+    expect(chip).toContain('<PanelGlyph size="xxs"')
+    expect(chip).toContain(':seed="seed || label"')
     expect(chip).toContain('avatarSrc')
+    expect(chip).not.toContain('skillAvatarInitial')
+    expect(chip).not.toContain('skillAvatarStyle')
     expect(chip).toContain("t('chat.addMenuRemove')")
     expect(chip).toContain("emit('remove')")
   })
@@ -234,22 +250,125 @@ describe('composer add menu', () => {
     expect(menu).toContain('topLimit')
     expect(menu).toContain(".querySelector('.chat-topbar')")
     expect(menu).toContain('h-5 w-5 shrink-0 rounded-full object-cover')
+    expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
+    expect(menu).toContain('skillAvatarSrc(entry.id, entry.avatar)')
     expect(menu).not.toContain('h-7 w-7')
+    expect(menu).not.toContain('skillAvatarInitial')
   })
 
-  it('preheats the expert catalog once login is ready and dedupes concurrent loads', () => {
+  it('renders every expert with a round avatar and keeps PanelGlyph for skills', () => {
+    // 专家（含未安装平台专家）统一圆形图片 + Sparkles 回退，不再走 PanelGlyph 方块。
+    const expertBranches = menu.split('v-if="entry.kind === \'expert\'"').slice(1)
+    expect(expertBranches.length).toBe(2)
+    for (const branch of expertBranches) {
+      const body = branch.slice(0, branch.indexOf('</template>'))
+      expect(body).toContain('rounded-full object-cover')
+      expect(body).toContain('Sparkles')
+      expect(body).not.toContain('PanelGlyph')
+    }
+    // 技能分支仍用 PanelGlyph（seed 用技能 id）。
+    expect(menu).toContain(':name="entry.name"')
+    expect(menu).toContain(':seed="entry.id"')
+  })
+
+  it('composer passes the skill seed and avatar to the skill chip and uses PanelGlyph in the slash menu', () => {
+    expect(composer).toContain(':seed="skill.id"')
+    expect(composer).toContain(':avatar-src="skill.avatarSrc"')
+    // chip 头像解析在共享目录 composable 里
+    expect(catalogs).toContain('skillAvatarSrc(local.id, local.avatar)')
+    expect(catalogs).toContain('skillOrgAvatarSrc(available.slug, orgSkillAvatars.value[available.slug])')
+    // 斜杠菜单抽成共享组件，仍用 PanelGlyph（seed 用技能 id）
+    expect(slashMenu).toContain('<PanelGlyph')
+    expect(slashMenu).toContain(':seed="s.id"')
+    for (const src of [composer, catalogs, slashMenu]) {
+      expect(src).not.toContain('skillAvatarInitial')
+      expect(src).not.toContain('skillAvatarStyle')
+    }
+  })
+
+  it('lists uninstalled platform skills and experts in the add menu and enables them on click', () => {
+    // 目录拼装（本地 + 企业）与头像本地缓存在共享 composable 里
+    expect(catalogs).toContain('summonSkillsFromCatalog(skillsStore.skills, skillsStore.available)')
+    expect(catalogs).toContain('summonExpertsFromOrgPlugins(orgExpertPlugins.value')
+    expect(catalogs).toContain('pluginsStore.install(slug)')
+    expect(catalogs).toContain('skillsStore.enableAvailableAndWait(agentId, item)')
+    expect(catalogs).toContain('orgPluginAvatarPath(item.slug)')
+    expect(catalogs).toContain('skillOrgAvatarPath(item.slug)')
+    // Composer 通过 composable 暴露的能力启用 / 安装
+    expect(composer).toContain('enableAvailableSummonSkill(selectedWorkerId.value, available)')
+    expect(composer).toContain('installOrgExpert(org.slug)')
+    expect(menu).toContain('skillOrgAvatarSrc(entry.orgSlug, entry.avatar)')
+    expect(menu).toContain('orgPluginAvatarSrc(entry.orgSlug, entry.avatar)')
+    expect(menu).not.toContain("t('chat.addMenuNotEnabled')")
+    expect(menu).not.toContain('entry.needsEnable')
+    expect(menu).toContain("t('chat.addMenuDownloading')")
+    expect(menu).toContain(':disabled="entry.pending"')
+  })
+
+  it('toasts when enabling a platform skill or installing an expert fails', () => {
+    const skillIdx = composer.indexOf('async function selectSummonSkill')
+    const skillBody = composer.slice(
+      skillIdx,
+      composer.indexOf('function clearSummonSkill', skillIdx)
+    )
+    expect(skillBody).toContain(
+      "chat.showUiToast(t('chat.addMenuSkillEnableTimeout', { name }), 'error')"
+    )
+    expect(skillBody).toContain(
+      "chat.showUiToast(t('chat.addMenuSkillEnableFailed', { name }), 'error')"
+    )
+    const expertIdx = composer.indexOf('async function selectSummonExpert')
+    const expertBody = composer.slice(
+      expertIdx,
+      composer.indexOf('function clearSummonExpert', expertIdx)
+    )
+    expect(expertBody).toContain(
+      "chat.showUiToast(t('chat.addMenuExpertInstallFailed', { name }), 'error')"
+    )
+  })
+
+  it('selects an already installed local expert without hitting the org install path', () => {
+    const expertIdx = composer.indexOf('async function selectSummonExpert')
+    const expertBody = composer.slice(
+      expertIdx,
+      composer.indexOf('function clearSummonExpert', expertIdx)
+    )
+    const localCheck = expertBody.indexOf('expertPlugins.value.some(p => p.pluginId === id)')
+    const orgLookup = expertBody.indexOf('orgExpertPlugins.value.find(')
+    expect(localCheck).toBeGreaterThan(-1)
+    expect(orgLookup).toBeGreaterThan(localCheck)
+    expect(expertBody.slice(localCheck, orgLookup)).toContain('void applySummonExpert(id)')
+  })
+
+  it('preheats the expert catalog once login is ready and reuses the shared store', () => {
     // 预热：登录态就绪即开始加载专家目录，首次打开加号菜单即可显示专家最近记录
     expect(composer).toContain('watch(\n  needsPlatformLogin,')
     expect(composer).toContain('if (!needsLogin) void ensureExpertsLoaded()')
-    // 并发去重：预热与打开菜单同时触发时复用在途 promise
-    expect(composer).toContain('if (expertsLoadPromise) return expertsLoadPromise')
-    // 失败（如登录前的 401）不置 expertsLoaded，后续仍可重试
-    const start = composer.indexOf('function ensureExpertsLoaded')
-    const body = composer.slice(start, composer.indexOf('async function ensureConnectorsLoaded', start))
-    const catchAt = body.indexOf('} catch')
-    expect(catchAt).toBeGreaterThan(0)
-    expect(body.slice(0, catchAt)).toContain('expertsLoaded.value = true')
-    expect(body.slice(catchAt)).not.toContain('expertsLoaded.value = true')
+    // 并发去重：预热与打开菜单同时触发时复用在途 promise（共享 composable 内）
+    expect(catalogs).toContain('if (expertsLoadPromise) return expertsLoadPromise')
+    // 复用共享 store：加载失败时 loaded 不置位，后续仍可重试
+    const start = catalogs.indexOf('function ensureExpertsLoaded')
+    const body = catalogs.slice(start, catalogs.indexOf('function ensureSkillsLoaded', start))
+    expect(body).toContain('pluginsStore.load()')
+    expect(body).not.toContain('listPlugins()')
+    expect(body).not.toContain('listOrgPlugins()')
+  })
+
+  it('merges uninstalled market connectors into the menu and installs them on click', () => {
+    expect(composer).toContain('listConnectorMarket')
+    expect(composer).toContain('installConnectorFromMarket')
+    expect(composer).toContain('mergeConnectorsWithMarket')
+    expect(composer).toContain('marketConnectorItems')
+    expect(composer).toContain('onAddMenuInstallConnector')
+    expect(composer).toContain('@install-connector="onAddMenuInstallConnector"')
+    const installIdx = composer.indexOf('async function onAddMenuInstallConnector')
+    const installBody = composer.slice(installIdx, composer.indexOf('onUnmounted(() => {', installIdx))
+    expect(installBody).toContain('installConnectorFromMarket(id)')
+    expect(installBody).toContain('connectorAuthRunner.start(installed)')
+    expect(installBody).toContain("connectorAuthPhase[id] = 'installing'")
+    expect(menu).toContain('isMarketOnlyConnector')
+    expect(menu).toContain("emit('installConnector', c.connectorId)")
+    expect(menu).toContain("t('chat.addMenuConnectorNotInstalled')")
   })
 
   it('renders connector rows with the shared glyph and connector avatar', () => {
@@ -259,6 +378,156 @@ describe('composer add menu', () => {
     expect(menu).toContain(
       ':src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"'
     )
+  })
+
+  it('chooses the direction purely by available space (below first, then above, then the larger side)', () => {
+    // 定时任务实测：加号 top=371 bottom=403，topLimit=40、bottomLimit=757
+    // 可用空间（已扣间距与 16 边缘留白）：above = 371-8-40-16 = 307、below = 757-403-4-16 = 334，菜单高 138 → 朝下
+    const cron = addMenuSpaces({ top: 371, bottom: 403 }, { topLimit: 40, bottomLimit: 757 })
+    expect(cron).toEqual({ aboveSpace: 307, belowSpace: 334 })
+    expect(chooseMenuDirection(138, cron.aboveSpace, cron.belowSpace)).toBe('down')
+    // 聊天欢迎页：above = 389-16 = 373、below = 296-16 = 280，菜单高 180 → 两侧都放得下也按下方
+    expect(chooseMenuDirection(180, 373, 280)).toBe('down')
+    // 会话底部：below 84-16 = 68 放不下、above 580-16 = 564 放得下 → 朝上
+    expect(chooseMenuDirection(180, 564, 68)).toBe('up')
+    // 视口 500 时：加号 top=452 bottom=476，topLimit=40 → below = 500-476-4-16 = 4、above = 452-8-40-16 = 388
+    // 菜单高 180 下方放不下 → 朝上
+    const shortViewport = addMenuSpaces({ top: 452, bottom: 476 }, { topLimit: 40, bottomLimit: 500 })
+    expect(shortViewport).toEqual({ aboveSpace: 388, belowSpace: 4 })
+    expect(chooseMenuDirection(180, shortViewport.aboveSpace, shortViewport.belowSpace)).toBe('up')
+    // 下方恰好放得下也算放得下
+    expect(chooseMenuDirection(180, 0, 180)).toBe('down')
+    // 两侧都放不下 → 选空间更大的一侧
+    expect(chooseMenuDirection(300, 200, 84)).toBe('up')
+    expect(chooseMenuDirection(300, 84, 200)).toBe('down')
+    // 两侧都不够且相等 → 朝下
+    expect(chooseMenuDirection(300, 100, 100)).toBe('down')
+    // 上方恰好放得下 → 朝上
+    expect(chooseMenuDirection(180, 180, 0)).toBe('up')
+  })
+
+  it('anchors the menu right under the plus button when down and right above it when up', () => {
+    // 定时任务实测：shell left=286 top=270 bottom=416；加号 left=299 top=371 bottom=403
+    const cronShell = { left: 286, top: 270, right: 1000, bottom: 416 }
+    const cronPlus = { left: 299, top: 371, right: 333, bottom: 403 }
+    // down：top = 403 - 270 + 4 = 137，left = 299 - 286 = 13（紧贴按钮下方 4px）
+    expect(addMenuAnchorStyle('down', cronShell, cronPlus)).toEqual({
+      left: '13px',
+      top: '137px'
+    })
+    // 绝对坐标整体偏移不影响相对 shell 的定位结果
+    expect(
+      addMenuAnchorStyle('down', { ...cronShell, left: 86, top: 70 }, { ...cronPlus, left: 99, top: 171, bottom: 203 })
+    ).toEqual({ left: '13px', top: '137px' })
+
+    // up：聊天会话底部，bottom = shell.bottom - plus.top + 8 = 600 - 556 + 8 = 52，left = 12
+    const chatShell = { left: 0, top: 500, right: 800, bottom: 600 }
+    const chatPlus = { left: 12, top: 556, right: 44, bottom: 580 }
+    expect(addMenuAnchorStyle('up', chatShell, chatPlus)).toEqual({
+      left: '12px',
+      bottom: '52px'
+    })
+    expect(MENU_INLINE_GAP_PX).toBe(4)
+    expect(MENU_FOOTER_GAP_PX).toBe(8)
+  })
+
+  it('computes the max height from the same space that decides the direction (no double edge gap)', () => {
+    const limits = { topLimit: 40, bottomLimit: 768 }
+    // 加号 top=371 bottom=403：below = 768 - 403 - 4 - 16 = 345、above = 371 - 40 - 8 - 16 = 307
+    const spaces = addMenuSpaces({ top: 371, bottom: 403 }, limits)
+    expect(spaces).toEqual({ aboveSpace: 307, belowSpace: 345 })
+    // maxHeight 直接取可用空间（已扣过 16 边缘留白，不再二次扣）
+    expect(addMenuMaxHeight(spaces.belowSpace)).toBe(345)
+    expect(addMenuMaxHeight(spaces.aboveSpace)).toBe(307)
+    expect(MENU_EDGE_GAP_PX).toBe(16)
+    // 放得下 → maxHeight 一定 >= 菜单高度（口径一致，不会被压成 desiredHeight - 16）
+    expect(addMenuMaxHeight(spaces.belowSpace)).toBeGreaterThanOrEqual(138)
+    expect(chooseMenuDirection(138, spaces.aboveSpace, spaces.belowSpace)).toBe('down')
+    // 空间不足时保底 120
+    const crampedBelow = addMenuSpaces({ top: 371, bottom: 403 }, { ...limits, bottomLimit: 410 })
+    expect(crampedBelow.belowSpace).toBe(-13)
+    expect(addMenuMaxHeight(crampedBelow.belowSpace)).toBe(120)
+    const crampedAbove = addMenuSpaces({ top: 100, bottom: 124 }, limits)
+    expect(crampedAbove.aboveSpace).toBe(36)
+    expect(addMenuMaxHeight(crampedAbove.aboveSpace)).toBe(120)
+  })
+
+  it('resolves the direction adaptively and falls back to the shell edge when the plus is missing', () => {
+    expect(menu).toContain('placement?: MenuPlacement')
+    expect(menu).toContain("placement: 'footer'")
+    expect(menu).toContain('resolvedDirection')
+    // 方向完全按空间自适应，不再用 placement 决定
+    expect(menu).toContain("const resolvedDirection = ref<MenuDirection>('down')")
+    expect(menu).toContain('chooseMenuDirection(desiredHeight, aboveSpace, belowSpace)')
+    expect(menu).not.toContain('chooseMenuDirection(props.placement')
+    expect(menu).toContain('addMenuAnchorStyle(direction, shellRect, anchorRect)')
+    // 可用空间与 maxHeight 同口径：都用 addMenuSpaces（已扣间距 + 16 边缘留白），maxHeight 不再二次扣
+    expect(menu).toContain('const { aboveSpace, belowSpace } = addMenuSpaces(anchorRect, { topLimit, bottomLimit })')
+    expect(menu).toContain("maxHeight.value = addMenuMaxHeight(direction === 'down' ? belowSpace : aboveSpace)")
+    expect(menu).not.toContain('MENU_EDGE_GAP_PX')
+    expect(menu).not.toContain('MENU_FOOTER_GAP_PX')
+    expect(menu).not.toContain('MENU_INLINE_GAP_PX')
+    // 期望高度取菜单实测高度与左菜单高度较大值，避免被上一轮 maxHeight 压小后误判
+    expect(menu).toContain('menu.getBoundingClientRect().height')
+    expect(menu).toContain('Math.max(measured, leftPanelHeight.value ?? 0) || 180')
+    // 左菜单高度变化时重算
+    expect(menu).toContain('watch(leftPanelHeight, () => updateMaxHeight())')
+    // 菜单打开期间滚动 / 视口缩放也要重算，并在卸载时清理
+    expect(menu).toContain(
+      "window.addEventListener('scroll', updateMaxHeight, { capture: true, passive: true })"
+    )
+    expect(menu).toContain("window.removeEventListener('scroll', updateMaxHeight, { capture: true })")
+    expect(menu).toContain("window.visualViewport?.addEventListener('resize', updateMaxHeight)")
+    expect(menu).toContain("window.visualViewport?.removeEventListener('resize', updateMaxHeight)")
+    // 根节点对齐与回退 class 跟随解析后的方向
+    expect(menu).toContain('const down = resolvedDirection.value === ')
+    expect(menu).toContain("'items-start top-full left-0 mt-1'")
+    expect(menu).toContain("'items-end bottom-full left-0 mb-2'")
+    const rootIdx = menu.indexOf('ref="menuRef"')
+    const rootTag = menu.slice(menu.lastIndexOf('<div', rootIdx), menu.indexOf('>', rootIdx) + 1)
+    expect(rootTag).toContain(':class="menuPlacementClass"')
+    expect(rootTag).toContain(':style="anchorStyle ?? undefined"')
+    expect(rootTag).not.toContain('bottom-full left-0 z-50 mb-2')
+    // 加号按钮限定为 button[data-composer-add-root] 且宽高 > 0（菜单根节点是 div 也带该属性）
+    expect(menu).toContain("shell.querySelectorAll<HTMLElement>('button[data-composer-add-root]')")
+    expect(menu).toContain('if (rect.width > 0 && rect.height > 0) return button')
+    // 底部界取视口底边与裁剪祖先底边的最小值
+    expect(menu).toContain('let bottomLimit =')
+    expect(menu).toContain('window.innerHeight')
+    expect(menu).toContain('bottomLimit = Math.min(bottomLimit, rect.bottom)')
+    // 找不到加号时回退按偏好方向挂在 shell 边缘，可用空间同样走 addMenuSpaces
+    expect(menu).toContain('const direction = preferredMenuDirection(props.placement)')
+    expect(menu).toContain('const spaces = addMenuSpaces(shellRect, { topLimit, bottomLimit })')
+    expect(menu).toContain('direction === \'down\' ? spaces.belowSpace : spaces.aboveSpace')
+    // 左菜单不再被撑高，只受 maxHeight 约束
+    expect(menu).not.toContain('leftPanelStretchHeight')
+    expect(menu).not.toContain('leftPanelStyle')
+    expect(menu).toContain(':style="maxHeight ? { maxHeight: `${maxHeight}px` } : undefined"')
+  })
+
+  it('passes placement to the add menu from the chat composer and the cron composer', () => {
+    const chatTag = composer.slice(
+      composer.indexOf('<ComposerAddMenu'),
+      composer.indexOf('/>', composer.indexOf('<ComposerAddMenu'))
+    )
+    expect(chatTag).toContain(':placement="props.placement"')
+    const cron = source('../automation/CronJobComposer.vue')
+    const cronTag = cron.slice(
+      cron.indexOf('<ComposerAddMenu'),
+      cron.indexOf('/>', cron.indexOf('<ComposerAddMenu'))
+    )
+    expect(cronTag).toContain('placement="inline"')
+  })
+
+  it('drops the duplicate attach button and the textarea resize handle in the cron composer', () => {
+    const cron = source('../automation/CronJobComposer.vue')
+    expect(cron).not.toContain('cron-composer-attach')
+    expect(cron).not.toContain('<Paperclip')
+    expect(cron).not.toContain('resize-y')
+    expect(cron).toContain('resize-none')
+    // 隐藏 file input 保留，供加号菜单「上传文件」与测试触发
+    expect(cron).toContain('data-testid="cron-composer-file-input"')
+    expect(cron).toContain('openAttachmentPicker()')
   })
 
   it('syncs summons with the conversation API on both web and tauri', () => {

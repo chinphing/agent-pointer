@@ -43,6 +43,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "release:write",
     "audit:read",
     "system:read",
+    "system:write",
 ];
 
 /// 全部权限 = 内置清单 + 私有仓扩展。

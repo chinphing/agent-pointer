@@ -66,6 +66,14 @@ pub fn ensure_primary_monitor_when_auto(
     Ok(())
 }
 
+/// 只有这两个工具会改变「该采集哪块屏」：`launch_app` 跟随新启动的应用所在屏
+/// （受 `computer_auto_switch_monitor` 开关限制），`use_screen` 是模型显式换屏
+/// （不受开关限制）。普通鼠标 / 键盘 / 滚动工具不在这里换屏——即使它们把前台应用
+/// 带到了另一块屏。
+pub fn tool_triggers_auto_monitor_switch(tool_id: &str) -> bool {
+    matches!(tool_id, "launch_app" | "use_screen")
+}
+
 /// After a successful desktop tool, follow the active app window to its display when auto-switch is on.
 pub fn maybe_auto_switch_capture_monitor_after_tool(
     stream: &StreamTx,
@@ -82,7 +90,8 @@ pub fn maybe_auto_switch_capture_monitor_after_tool(
     if !ok || (!settings.computer_auto_switch_monitor && !explicit) {
         return;
     }
-    if !crate::agents::computer::is_desktop_post_delay_tool(tool_id) {
+    // 白名单：只有 `launch_app` / `use_screen` 触发自动换屏；普通输入工具一律不动采集屏。
+    if !tool_triggers_auto_monitor_switch(tool_id) {
         return;
     }
 
@@ -148,4 +157,38 @@ fn emit_monitor_updated(stream: &StreamTx, conversation_id: &str, monitor_id: Op
             monitor_id,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_triggers_auto_monitor_switch;
+
+    #[test]
+    fn only_launch_app_and_use_screen_trigger_auto_switch() {
+        assert!(tool_triggers_auto_monitor_switch("launch_app"));
+        assert!(tool_triggers_auto_monitor_switch("use_screen"));
+    }
+
+    /// 普通鼠标 / 键盘 / 滚动工具即使把前台应用带到另一块屏，也不许动采集屏。
+    #[test]
+    fn ordinary_desktop_input_tools_do_not_trigger_auto_switch() {
+        for id in [
+            "mouse_scroll_current",
+            "mouse_click_at",
+            "mouse_click_index",
+            "move_to",
+            "hotkey",
+            "keyboard_type",
+            "input_at",
+            "modified_click_at",
+            "modified_click_select_at",
+            "clipboard_read",
+            "wait",
+        ] {
+            assert!(
+                !tool_triggers_auto_monitor_switch(id),
+                "{id} 不该触发自动换屏"
+            );
+        }
+    }
 }

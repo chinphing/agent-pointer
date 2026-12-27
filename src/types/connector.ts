@@ -84,6 +84,8 @@ export interface ConnectorMarketItem {
   installedVersion: string
   installedHash: string
   enabled: boolean
+  /** 市场头像地址（控制面只在该版本有头像文件时下发）；空 / 缺省表示没有头像。 */
+  avatarUrl?: string
 }
 
 export interface ConnectorMarketCatalog {

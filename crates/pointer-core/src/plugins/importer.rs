@@ -654,7 +654,28 @@ fn import_external_plugin_kind(
     let (manifest_path, plugin_root) = find_external_plugin_root(source_io, source, kind)?;
     let raw: Value = serde_json::from_str(&source_io.read_to_string(&manifest_path)?)
         .with_context(|| format!("解析 {} 失败", manifest_path.display()))?;
-    let plugin = ClaudePlugin::from_json(&raw);
+    let mut plugin = ClaudePlugin::from_json(&raw);
+    // 专家包常把 lead 写在 settings.json 的 `.agent`；manifest 未声明 teamInfo /
+    // leadAgent 时补进 metadata.leadAgent（不覆盖已有字段）。
+    if !plugin.metadata.contains_key("teamInfo") && !plugin.metadata.contains_key("leadAgent") {
+        let settings_path = plugin_root.join("settings.json");
+        if source_is_file(source_io, &settings_path) {
+            if let Ok(text) = source_io.read_to_string(&settings_path) {
+                if let Ok(settings) = serde_json::from_str::<Value>(&text) {
+                    if let Some(agent) = settings
+                        .get("agent")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        plugin
+                            .metadata
+                            .insert("leadAgent".to_string(), Value::String(agent.to_string()));
+                    }
+                }
+            }
+        }
+    }
 
     let plugin_id = derive_plugin_id(&plugin.name);
     let target = target_root.join(&plugin_id);

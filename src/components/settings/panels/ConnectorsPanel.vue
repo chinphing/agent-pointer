@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { LoaderCircle, Plus, RefreshCw, X } from 'lucide-vue-next'
+import { LoaderCircle, Plus, X } from 'lucide-vue-next'
 import PanelHeader from '../PanelHeader.vue'
 import PanelGlyph from '../PanelGlyph.vue'
 import PanelSearch from '../PanelSearch.vue'
 import PanelTabs from '../PanelTabs.vue'
 import { openExternalUrl } from '../../../lib/openExternalUrl'
 import { isTauriRuntime } from '../../../lib/runtime'
-import { connectorAvatarSrc } from '../../../lib/summonAvatars'
+import { connectorAvatarSrc, connectorMarketAvatarSrc } from '../../../lib/summonAvatars'
 import {
   listConnectors,
+  getConnector,
   rescanConnectors,
   enableConnector,
   disableConnector,
+  unbindConnector,
   authorizeConnector,
   connectorCliStatus,
   connectorCliInstall,
@@ -22,13 +24,13 @@ import {
   connectorCliInstallCancel,
   listConnectorMarket,
   installConnectorFromMarket,
+  connectorMarketAvatarPath,
   importConnectorLocal
 } from '../../../lib/api'
 import type {
   ConnectorView,
   ConnectorCliStatusView,
-  ConnectorMarketCatalog,
-  ConnectorMarketItem
+  ConnectorMarketCatalog
 } from '../../../types/connector'
 
 const { t } = useI18n()
@@ -40,6 +42,8 @@ const POLL_INTERVAL_MS = 2000
 const OAUTH_WAIT_MS = 180_000
 /** CLI 安装 / 登录后台任务的轮询上限（与后端 300s 超时对齐）。 */
 const CLI_WAIT_MS = 300_000
+/** 连接器列表首屏 / 每次增量渲染数量。 */
+const PAGE_SIZE = 20
 
 const connectors = ref<ConnectorView[]>([])
 const loading = ref(false)
@@ -47,21 +51,38 @@ const message = ref('')
 const error = ref('')
 const q = ref('')
 const statusFilter = ref<'all' | 'connected' | 'disconnected'>('all')
+/** 当前已渲染的连接器数量（首屏 20，滚动到底或点「加载更多」每次 +20）。 */
+const visibleCount = ref(PAGE_SIZE)
+const loadMoreSentinel = ref<HTMLElement | null>(null)
+let loadMoreObserver: IntersectionObserver | null = null
 /** 详情弹窗中的连接器 id。 */
 const detailId = ref('')
+/** 详情接口返回的技能名 / 工具名（列表只带元数据，打开详情时按需加载）。 */
+const detailView = ref<ConnectorView | null>(null)
 /** CLI 设备码授权弹窗中的连接器 id。 */
 const authModalId = ref('')
 
-/** 自定义连接器弹窗（本地包 / 连接器市场）。 */
+/** 自定义连接器弹窗（本地包导入）。 */
 const customModalOpen = ref(false)
-const customTab = ref<'local' | 'market'>('local')
 const localPath = ref('')
 const localImporting = ref(false)
 const localError = ref('')
+/** 连接器市场目录（打开面板时并行拉取，失败不阻断本地列表）。 */
 const marketLoading = ref(false)
 const marketError = ref('')
 const marketCatalog = ref<ConnectorMarketCatalog | null>(null)
-const installingSlug = ref('')
+/** 市场未安装连接器的头像本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
+const marketAvatars = ref<Record<string, string>>({})
+/** 正在解析头像的 slug（避免重复请求）。 */
+const marketAvatarPending = new Set<string>()
+/** 目录里带 avatarUrl 的市场条目：没有头像的条目不发起头像请求，直接回退首字占位。 */
+const marketAvatarSlugs = computed<Set<string>>(() => {
+  const out = new Set<string>()
+  for (const item of marketCatalog.value?.connectors ?? []) {
+    if ((item.avatarUrl ?? '').trim()) out.add(item.slug)
+  }
+  return out
+})
 
 /** 当前连接器正在进行的同步动作（防重复点击）。 */
 const busy = reactive<Record<string, string>>({})
@@ -112,6 +133,8 @@ function schedule(key: string, gen: number, fn: () => void | Promise<void>) {
 
 onUnmounted(() => {
   cancelAllPolls()
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
 })
 
 const KIND_LABEL = computed<Record<string, string>>(() => ({
@@ -133,6 +156,11 @@ function isCli(c: ConnectorView): boolean {
   return c.authMode === 'cli'
 }
 
+/** 仅存在于市场、尚未安装的连接器（kind 标记为 market）。 */
+function isMarketOnly(c: ConnectorView): boolean {
+  return c.kind === 'market'
+}
+
 function isOAuth(c: ConnectorView): boolean {
   // server-side 的 HTTP MCP 连接器（qcc-company / fbs-connector）同样走 OAuth 授权流程。
   return c.authMode === 'oauth' || c.kind === 'mcp-server-side'
@@ -143,6 +171,13 @@ function isConnected(c: ConnectorView): boolean {
   if (isCli(c)) return c.enabled && cliStatuses[c.connectorId]?.status === 'connected'
   if (isOAuth(c)) return c.enabled && (c.status === 'authorized' || c.status === 'enabled')
   return c.enabled && (c.status === 'enabled' || c.status === 'authorized')
+}
+
+/** 已授权 / 已绑定：有 OAuth token 或 CLI 登录态；禁用后仍保留，解绑才清除。 */
+function hasCredential(c: ConnectorView): boolean {
+  if (isCli(c)) return cliStatuses[c.connectorId]?.status === 'connected'
+  if (isOAuth(c)) return c.status === 'authorized'
+  return false
 }
 
 /** 连接进行中（授权等待 / CLI 安装登录 / 启用请求）。 */
@@ -171,16 +206,16 @@ function connectingLabel(c: ConnectorView): string {
 
 function detailStatusLabel(c: ConnectorView): string {
   if (isConnecting(c)) return connectingLabel(c)
-  return isConnected(c)
-    ? t('settings.connectors.statusConnected')
-    : t('settings.connectors.statusNotConnected')
+  if (isConnected(c)) return t('settings.connectors.statusConnected')
+  if (hasCredential(c)) return t('settings.connectors.statusDisabled')
+  return t('settings.connectors.statusNotConnected')
 }
 
 function detailStatusClass(c: ConnectorView): string {
   if (isConnecting(c)) return 'border-[#F79009]/30 bg-[#FFF3E8] text-[#B54708]'
-  return isConnected(c)
-    ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
-    : 'border-border bg-hover text-muted'
+  if (isConnected(c)) return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
+  if (hasCredential(c)) return 'border-[#FEDF89] bg-[#FFFAEB] text-[#B54708]'
+  return 'border-border bg-hover text-muted'
 }
 
 function errText(e: unknown): string {
@@ -201,27 +236,97 @@ async function reloadConnectors() {
   }
 }
 
-async function refresh() {
+/** 只为已启用的 CLI 连接器拉取状态：未启用的一定是「未连接」，详情/点击连接时再按需查询。 */
+function fetchEnabledCliStatuses(list: ConnectorView[], options: { onlyMissing?: boolean } = {}) {
+  for (const c of list) {
+    if (!isCli(c) || !c.enabled) continue
+    if (options.onlyMissing && cliStatuses[c.connectorId]) continue
+    void fetchCliStatus(c.connectorId, true)
+  }
+}
+
+/** 只刷新本地连接器；默认先重扫包目录，再拉取列表。 */
+async function refreshLocal(options: { rescanFirst?: boolean } = {}) {
+  const { rescanFirst = true } = options
   loading.value = true
   error.value = ''
   try {
-    try {
-      // 先重扫包目录：运行期间新导入的连接器包需要重扫后才会进入缓存。
-      await rescanConnectors()
-    } catch (e) {
-      // 重扫失败不阻断列表刷新，仍尝试拉取当前缓存列表并保留错误提示。
-      error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
+    if (rescanFirst) {
+      try {
+        // 先重扫包目录：运行期间新导入的连接器包需要重扫后才会进入缓存。
+        await rescanConnectors()
+      } catch (e) {
+        // 重扫失败不阻断列表刷新，仍尝试拉取当前缓存列表并保留错误提示。
+        error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
+      }
     }
     connectors.value = await listConnectors()
-    for (const c of connectors.value) {
-      if (isCli(c)) void fetchCliStatus(c.connectorId, true)
-    }
+    fetchEnabledCliStatuses(connectors.value)
   } catch (e) {
     connectors.value = []
     error.value = t('settings.connectors.loadFailed', { error: errText(e) })
   } finally {
     loading.value = false
   }
+}
+
+/** 首屏先用缓存列表；包目录重扫放到后台，避免打开设置页时被全量扫描阻塞。 */
+async function rescanLocalInBackground() {
+  try {
+    const count = await rescanConnectors()
+    if (count === connectors.value.length) return
+    await reloadConnectors()
+    fetchEnabledCliStatuses(connectors.value, { onlyMissing: true })
+  } catch (e) {
+    error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
+  }
+}
+
+/** 桌面端解析市场头像：核心层带 Bearer 拉取并缓存，返回本地路径；失败 / 404 不记负缓存。 */
+async function resolveMarketAvatar(slug: string) {
+  if (!isDesktop || !marketAvatarSlugs.value.has(slug) || marketAvatars.value[slug]) return
+  if (marketAvatarPending.has(slug)) return
+  marketAvatarPending.add(slug)
+  try {
+    const path = await connectorMarketAvatarPath(slug)
+    if (path) marketAvatars.value = { ...marketAvatars.value, [slug]: path }
+  } catch {
+    // 失败回退首字占位；下次刷新目录再试。
+  } finally {
+    marketAvatarPending.delete(slug)
+  }
+}
+
+/** 卡片 / 详情 / 授权弹窗的头像地址：市场未安装项用市场头像，本地项沿用 connectorAvatarSrc。 */
+function connectorAvatarFor(c: ConnectorView): string | null {
+  if (isMarketOnly(c)) {
+    if (!marketAvatarSlugs.value.has(c.connectorId)) return null
+    return connectorMarketAvatarSrc(c.connectorId, c.avatar)
+  }
+  return connectorAvatarSrc(c.connectorId, c.avatar)
+}
+
+/** 拉取连接器市场目录；失败只记录市场错误，不影响本地列表。 */
+async function loadMarketCatalog() {
+  marketLoading.value = true
+  marketError.value = ''
+  try {
+    marketCatalog.value = await listConnectorMarket()
+    // 目录可能换了版本；清掉旧的本地头像映射，按新 avatarUrl 重新解析（核心层有磁盘缓存）。
+    marketAvatars.value = {}
+  } catch (e) {
+    marketError.value = t('settings.connectors.marketLoadFailed', { error: errText(e) })
+  } finally {
+    marketLoading.value = false
+  }
+}
+
+/** 打开连接器设置页时并行拉取本地连接器与市场目录；重扫包目录在首屏之后后台执行。 */
+async function refresh() {
+  const local = refreshLocal({ rescanFirst: false })
+  const market = loadMarketCatalog()
+  void local.then(() => rescanLocalInBackground())
+  await Promise.all([local, market])
 }
 
 onMounted(() => {
@@ -313,9 +418,36 @@ async function disconnectConnector(c: ConnectorView) {
   }
 }
 
+/** 解绑：撤销授权并清除本地凭据（详情弹窗里的操作）。 */
+async function unbindConnectorById(c: ConnectorView) {
+  if (busy[c.connectorId]) return
+  const ok = window.confirm(t('settings.connectors.unbindConfirm', { name: c.name }))
+  if (!ok) return
+  busy[c.connectorId] = 'unbind'
+  message.value = ''
+  error.value = ''
+  cancelPoll(c.connectorId)
+  oauthWaiting[c.connectorId] = false
+  cliAutoConnect.delete(c.connectorId)
+  try {
+    const updated = await unbindConnector(c.connectorId)
+    replaceConnector(updated)
+    if (isCli(c)) await fetchCliStatus(c.connectorId, true)
+    message.value = t('settings.connectors.unbindSuccess', { name: c.name })
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
 /** 卡片 / 详情共用的唯一入口：按连接器类型走对应的连接流程。 */
 async function connectConnector(c: ConnectorView) {
   if (busy[c.connectorId] || isConnecting(c)) return
+  if (isMarketOnly(c)) {
+    await installAndConnect(c)
+    return
+  }
   if (isCli(c)) {
     await connectCli(c)
     return
@@ -325,6 +457,36 @@ async function connectConnector(c: ConnectorView) {
     return
   }
   await enableConnectorById(c.connectorId)
+}
+
+/** 市场连接器没有独立下载：点击「连接」先安装到本地，再继续原有连接流程。 */
+async function installAndConnect(c: ConnectorView) {
+  const id = c.connectorId
+  if (busy[id] || isConnecting(c)) return
+  busy[id] = 'connect'
+  message.value = ''
+  error.value = ''
+  try {
+    const installed = await installConnectorFromMarket(id)
+    replaceConnector(installed)
+    markMarketInstalled(id)
+    // 安装后已自动启用（default_on）：直接提示连接成功。
+    if (installed.enabled) {
+      message.value = t('settings.connectors.connectSuccess', { name: installed.name || c.name })
+      return
+    }
+    delete busy[id]
+    await connectConnector(installed)
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[id]
+  }
+}
+
+function markMarketInstalled(slug: string) {
+  const item = marketCatalog.value?.connectors.find(i => i.slug === slug)
+  if (item) item.installed = true
 }
 
 /** 进行中的连接动作可取消：OAuth 停止等待，CLI 取消安装 / 登录。 */
@@ -630,42 +792,25 @@ function cliStatusClass(c: ConnectorView): string {
   return 'text-muted'
 }
 
-// ---- 自定义连接器（本地包 / 连接器市场） ----
+/** 已连接且版本正常时，状态徽标已表达「已连接」，不再重复展示 CLI 状态行。 */
+function showCliStatus(c: ConnectorView): boolean {
+  if (!isCli(c)) return false
+  if (isConnected(c) && cliStatuses[c.connectorId]?.versionOk !== false) return false
+  return true
+}
+
+// ---- 自定义连接器（本地包导入） ----
 
 function openCustomModal() {
   customModalOpen.value = true
-  customTab.value = 'local'
   localPath.value = ''
   localError.value = ''
   localImporting.value = false
-  marketError.value = ''
-  marketCatalog.value = null
-  marketLoading.value = false
-  installingSlug.value = ''
 }
 
 function closeCustomModal() {
-  if (localImporting.value || installingSlug.value) return
+  if (localImporting.value) return
   customModalOpen.value = false
-}
-
-function switchCustomTab(tab: 'local' | 'market') {
-  customTab.value = tab
-  if (tab === 'market' && !marketCatalog.value && !marketLoading.value) {
-    void loadMarketCatalog()
-  }
-}
-
-async function loadMarketCatalog() {
-  marketLoading.value = true
-  marketError.value = ''
-  try {
-    marketCatalog.value = await listConnectorMarket()
-  } catch (e) {
-    marketError.value = t('settings.connectors.marketLoadFailed', { error: errText(e) })
-  } finally {
-    marketLoading.value = false
-  }
 }
 
 async function pickLocalDir() {
@@ -696,7 +841,8 @@ async function submitLocalImport() {
     message.value = t('settings.connectors.localImportDone', {
       name: imported.name || path
     })
-    await refresh()
+    // 本地导入只刷新本地列表，不重新拉取市场目录。
+    await refreshLocal()
   } catch (e) {
     localError.value = t('settings.connectors.localImportFailed', { error: errText(e) })
   } finally {
@@ -704,45 +850,40 @@ async function submitLocalImport() {
   }
 }
 
-async function submitMarketInstall(item: ConnectorMarketItem) {
-  if (item.installed || installingSlug.value) return
-  installingSlug.value = item.slug
-  marketError.value = ''
-  message.value = ''
-  error.value = ''
-  try {
-    const installed = await installConnectorFromMarket(item.slug)
-    customModalOpen.value = false
-    message.value = t('settings.connectors.marketInstallDone', {
-      name: installed.name || item.name || item.slug
-    })
-    await refresh()
-  } catch (e) {
-    marketError.value = t('settings.connectors.marketInstallFailed', { error: errText(e) })
-  } finally {
-    installingSlug.value = ''
-  }
-}
-
-function marketInstallLabel(item: ConnectorMarketItem): string {
-  if (item.installed) return t('settings.connectors.marketInstalled')
-  if (installingSlug.value === item.slug) return t('settings.connectors.marketInstalling')
-  return item.activation === 'default_on'
-    ? t('settings.connectors.marketDownloadEnable')
-    : t('settings.connectors.marketDownload')
-}
-
 // ---- 卡片 / 弹窗视图 ----
 
+/** 主列表 = 本地已安装连接器 + 市场未安装连接器（market-only 以 slug 作为 connectorId）。 */
+const allConnectors = computed<ConnectorView[]>(() => {
+  const localIds = new Set(connectors.value.map(c => c.connectorId))
+  const marketOnly = (marketCatalog.value?.connectors ?? [])
+    .filter(item => !item.installed && !localIds.has(item.slug))
+    .map<ConnectorView>(item => ({
+      connectorId: item.slug,
+      name: item.name || item.slug,
+      description: item.description,
+      kind: 'market',
+      authMode: '',
+      enabled: false,
+      status: 'disabled',
+      skills: [],
+      tools: [],
+      // 市场头像：桌面端用已解析的本地缓存路径；Web 端由 connectorMarketAvatarSrc 走本地路由。
+      avatar: marketAvatarSlugs.value.has(item.slug)
+        ? marketAvatars.value[item.slug] ?? null
+        : null
+    }))
+  return [...connectors.value, ...marketOnly]
+})
+
 const statusTabs = computed(() => [
-  { id: 'all', label: t('settings.connectors.tabAll'), count: connectors.value.length },
-  { id: 'connected', label: t('settings.connectors.tabConnected'), count: connectors.value.filter(c => isConnected(c)).length },
-  { id: 'disconnected', label: t('settings.connectors.tabDisconnected'), count: connectors.value.filter(c => !isConnected(c)).length }
+  { id: 'all', label: t('settings.connectors.tabAll'), count: allConnectors.value.length },
+  { id: 'connected', label: t('settings.connectors.tabConnected'), count: allConnectors.value.filter(c => isConnected(c)).length },
+  { id: 'disconnected', label: t('settings.connectors.tabDisconnected'), count: allConnectors.value.filter(c => !isConnected(c)).length }
 ])
 
 const filteredConnectors = computed(() => {
   const keyword = q.value.trim().toLowerCase()
-  return connectors.value.filter(c => {
+  return allConnectors.value.filter(c => {
     if (statusFilter.value === 'connected' && !isConnected(c)) return false
     if (statusFilter.value === 'disconnected' && isConnected(c)) return false
     if (!keyword) return true
@@ -750,9 +891,56 @@ const filteredConnectors = computed(() => {
   })
 })
 
-const detailConnector = computed(
-  () => connectors.value.find(c => c.connectorId === detailId.value) ?? null
+/** 实际渲染的卡片：首屏 20 个，避免一次挂载几百张卡片。 */
+const displayedConnectors = computed(() => filteredConnectors.value.slice(0, visibleCount.value))
+const hasMoreConnectors = computed(() => visibleCount.value < filteredConnectors.value.length)
+
+// 只为当前已渲染的市场卡片解析头像（首屏 20 个；滚动加载更多时再按需拉取）。
+watch(
+  displayedConnectors,
+  items => {
+    for (const c of items) {
+      if (isMarketOnly(c)) void resolveMarketAvatar(c.connectorId)
+    }
+  },
+  { immediate: true }
 )
+
+function loadMoreConnectors() {
+  if (!hasMoreConnectors.value) return
+  visibleCount.value += PAGE_SIZE
+}
+
+// 搜索或切换分类后回到首屏 20 个。
+watch([q, statusFilter], () => {
+  visibleCount.value = PAGE_SIZE
+})
+
+function observeLoadMoreSentinel(el: HTMLElement | null) {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+  if (!el || typeof IntersectionObserver === 'undefined') return
+  loadMoreObserver = new IntersectionObserver(
+    entries => {
+      if (entries.some(e => e.isIntersecting)) loadMoreConnectors()
+    },
+    { rootMargin: '200px' }
+  )
+  loadMoreObserver.observe(el)
+}
+
+watch(loadMoreSentinel, observeLoadMoreSentinel)
+
+const detailConnector = computed(() => {
+  const base = allConnectors.value.find(c => c.connectorId === detailId.value) ?? null
+  if (!base) return null
+  if (isMarketOnly(base)) return base
+  const loaded = detailView.value
+  if (loaded && loaded.connectorId === base.connectorId) {
+    return { ...base, skills: loaded.skills, tools: loaded.tools }
+  }
+  return base
+})
 
 const authConnector = computed(
   () => connectors.value.find(c => c.connectorId === authModalId.value) ?? null
@@ -770,14 +958,16 @@ function connectorTypeLabel(c: ConnectorView): string {
 function statusDotClass(c: ConnectorView): string {
   if (isConnected(c)) return 'bg-[#12B76A]'
   if (isConnecting(c)) return 'bg-[#F79009]'
+  if (hasCredential(c)) return 'bg-[#F79009]'
   return 'bg-[#98A2B3]'
 }
 
-type CardActionKey = 'connect' | 'connecting' | 'connected'
+type CardActionKey = 'connect' | 'connecting' | 'disable' | 'enable'
 
 function cardActionKey(c: ConnectorView): CardActionKey {
-  if (isConnected(c)) return 'connected'
   if (isConnecting(c)) return 'connecting'
+  if (isConnected(c)) return 'disable'
+  if (hasCredential(c)) return 'enable'
   return 'connect'
 }
 
@@ -785,21 +975,16 @@ function cardActionLabel(c: ConnectorView): string {
   switch (cardActionKey(c)) {
     case 'connecting':
       return connectingLabel(c)
-    case 'connected':
-      return t('settings.connectors.statusConnected')
+    case 'disable':
+      return t('settings.connectors.disable')
+    case 'enable':
+      return t('settings.connectors.enable')
     default:
       return t('settings.connectors.connect')
   }
 }
 
-function cardActionClass(c: ConnectorView): string {
-  const key = cardActionKey(c)
-  if (key === 'connected') {
-    return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647] cursor-default'
-  }
-  if (key === 'connect') {
-    return 'border-transparent bg-[#1677FF] text-white hover:opacity-90 cursor-pointer'
-  }
+function cardActionClass(_c: ConnectorView): string {
   return 'border-border bg-card text-foreground hover:bg-hover cursor-pointer'
 }
 
@@ -811,17 +996,19 @@ function onCardAction(c: ConnectorView) {
     case 'connecting':
       cancelConnect(c)
       break
-    default:
+    case 'disable':
+      void disconnectConnector(c)
+      break
+    case 'enable':
+      void enableConnectorById(c.connectorId)
       break
   }
 }
 
-/** 详情里的唯一主操作：未连接「连接」、进行中「连接中…」、已连接「断开连接」。 */
+/** 详情里的主操作：未授权时「连接」；启用 / 禁用只在卡片 hover，解绑在详情。 */
 function primaryActionLabel(c: ConnectorView): string {
   if (isConnecting(c)) return connectingLabel(c)
-  return isConnected(c)
-    ? t('settings.connectors.disconnect')
-    : t('settings.connectors.connect')
+  return t('settings.connectors.connect')
 }
 
 function onPrimaryAction(c: ConnectorView) {
@@ -829,21 +1016,30 @@ function onPrimaryAction(c: ConnectorView) {
     cancelConnect(c)
     return
   }
-  if (isConnected(c)) {
-    void disconnectConnector(c)
-    return
-  }
   void connectConnector(c)
 }
 
 function openDetail(c: ConnectorView) {
   detailId.value = c.connectorId
+  detailView.value = null
+  // 列表只返回元数据；详情里的技能名 / 工具名按需读取。
+  if (!isMarketOnly(c)) {
+    const id = c.connectorId
+    void getConnector(id)
+      .then(full => {
+        if (detailId.value === id) detailView.value = full
+      })
+      .catch(() => {
+        /* 详情加载失败时仍展示列表元数据，不阻断弹窗 */
+      })
+  }
   // CLI 连接器进入详情时静默刷新一次状态，避免展示过期状态。
   if (isCli(c)) void fetchCliStatus(c.connectorId, true)
 }
 
 function closeDetail() {
   detailId.value = ''
+  detailView.value = null
 }
 
 function closeAuthModal() {
@@ -855,16 +1051,6 @@ function closeAuthModal() {
   <div class="space-y-5">
     <PanelHeader :title="t('settings.connectors.title')" :subtitle="t('settings.connectors.subtitle')">
       <PanelSearch v-model="q" :placeholder="t('settings.connectors.searchPlaceholder')" />
-      <button
-        type="button"
-        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-muted hover:bg-hover hover:text-foreground cursor-pointer transition-colors disabled:opacity-50"
-        :disabled="loading"
-        :title="t('settings.connectors.rescanTitle')"
-        :aria-label="t('settings.connectors.rescanTitle')"
-        @click="refresh"
-      >
-        <RefreshCw class="h-4 w-4" aria-hidden="true" />
-      </button>
       <button
         type="button"
         class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
@@ -887,12 +1073,29 @@ function closeAuthModal() {
 
     <PanelTabs v-model="statusFilter" :tabs="statusTabs" />
 
-    <div v-if="loading && !connectors.length" class="text-sm text-muted">
+    <div
+      v-if="marketError"
+      class="flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+    >
+      <span class="min-w-0 truncate">{{ marketError }}</span>
+      <button
+        type="button"
+        class="shrink-0 font-medium underline cursor-pointer"
+        @click="loadMarketCatalog"
+      >
+        {{ t('settings.connectors.marketRetry') }}
+      </button>
+    </div>
+    <div v-else-if="marketLoading && !marketCatalog" class="text-xs text-muted">
+      {{ t('settings.connectors.marketLoading') }}
+    </div>
+
+    <div v-if="loading && !allConnectors.length" class="text-sm text-muted">
       {{ t('settings.connectors.loading') }}
     </div>
 
     <div
-      v-else-if="!connectors.length"
+      v-else-if="!allConnectors.length"
       class="rounded-2xl border border-border panel p-5 text-sm text-muted"
     >
       {{ t('settings.connectors.empty') }}
@@ -900,12 +1103,12 @@ function closeAuthModal() {
 
     <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
       <div
-        v-for="c in filteredConnectors"
+        v-for="c in displayedConnectors"
         :key="c.connectorId"
         :data-connector-card="c.connectorId"
         role="button"
         tabindex="0"
-        class="flex cursor-pointer flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors hover:bg-hover/40"
+        class="group flex cursor-pointer flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors hover:bg-hover/40"
         @click="openDetail(c)"
         @keydown.enter.prevent="openDetail(c)"
       >
@@ -914,49 +1117,62 @@ function closeAuthModal() {
             <PanelGlyph
               :name="c.name"
               :seed="c.connectorId"
-              :src="connectorAvatarSrc(c.connectorId, c.avatar)"
+              :src="connectorAvatarFor(c)"
             />
             <div class="min-w-0">
               <div class="flex min-w-0 items-center gap-1.5">
-                <span class="h-[7px] w-[7px] shrink-0 rounded-full" :class="statusDotClass(c)" />
+                <span
+                  class="h-[7px] w-[7px] shrink-0 rounded-full"
+                  :class="statusDotClass(c)"
+                  :title="showCliStatus(c) ? cliStatusText(c) : undefined"
+                />
                 <p class="truncate text-[16px] font-semibold text-foreground">{{ c.name }}</p>
+                <span
+                  v-if="!isMarketOnly(c)"
+                  class="inline-flex h-5 shrink-0 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]"
+                >
+                  {{ connectorTypeLabel(c) }}
+                </span>
               </div>
-              <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">{{ c.description }}</p>
+              <p class="mt-1 line-clamp-2 min-h-[40px] text-[12.5px] leading-5 text-muted">{{ c.description }}</p>
             </div>
           </div>
-          <button
-            type="button"
-            class="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition-colors disabled:opacity-70"
-            :class="cardActionClass(c)"
-            :disabled="cardActionKey(c) === 'connected'"
-            @click.stop="onCardAction(c)"
-          >
-            <LoaderCircle
-              v-if="cardActionKey(c) === 'connecting'"
-              class="h-3 w-3 animate-spin"
-              aria-hidden="true"
-            />
-            {{ cardActionLabel(c) }}
-          </button>
+          <div class="relative grid shrink-0">
+            <span
+              v-if="isConnected(c) || hasCredential(c)"
+              class="pointer-events-none col-start-1 row-start-1 inline-flex h-7 items-center justify-center rounded-lg border px-3 text-[11.5px] font-semibold transition-opacity group-hover:opacity-0"
+              :class="isConnected(c)
+                ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
+                : 'border-[#FEDF89] bg-[#FFFAEB] text-[#B54708]'"
+            >
+              {{ isConnected(c) ? t('settings.connectors.statusConnected') : t('settings.connectors.statusDisabled') }}
+            </span>
+            <button
+              type="button"
+              class="col-start-1 row-start-1 inline-flex h-7 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-semibold transition disabled:opacity-70"
+              :class="[
+                cardActionClass(c),
+                cardActionKey(c) === 'connecting'
+                  ? ''
+                  : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:opacity-100'
+              ]"
+              @click.stop="onCardAction(c)"
+            >
+              <LoaderCircle
+                v-if="cardActionKey(c) === 'connecting'"
+                class="h-3 w-3 animate-spin"
+                aria-hidden="true"
+              />
+              {{ cardActionLabel(c) }}
+            </button>
+          </div>
         </div>
-
-        <div class="mt-4 flex flex-wrap items-center gap-2">
-          <span class="inline-flex h-5 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]">
-            {{ connectorTypeLabel(c) }}
-          </span>
-          <span v-if="c.skills.length || c.tools.length" class="text-[11.5px] text-muted">
-            {{ t('settings.connectors.capabilities', { skills: c.skills.length, tools: c.tools.length }) }}
-          </span>
-        </div>
-        <p v-if="isCli(c)" class="mt-2 text-[11px]" :class="cliStatusClass(c)">
-          {{ cliStatusText(c) }}
-        </p>
       </div>
 
       <button
         v-if="showAddCard"
         type="button"
-        class="flex min-h-[136px] flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border bg-card/60 px-4 py-5 text-center transition-colors hover:bg-hover/40 cursor-pointer"
+        class="flex min-h-[106px] flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border bg-card/60 px-4 py-2 text-center transition-colors hover:bg-hover/40 cursor-pointer"
         :title="t('settings.connectors.customConnector')"
         @click="openCustomModal"
       >
@@ -969,7 +1185,21 @@ function closeAuthModal() {
     </div>
 
     <div
-      v-if="connectors.length && !filteredConnectors.length && statusFilter === 'all' && q.trim()"
+      v-if="hasMoreConnectors"
+      ref="loadMoreSentinel"
+      class="flex justify-center"
+    >
+      <button
+        type="button"
+        class="rounded-xl border border-border bg-card px-4 py-2 text-[12px] text-muted transition-colors hover:bg-hover hover:text-foreground cursor-pointer"
+        @click="loadMoreConnectors"
+      >
+        {{ t('shell.loadMore') }}
+      </button>
+    </div>
+
+    <div
+      v-if="allConnectors.length && !filteredConnectors.length && statusFilter === 'all' && q.trim()"
       class="py-10 text-center text-sm text-muted"
     >
       {{ t('settings.connectors.noMatch') }}
@@ -994,11 +1224,14 @@ function closeAuthModal() {
               <PanelGlyph
                 :name="detailConnector.name"
                 :seed="detailConnector.connectorId"
-                :src="connectorAvatarSrc(detailConnector.connectorId, detailConnector.avatar)"
+                :src="connectorAvatarFor(detailConnector)"
               />
               <div class="min-w-0">
                 <h3 class="truncate text-[16px] font-semibold text-foreground">{{ detailConnector.name }}</h3>
-                <p class="mt-0.5 truncate font-mono text-[11px] text-muted">{{ detailConnector.connectorId }}</p>
+                <p
+                  v-if="!isMarketOnly(detailConnector)"
+                  class="mt-0.5 truncate font-mono text-[11px] text-muted"
+                >{{ detailConnector.connectorId }}</p>
               </div>
             </div>
             <button
@@ -1016,13 +1249,22 @@ function closeAuthModal() {
           </p>
 
           <div class="mt-4 flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span class="rounded-md bg-[#EEF5FF] px-1.5 py-0.5 font-semibold text-[#1677FF]">
+            <span
+              v-if="!isMarketOnly(detailConnector)"
+              class="rounded-md bg-[#EEF5FF] px-1.5 py-0.5 font-semibold text-[#1677FF]"
+            >
               {{ connectorTypeLabel(detailConnector) }}
             </span>
-            <span class="rounded-md bg-hover px-1.5 py-0.5 text-muted">
+            <span
+              v-if="!isMarketOnly(detailConnector)"
+              class="rounded-md bg-hover px-1.5 py-0.5 text-muted"
+            >
               {{ KIND_LABEL[detailConnector.kind] ?? detailConnector.kind }}
             </span>
-            <span class="rounded-md bg-hover px-1.5 py-0.5 text-muted">
+            <span
+              v-if="!isMarketOnly(detailConnector)"
+              class="rounded-md bg-hover px-1.5 py-0.5 text-muted"
+            >
               {{ AUTH_MODE_LABEL[detailConnector.authMode] ?? detailConnector.authMode }}
             </span>
             <span
@@ -1031,13 +1273,20 @@ function closeAuthModal() {
             >
               {{ detailStatusLabel(detailConnector) }}
             </span>
-            <span v-if="detailConnector.skills.length || detailConnector.tools.length" class="text-muted">
+            <span
+              v-if="!isMarketOnly(detailConnector) && (detailConnector.skills.length || detailConnector.tools.length)"
+              class="text-muted"
+            >
               {{ t('settings.connectors.capabilities', { skills: detailConnector.skills.length, tools: detailConnector.tools.length }) }}
             </span>
           </div>
 
           <template v-if="isCli(detailConnector)">
-            <p class="mt-3 text-[12px]" :class="cliStatusClass(detailConnector)">
+            <p
+              v-if="showCliStatus(detailConnector)"
+              class="mt-3 text-[12px]"
+              :class="cliStatusClass(detailConnector)"
+            >
               {{ cliStatusText(detailConnector) }}
             </p>
             <div
@@ -1064,6 +1313,7 @@ function closeAuthModal() {
 
           <div class="mt-5 flex flex-wrap items-center gap-2">
             <button
+              v-if="!hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"
               type="button"
               class="inline-flex h-9 items-center gap-1.5 rounded-lg border px-3.5 text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-50"
               :class="isConnected(detailConnector)
@@ -1078,6 +1328,15 @@ function closeAuthModal() {
                 aria-hidden="true"
               />
               {{ primaryActionLabel(detailConnector) }}
+            </button>
+            <button
+              v-if="hasCredential(detailConnector)"
+              type="button"
+              class="inline-flex h-9 items-center rounded-lg border border-danger/30 px-3.5 text-[13px] font-medium text-danger transition-colors hover:bg-danger/10 cursor-pointer disabled:opacity-50"
+              :disabled="!!busy[detailConnector.connectorId]"
+              @click="unbindConnectorById(detailConnector)"
+            >
+              {{ t('settings.connectors.unbind') }}
             </button>
           </div>
         </div>
@@ -1104,7 +1363,7 @@ function closeAuthModal() {
                 :name="authConnector.name"
                 :seed="authConnector.connectorId"
                 size="sm"
-                :src="connectorAvatarSrc(authConnector.connectorId, authConnector.avatar)"
+                :src="connectorAvatarFor(authConnector)"
               />
               <h3 class="truncate text-[14px] font-semibold text-foreground">
                 {{ t('settings.connectors.authTitle', { name: authConnector.name }) }}
@@ -1179,7 +1438,7 @@ function closeAuthModal() {
       </div>
     </Teleport>
 
-    <!-- 自定义连接器弹窗：本地包导入 + 连接器市场 -->
+    <!-- 自定义连接器弹窗：本地包导入（市场连接器已并入主列表） -->
     <Teleport to="body">
       <div
         v-if="customModalOpen"
@@ -1207,26 +1466,7 @@ function closeAuthModal() {
             </button>
           </div>
 
-          <div class="mt-4 flex gap-1 rounded-[10px] border border-border bg-hover/40 p-1">
-            <button
-              type="button"
-              class="flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer"
-              :class="customTab === 'local' ? 'bg-card text-foreground shadow-sm' : 'text-muted hover:text-foreground'"
-              @click="switchCustomTab('local')"
-            >
-              {{ t('settings.connectors.tabLocalPackage') }}
-            </button>
-            <button
-              type="button"
-              class="flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer"
-              :class="customTab === 'market' ? 'bg-card text-foreground shadow-sm' : 'text-muted hover:text-foreground'"
-              @click="switchCustomTab('market')"
-            >
-              {{ t('settings.connectors.tabMarket') }}
-            </button>
-          </div>
-
-          <div v-if="customTab === 'local'" class="mt-4 space-y-3">
+          <div class="mt-4 space-y-3">
             <p class="text-[12.5px] text-muted">
               {{ isDesktop ? t('settings.connectors.localHint') : t('settings.connectors.localHintWeb') }}
             </p>
@@ -1279,69 +1519,6 @@ function closeAuthModal() {
                 {{ localImporting ? t('settings.connectors.importing') : t('settings.connectors.importLocal') }}
               </button>
             </div>
-          </div>
-
-          <div v-else class="mt-4 space-y-3">
-            <div v-if="marketLoading" class="py-8 text-center text-sm text-muted">
-              {{ t('settings.connectors.marketLoading') }}
-            </div>
-            <template v-else>
-              <div
-                v-if="marketError"
-                class="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
-              >
-                {{ marketError }}
-              </div>
-
-              <div v-if="!marketCatalog" class="flex justify-center py-4">
-                <button
-                  type="button"
-                  class="inline-flex h-[36px] items-center justify-center rounded-[10px] border border-border bg-card px-4 text-[13px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors"
-                  @click="loadMarketCatalog"
-                >
-                  {{ t('settings.connectors.marketRetry') }}
-                </button>
-              </div>
-
-              <div v-else-if="!marketCatalog.connectors.length" class="py-8 text-center text-sm text-muted">
-                {{ t('settings.connectors.marketEmpty') }}
-              </div>
-
-              <div v-else class="space-y-2">
-                <div
-                  v-for="item in marketCatalog.connectors"
-                  :key="item.slug"
-                  class="flex items-start justify-between gap-3 rounded-xl border border-border bg-card p-3"
-                >
-                  <div class="min-w-0">
-                    <div class="flex min-w-0 items-center gap-2">
-                      <span class="truncate text-[13px] font-semibold text-foreground">{{ item.name }}</span>
-                      <span class="shrink-0 text-[11px] text-muted">v{{ item.version }}</span>
-                    </div>
-                    <p class="mt-1 text-[12px] leading-5 text-muted">{{ item.description }}</p>
-                    <p v-if="item.installed" class="mt-1 text-[11px] text-emerald-600">
-                      {{ t('settings.connectors.marketInstalledVersion', { version: item.installedVersion || item.version }) }}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    class="inline-flex h-[32px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[12px] font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
-                    :class="item.installed
-                      ? 'border-border bg-hover text-muted'
-                      : 'border-[#1677FF]/30 bg-[#EEF5FF] text-[#1677FF] hover:bg-[#E0EEFF]'"
-                    :disabled="item.installed || !!installingSlug"
-                    @click="submitMarketInstall(item)"
-                  >
-                    <LoaderCircle
-                      v-if="installingSlug === item.slug"
-                      class="h-3.5 w-3.5 animate-spin"
-                      aria-hidden="true"
-                    />
-                    {{ marketInstallLabel(item) }}
-                  </button>
-                </div>
-              </div>
-            </template>
           </div>
         </div>
       </div>

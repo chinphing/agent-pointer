@@ -110,6 +110,7 @@ async fn webhook_trigger_completes_assistant_reply_with_local_api_key() {
         .resolve_webhook_ingress_session("curltest", None)
         .unwrap();
     let req = TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(conv.clone()),

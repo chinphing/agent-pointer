@@ -11,7 +11,6 @@ import {
   createCronJob,
   updateCronJob,
   deleteCronJob,
-  listAgents,
   getWebhookConfig,
   setWebhookSourceToken,
   patchWebhookSource,
@@ -21,13 +20,20 @@ import {
 } from '../../../lib/api'
 import { isTauriRuntime } from '../../../lib/runtime'
 import { writeClipboardText } from '../../../lib/clipboardText'
-import { composerAgentLabel, composerAgentLabelById, resolveAgentUi } from '../../../lib/agentUi'
-import { sortComposerAgents } from '../../../lib/agentIcons'
+import { composerAgentLabelById } from '../../../lib/agentUi'
 import { describeCronJob, resolveCronViewSessionId } from '../../../lib/cronSchedule'
 import { resolveWebhookViewSessionId } from '../../../lib/webhookIngress'
 import { WEBHOOK_URL_TEMPLATE, generateWebhookToken, webhookIngressCurl, webhookIngressUrl } from '../../../lib/webhookIngress'
+import { normalizeSummonSelection } from '../../../lib/summonCatalog'
+import { useSummonCatalogs } from '../../../composables/useSummonCatalogs'
+import { useAgentsCatalog } from '../../../composables/useAgentUi'
+import {
+  attachmentsHaveBlockingUploads,
+  hydrateAttachments,
+  toMediaAttachments
+} from '../../../composables/useJobAttachments'
 import { DEFAULT_LEAD_AGENT_ID } from '../../../types/chat'
-import type { AgentDef } from '../../../types/chat'
+import type { ComposerAttachment } from '../../../types/chat'
 import type {
   CronJob,
   CreateCronJobInput,
@@ -38,10 +44,13 @@ import type {
   WebhookSessionMode
 } from '../../../types/automation'
 import CronSchedulePicker from './CronSchedulePicker.vue'
+import CronJobComposer from '../../automation/CronJobComposer.vue'
 
 const emit = defineEmits<{ (e: 'view-session'): void }>()
 
 const chat = useChatStore()
+// 专家/技能目录（任务摘要显示专家名、CronJobComposer 的召唤目录）。
+const { expertPlugins, orgExpertPlugins, ensureSummonCatalogLoaded } = useSummonCatalogs()
 
 const jobs = ref<CronJob[]>([])
 const loadingJobs = ref(false)
@@ -68,15 +77,9 @@ const copiedWebhookCurlSrc = ref<string | null>(null)
 const copiedWebhookTokenSrc = ref<string | null>(null)
 const revealingWebhookTokenSrc = ref<string | null>(null)
 
-// Agent list for the single "agent" picker (mirrors the composer: enabled
-// user-selectable workers, Chinese label, default 通用助手).
-const agents = ref<AgentDef[]>([])
-const agentOptions = computed(() => {
-  const list = agents.value.filter(
-    a => a.role === 'worker' && a.enabled && resolveAgentUi(a).userSelectable
-  )
-  return sortComposerAgents(list).map(a => ({ id: a.id, label: composerAgentLabel(a) }))
-})
+// Agent list used to resolve the lead-agent label in the job list summary.
+// Shared catalog (also loaded by useSummonCatalogs) — one listAgents call app-wide.
+const agents = useAgentsCatalog()
 
 // Create-form state. Origin binding defaults to the active chat conversation
 // when available; otherwise the job uses its dedicated isolated `cron:{id}`
@@ -94,7 +97,13 @@ const form = ref({
   pushIm: false,
   deliverChannels: [] as string[],
   /** '' = follow the agent default tier. */
-  performanceMode: ''
+  performanceMode: '',
+  /** Task-level expert plugin id ('' = none). */
+  expertId: '' as string | null,
+  /** Task-level skill ids. */
+  skillIds: [] as string[],
+  /** Task attachments (uploaded into `cronjob-${form.id}`). */
+  attachments: [] as ComposerAttachment[]
 })
 const creating = ref(false)
 const formError = ref<string | null>(null)
@@ -110,7 +119,10 @@ const editForm = ref({
   originConversationId: '',
   pushIm: false,
   deliverChannels: [] as string[],
-  performanceMode: ''
+  performanceMode: '',
+  expertId: '' as string | null,
+  skillIds: [] as string[],
+  attachments: [] as ComposerAttachment[]
 })
 const editError = ref<string | null>(null)
 const savingEdit = ref(false)
@@ -119,10 +131,15 @@ const savingPerformanceJobId = ref<string | null>(null)
 
 const isDesktop = isTauriRuntime()
 
+/** Internal automation conversations (incl. `cronjob-` attachment owners) are never origin chats. */
+function isInternalAutomationConversationId(id: string): boolean {
+  return id.startsWith('cron:') || id.startsWith('webhook:') || id.startsWith('cronjob-')
+}
+
 /** Active chat conversation that a new job can bind to as its origin. */
 const originChatId = computed(() => {
   const id = (chat.currentId ?? '').trim()
-  return id && !id.startsWith('cron:') && !id.startsWith('webhook:') ? id : ''
+  return id && !isInternalAutomationConversationId(id) ? id : ''
 })
 
 function conversationTitle(id: string | null | undefined): string {
@@ -160,7 +177,7 @@ const selectableOriginOptions = computed(() => {
   const seen = new Set<string>()
   const add = (id: string | null | undefined) => {
     const key = (id ?? '').trim()
-    if (!key || key.startsWith('cron:') || key.startsWith('webhook:') || seen.has(key)) return
+    if (!key || isInternalAutomationConversationId(key) || seen.has(key)) return
     seen.add(key)
     list.push({ id: key, title: conversationTitle(key), updatedAt: conversationUpdatedAt(key) })
   }
@@ -423,14 +440,6 @@ async function refreshWebhook() {
   }
 }
 
-async function loadAgentsList() {
-  try {
-    agents.value = await listAgents()
-  } catch (e) {
-    console.warn('[automation] loadAgents failed', e)
-  }
-}
-
 function openCreateForm() {
   const originId = originChatId.value
   form.value = {
@@ -444,7 +453,10 @@ function openCreateForm() {
     originConversationId: originId,
     pushIm: false,
     deliverChannels: [],
-    performanceMode: ''
+    performanceMode: '',
+    expertId: '',
+    skillIds: [],
+    attachments: []
   }
   formError.value = null
   showForm.value = true
@@ -456,6 +468,10 @@ async function submitCreate() {
   if (!form.value.label.trim()) { formError.value = t('settings.automation.nameRequired'); return }
   if (!form.value.cronExpr.trim()) { formError.value = t('settings.automation.cronRequired'); return }
   if (!form.value.promptText.trim()) { formError.value = t('settings.automation.promptRequired'); return }
+  if (attachmentsHaveBlockingUploads(form.value.attachments)) {
+    formError.value = t('settings.automation.attachmentsNotReady')
+    return
+  }
   if (form.value.pushIm && form.value.deliverChannels.length === 0) {
     formError.value = t('settings.automation.channelRequired')
     return
@@ -471,6 +487,10 @@ async function submitCreate() {
   formError.value = null
   try {
     const schedule = form.value.cronExpr.trim()
+    const summons = normalizeSummonSelection({
+      expertId: form.value.expertId,
+      skillIds: form.value.skillIds
+    })
     const input: CreateCronJobInput = {
       id: form.value.id,
       label: form.value.label.trim(),
@@ -481,9 +501,21 @@ async function submitCreate() {
       enabled: form.value.enabled,
       deliver: composeDeliver(!!originId, form.value.pushIm, form.value.deliverChannels),
       originConversationId: originId || null,
-      performanceMode: performanceModeValue(form.value.performanceMode) || null
+      performanceMode: performanceModeValue(form.value.performanceMode) || null,
+      expertId: summons.expertId || '',
+      skillIds: summons.skillIds,
+      attachments: toMediaAttachments(form.value.attachments)
     }
     await createCronJob(input)
+    // Drop local form state (and release preview blobs) — stored files are never deleted.
+    form.value = {
+      ...form.value,
+      label: '',
+      promptText: '',
+      expertId: '',
+      skillIds: [],
+      attachments: []
+    }
     showForm.value = false
     await refreshJobs()
   } catch (e) {
@@ -533,7 +565,10 @@ function openEditJob(job: CronJob) {
     originConversationId: job.originConversationId?.trim() ?? '',
     pushIm: channels.length > 0,
     deliverChannels: channels.length ? channels : defaultDeliverChannels(),
-    performanceMode: performanceModeValue(job.performanceMode)
+    performanceMode: performanceModeValue(job.performanceMode),
+    expertId: job.expertId?.trim() || '',
+    skillIds: [...(job.skillIds ?? [])],
+    attachments: hydrateAttachments(job.attachments ?? [])
   }
 }
 
@@ -558,6 +593,10 @@ async function submitEdit(job: CronJob) {
   const promptText = editForm.value.promptText.trim()
   if (!label) { editError.value = t('settings.automation.nameRequired'); return }
   if (!promptText) { editError.value = t('settings.automation.promptRequired'); return }
+  if (attachmentsHaveBlockingUploads(editForm.value.attachments)) {
+    editError.value = t('settings.automation.attachmentsNotReady')
+    return
+  }
   if (editForm.value.pushIm && editForm.value.deliverChannels.length === 0) {
     editError.value = t('settings.automation.channelRequired')
     return
@@ -577,13 +616,21 @@ async function submitEdit(job: CronJob) {
     editError.value = t('settings.automation.cronRequired')
     return
   }
+  const summons = normalizeSummonSelection({
+    expertId: editForm.value.expertId,
+    skillIds: editForm.value.skillIds
+  })
   const input: UpdateCronJobInput = {
     label,
     promptText,
     leadAgentId: editForm.value.agentId || DEFAULT_LEAD_AGENT_ID,
     deliver: composeDeliver(!!originId, editForm.value.pushIm, editForm.value.deliverChannels) ?? '',
     originConversationId: originId || '',
-    performanceMode: performanceModeValue(editForm.value.performanceMode)
+    performanceMode: performanceModeValue(editForm.value.performanceMode),
+    // Always sent so clearing expert / skills / attachments persists (`''` / `[]`).
+    expertId: summons.expertId || '',
+    skillIds: summons.skillIds,
+    attachments: toMediaAttachments(editForm.value.attachments)
   }
   if (!scheduleLocked && nextSchedule !== scheduleValue(job).trim()) {
     input.schedule = nextSchedule
@@ -624,8 +671,20 @@ function cronViewSessionId(job: CronJob): string | null {
   return resolveCronViewSessionId(job)
 }
 
+function cronExpertName(job: CronJob): string {
+  const id = (job.expertId ?? '').trim()
+  if (!id) return ''
+  const local = expertPlugins.value.find(p => p.pluginId === id)
+  if ((local?.name ?? '').trim()) return local!.name.trim()
+  const org = orgExpertPlugins.value.find(
+    p => ((p.pluginId ?? '').trim() || p.slug) === id
+  )
+  return (org?.name ?? '').trim()
+}
+
 function cronAgentLabel(job: CronJob): string {
-  return composerAgentLabelById(job.leadAgentId, agents.value)
+  // Prefer the task-level expert name; fall back to the lead agent label.
+  return cronExpertName(job) || composerAgentLabelById(job.leadAgentId, agents.value)
 }
 
 function cronJobTitle(job: CronJob): string {
@@ -835,7 +894,7 @@ onMounted(() => {
   document.addEventListener('click', closeOriginPicker)
   refreshJobs()
   refreshDeliveryTargets()
-  loadAgentsList()
+  ensureSummonCatalogLoaded()
   // Webhook 仅 web/server 端可用；桌面端无 HTTP 入口，跳过状态加载。
   if (!isDesktop) refreshWebhook()
 })
@@ -986,28 +1045,19 @@ onBeforeUnmount(() => {
             class="pl-11 pr-1 pb-1 space-y-3"
             data-testid="cron-job-editor"
           >
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <label class="block">
-                <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
-                <input v-model="editForm.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
-              </label>
-              <label class="block">
-                <span class="text-[11px] text-muted">{{ t('settings.automation.agent') }}</span>
-                <select v-model="editForm.agentId" class="input-base mt-1">
-                  <option v-for="a in agentOptions" :key="a.id" :value="a.id">{{ a.label }}</option>
-                </select>
-              </label>
-              <label class="block">
-                <span class="text-[11px] text-muted">{{ t('settings.automation.performanceMode') }}</span>
-                <select v-model="editForm.performanceMode" class="input-base mt-1" :title="PERFORMANCE_MODE_HINT">
-                  <option v-for="opt in PERFORMANCE_MODE_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-                </select>
-              </label>
-            </div>
             <label class="block">
-              <span class="text-[11px] text-muted">{{ t('settings.automation.prompt') }}</span>
-              <textarea v-model="editForm.promptText" rows="3" class="input-base mt-1 resize-y" :placeholder="t('settings.automation.promptPlaceholder')" />
+              <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
+              <input v-model="editForm.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
             </label>
+            <CronJobComposer
+              v-model:prompt-text="editForm.promptText"
+              v-model:agent-id="editForm.agentId"
+              v-model:expert-id="editForm.expertId"
+              v-model:skill-ids="editForm.skillIds"
+              v-model:attachments="editForm.attachments"
+              v-model:performance-mode="editForm.performanceMode"
+              :conversation-id="`cronjob-${job.id}`"
+            />
             <CronSchedulePicker v-if="!isCompletedOnce(job)" v-model="editForm.cronExpr" />
             <p v-else class="text-[11px] text-muted">
               {{ t('settings.automation.onceScheduleLocked') }}
@@ -1167,28 +1217,19 @@ onBeforeUnmount(() => {
 
       <!-- Create form -->
       <div v-if="showForm" class="mt-4 rounded-lg border border-accent/30 bg-accent/5 p-4 space-y-3">
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <label class="block">
-            <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
-            <input v-model="form.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
-          </label>
-          <label class="block">
-            <span class="text-[11px] text-muted">{{ t('settings.automation.agent') }}</span>
-            <select v-model="form.agentId" class="input-base mt-1">
-              <option v-for="a in agentOptions" :key="a.id" :value="a.id">{{ a.label }}</option>
-            </select>
-          </label>
-          <label class="block">
-            <span class="text-[11px] text-muted">{{ t('settings.automation.performanceMode') }}</span>
-            <select v-model="form.performanceMode" class="input-base mt-1" :title="PERFORMANCE_MODE_HINT">
-              <option v-for="opt in PERFORMANCE_MODE_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-            </select>
-          </label>
-        </div>
         <label class="block">
-          <span class="text-[11px] text-muted">{{ t('settings.automation.prompt') }}</span>
-          <textarea v-model="form.promptText" rows="3" class="input-base mt-1 resize-y" :placeholder="t('settings.automation.promptPlaceholder')" />
+          <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
+          <input v-model="form.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
         </label>
+        <CronJobComposer
+          v-model:prompt-text="form.promptText"
+          v-model:agent-id="form.agentId"
+          v-model:expert-id="form.expertId"
+          v-model:skill-ids="form.skillIds"
+          v-model:attachments="form.attachments"
+          v-model:performance-mode="form.performanceMode"
+          :conversation-id="`cronjob-${form.id}`"
+        />
         <CronSchedulePicker v-model="form.cronExpr" />
         <div class="space-y-2">
           <div class="flex items-center gap-2 text-[12px] min-w-0">

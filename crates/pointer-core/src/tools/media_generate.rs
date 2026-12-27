@@ -87,7 +87,7 @@ pub fn register_all(reg: &ToolRegistry) {
             IMAGE_DOC.trim(),
             stub_handler(),
         )
-        .with_final_reply(true)
+        // 非终结工具：返回 MEDIA 行后模型继续流程，在最终回复里带上 MEDIA 行交付。
         .with_subagent_inheritance(false),
     );
     reg.register(
@@ -120,5 +120,15 @@ mod tests {
         assert_eq!(req.prompt, "a cat");
         assert_eq!(req.size.as_deref(), Some("2K"));
         assert_eq!(req.n, 2);
+    }
+
+    /// `image_generate` 是普通工具（跑完继续流程，由最终回复带 MEDIA 行交付）；
+    /// `video_generate` 仍是 final-reply 工具。
+    #[test]
+    fn image_generate_is_not_final_reply_but_video_is() {
+        let reg = ToolRegistry::new();
+        register_all(&reg);
+        assert!(!reg.is_final_reply_tool("image_generate"));
+        assert!(reg.is_final_reply_tool("video_generate"));
     }
 }

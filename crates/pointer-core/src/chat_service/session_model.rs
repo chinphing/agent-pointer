@@ -105,7 +105,24 @@ fn provider_model_usable(settings: &ModelSettings, provider_id: &str, model: &st
     provider.models.iter().any(|m| m.trim() == model)
 }
 
-/// Prefer `preferred` when it is in the provider list; otherwise first listed model.
+/// 能当对话 LLM 用的模型：排除纯 ASR / 图片生成 / 视频生成模型。
+///
+/// 平台目录里同一服务商混放多类模型（例如 qwen 第一个是 `fun-asr`），
+/// 空模型兜底时不能直接取列表首项。
+fn model_is_chat_capable(provider: &crate::models::ProviderConfig, model: &str) -> bool {
+    let Some(cfg) = provider.model_configs.get(model.trim()) else {
+        return true;
+    };
+    if cfg.can_generate_image == Some(true) || cfg.can_generate_video == Some(true) {
+        return false;
+    }
+    if cfg.supports_audio == Some(true) && !cfg.supports_vision.unwrap_or(false) {
+        return false;
+    }
+    true
+}
+
+/// Prefer `preferred` when it is in the provider list; otherwise first listed chat model.
 fn resolve_fallback_model(settings: &ModelSettings, provider_id: &str, preferred: &str) -> String {
     let preferred = preferred.trim();
     if provider_model_in_list(settings, provider_id, preferred) {
@@ -119,7 +136,8 @@ fn resolve_fallback_model(settings: &ModelSettings, provider_id: &str, preferred
             p.models
                 .iter()
                 .map(|m| m.trim())
-                .find(|m| !m.is_empty())
+                .find(|m| !m.is_empty() && model_is_chat_capable(p, m))
+                .or_else(|| p.models.iter().map(|m| m.trim()).find(|m| !m.is_empty()))
                 .map(str::to_string)
         })
         .unwrap_or_else(|| preferred.to_string())
@@ -138,6 +156,29 @@ fn fallback_to_active_if_unusable(
     let resolved_model = settings.model.trim().to_string();
     if provider_model_usable(settings, &resolved_pid, &resolved_model) {
         return;
+    }
+    // 空模型（未显式选模型 / 用户设置里的“平台默认”）不是某个具体模型：
+    // 插件专家等没有专属默认的 agent 应落到通用默认模型，而不是服务商列表首项。
+    if prior_model.trim().is_empty() {
+        if let Some(pref) = settings.agent_default_models.get("general").cloned() {
+            if let Some(resolved) = crate::models::resolve_model_ref(
+                settings,
+                pref.model_id.as_deref(),
+                &pref.provider_id,
+                &pref.model,
+            ) {
+                if provider_model_usable(settings, &resolved.provider_id, &resolved.model) {
+                    log::warn!(
+                        "llm: empty session model; using general default provider={} model={} ({context})",
+                        resolved.provider_id.trim(),
+                        resolved.model.trim()
+                    );
+                    settings.active_provider_id = resolved.provider_id;
+                    settings.model = resolved.model;
+                    return;
+                }
+            }
+        }
     }
     let prior_pid = prior_provider_id.trim();
     if prior_pid.is_empty() || !provider_has_api_key(settings, prior_pid) {
@@ -295,7 +336,9 @@ pub(crate) fn sub_agent_provider_with_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AgentModelRef, ComputerTierLlmConfig, ProviderConfig};
+    use crate::models::{
+        AgentModelRef, ComputerTierLlmConfig, ModelRuntimeOverrides, ProviderConfig,
+    };
 
     fn sample_settings() -> ModelSettings {
         ModelSettings {
@@ -366,6 +409,64 @@ mod tests {
         let mut settings = sample_settings();
         assert!(!apply_agent_model_defaults(&mut settings, "unknown-agent"));
         assert_eq!(settings.active_provider_id, "qwen");
+        assert_eq!(settings.model, "qwen-plus");
+    }
+
+    #[test]
+    fn empty_session_model_uses_general_default_for_expert_agent() {
+        let mut settings = sample_settings();
+        settings.active_provider_id = "qwen".into();
+        settings.model = "".into();
+        settings.agent_default_models.insert(
+            "general".into(),
+            AgentModelRef {
+                provider_id: "openai".into(),
+                model: "gpt-4o".into(),
+                model_id: None,
+            },
+        );
+        apply_session_agent_model_defaults(
+            &mut settings,
+            Some("workbuddy.3d-modeling:3d-modeling"),
+            None,
+        );
+        assert_eq!(settings.active_provider_id, "openai");
+        assert_eq!(settings.model, "gpt-4o");
+    }
+
+    #[test]
+    fn empty_session_model_fallback_skips_audio_and_media_models() {
+        let mut settings = sample_settings();
+        settings.providers[0].models = vec![
+            "fun-asr".into(),
+            "qwen-image-3.0".into(),
+            "happywan-prime".into(),
+            "qwen-plus".into(),
+        ];
+        settings.providers[0].model_configs.insert(
+            "fun-asr".into(),
+            ModelRuntimeOverrides {
+                supports_audio: Some(true),
+                ..Default::default()
+            },
+        );
+        settings.providers[0].model_configs.insert(
+            "qwen-image-3.0".into(),
+            ModelRuntimeOverrides {
+                can_generate_image: Some(true),
+                ..Default::default()
+            },
+        );
+        settings.providers[0].model_configs.insert(
+            "happywan-prime".into(),
+            ModelRuntimeOverrides {
+                can_generate_video: Some(true),
+                ..Default::default()
+            },
+        );
+        settings.active_provider_id = "qwen".into();
+        settings.model = "".into();
+        apply_session_agent_model_defaults(&mut settings, Some("expert"), None);
         assert_eq!(settings.model, "qwen-plus");
     }
 

@@ -299,7 +299,7 @@ export interface RuntimeApi {
   setApiKey(key: string): Promise<void>
   clearApiKey(): Promise<void>
   testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }>
-  /** 会话级召唤状态（专家插件 + 技能选择，内存态）。 */
+  /** 会话级召唤状态（专家插件已落库，技能选择为内存态一次性引用）。 */
   getConversationSummons(conversationId: string): Promise<import('../types/chat').SessionSummons>
   /** 写入会话级召唤；空召唤等价清除。 */
   setConversationSummons(
@@ -310,6 +310,16 @@ export interface RuntimeApi {
   reloadSkillMeta(): Promise<SkillDef[]>
   /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
   listAvailableOrgSkills(): Promise<import('../types/chat').AvailableOrgSkill[]>
+  /** 按需查询若干平台技能键是否已落盘（下载轮询用；只读内存注册表，不重扫）。 */
+  getOrgSkillInstallStatus(
+    keys: string[]
+  ): Promise<import('../types/chat').OrgSkillInstallStatus[]>
+  /** 刷新企业技能 / 插件目录元数据缓存（只拉元数据，不下载包）。 */
+  refreshOrgCatalog(): Promise<void>
+  /** 设置页技能详情正文：读 `SKILL.md`（未安装且无缓存时返回空正文）。 */
+  getSkillDetailContent(key: string): Promise<import('../types/chat').SkillDetailContent>
+  /** 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地缓存，不联网）。 */
+  getOrgRecommendations(): Promise<import('../types/chat').OrgRecommendations>
   /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
   getEffectiveSkillIds(agentId: string): Promise<import('../types/chat').EffectiveSkillIds>
   importSkillZip(file: File): Promise<SkillImportResult>
@@ -319,6 +329,8 @@ export interface RuntimeApi {
   listPlugins(): Promise<import('../types/plugin').PluginView[]>
   /** 企业下发的插件目录（含未安装的）。 */
   listOrgPlugins(): Promise<import('../types/plugin').OrgPluginView[]>
+  /** 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不安装）。 */
+  previewOrgPlugin(slug: string): Promise<import('../types/plugin').OrgPluginPreview>
   /** 按需安装一个企业插件（`optional` 的走这里）。 */
   installOrgPlugin(slug: string): Promise<void>
   enablePlugin(pluginId: string): Promise<import('../types/plugin').PluginView>
@@ -335,10 +347,13 @@ export interface RuntimeApi {
   reloadMcpServers(): Promise<import('../types/mcp').GlobalMcpView>
   restartMcpServer(): Promise<import('../types/mcp').GlobalMcpView>
   listConnectors(): Promise<import('../types/connector').ConnectorView[]>
+  /** 单个连接器详情（技能名 / 工具名按需读取）。 */
+  getConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
   /** 重新扫描连接器包目录，返回扫描到的数量。 */
   rescanConnectors(): Promise<number>
   enableConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
   disableConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
+  unbindConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
   authorizeConnector(connectorId: string): Promise<import('../types/connector').ConnectorAuthorizeStart>
   connectorCliStatus(connectorId: string): Promise<import('../types/connector').ConnectorCliStatusView>
   connectorCliInstall(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
@@ -348,6 +363,12 @@ export interface RuntimeApi {
   connectorCliLogout(connectorId: string): Promise<import('../types/connector').ConnectorCliCommandResult>
   listConnectorMarket(): Promise<import('../types/connector').ConnectorMarketCatalog>
   installConnectorFromMarket(slug: string): Promise<import('../types/connector').ConnectorView>
+  /** 市场头像：桌面端返回本地缓存路径（无头像返回 null）；Web 端返回本地头像路由。 */
+  connectorMarketAvatarPath(slug: string): Promise<string | null>
+  /** 企业技能（未安装项）头像：口径同 connectorMarketAvatarPath。 */
+  skillOrgAvatarPath(slug: string): Promise<string | null>
+  /** 企业插件（未安装项）头像：口径同 connectorMarketAvatarPath。 */
+  orgPluginAvatarPath(slug: string): Promise<string | null>
   importConnectorLocal(path: string): Promise<import('../types/connector').ConnectorView>
   listTools(): Promise<ToolDef[]>
   listAgents(): Promise<AgentDef[]>
@@ -497,6 +518,10 @@ export const setConversationSummons = api.setConversationSummons
 export const listSkills = api.listSkills
 export const reloadSkillMeta = api.reloadSkillMeta
 export const listAvailableOrgSkills = api.listAvailableOrgSkills
+export const getOrgSkillInstallStatus = api.getOrgSkillInstallStatus
+export const refreshOrgCatalog = api.refreshOrgCatalog
+export const getSkillDetailContent = api.getSkillDetailContent
+export const getOrgRecommendations = api.getOrgRecommendations
 export const getEffectiveSkillIds = api.getEffectiveSkillIds
 export const importSkillZip = api.importSkillZip
 export const probeExternalSkills = api.probeExternalSkills
@@ -504,6 +529,7 @@ export const importExternalSkills = api.importExternalSkills
 export const dismissExternalSkillsPrompt = api.dismissExternalSkillsPrompt
 export const listPlugins = api.listPlugins
 export const listOrgPlugins = api.listOrgPlugins
+export const previewOrgPlugin = api.previewOrgPlugin
 export const installOrgPlugin = api.installOrgPlugin
 export const enablePlugin = api.enablePlugin
 export const disablePlugin = api.disablePlugin
@@ -518,9 +544,11 @@ export const saveMcpServers = api.saveMcpServers
 export const reloadMcpServers = api.reloadMcpServers
 export const restartMcpServer = api.restartMcpServer
 export const listConnectors = api.listConnectors
+export const getConnector = api.getConnector
 export const rescanConnectors = api.rescanConnectors
 export const enableConnector = api.enableConnector
 export const disableConnector = api.disableConnector
+export const unbindConnector = api.unbindConnector
 export const authorizeConnector = api.authorizeConnector
 export const connectorCliStatus = api.connectorCliStatus
 export const connectorCliInstall = api.connectorCliInstall
@@ -530,6 +558,9 @@ export const connectorCliInstallCancel = api.connectorCliInstallCancel
 export const connectorCliLogout = api.connectorCliLogout
 export const listConnectorMarket = api.listConnectorMarket
 export const installConnectorFromMarket = api.installConnectorFromMarket
+export const connectorMarketAvatarPath = api.connectorMarketAvatarPath
+export const skillOrgAvatarPath = api.skillOrgAvatarPath
+export const orgPluginAvatarPath = api.orgPluginAvatarPath
 export const importConnectorLocal = api.importConnectorLocal
 export const listTools = api.listTools
 export const listAgents = api.listAgents

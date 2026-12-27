@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import {
   getEffectiveSkillIds,
+  getOrgSkillInstallStatus,
   importSkillZip,
   listAvailableOrgSkills,
   listSkills,
@@ -10,6 +11,7 @@ import {
 import type {
   AvailableOrgSkill,
   EffectiveSkillIds,
+  OrgSkillInstallStatus,
   SkillDef,
   SkillImportResult
 } from '../types/chat'
@@ -17,10 +19,44 @@ import { GENERAL_AGENT_ID } from '../lib/agentUi'
 import { useSettingsStore } from './settings'
 import { agentsCache } from '../composables/useAgentUi'
 
+/** 平台技能在设置/注册表里的键：只有稳定 slug（= 后端 `SkillDef.id`）。 */
+export function availableAliases(item: AvailableOrgSkill): string[] {
+  const out = new Set<string>()
+  for (const value of [item.id, item.slug]) {
+    const key = (value ?? '').trim()
+    if (key) out.add(key)
+  }
+  return [...out]
+}
+
+/** 本地技能 `source` 的目录名（包的稳定目录名，通常等于 slug）。 */
+function sourceDirName(source: string | undefined): string {
+  return (source ?? '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .pop() ?? ''
+}
+
+/**
+ * 本地已安装技能是否就是这条「可启用」平台技能：
+ * slug 与本地 id 相等（`SkillDef.id` 就是 slug），兼容包目录名。
+ */
+export function skillMatchesAvailable(skill: SkillDef, item: AvailableOrgSkill): boolean {
+  const aliases = new Set(availableAliases(item))
+  if (aliases.has(skill.id)) return true
+  const dir = sourceDirName(skill.source)
+  return !!dir && aliases.has(dir)
+}
+
 export const useSkillsStore = defineStore('skills', () => {
   const skills = ref<SkillDef[]>([])
   /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
   const available = ref<AvailableOrgSkill[]>([])
+
+  function findLocalSkillFor(item: AvailableOrgSkill): SkillDef | undefined {
+    return skills.value.find(skill => skillMatchesAvailable(skill, item))
+  }
   /** 正在等待后端下载完成的技能键（id → true），UI 用它显示 loading。 */
   const downloading = ref<Record<string, boolean>>({})
   const loaded = ref(false)
@@ -134,16 +170,30 @@ export const useSkillsStore = defineStore('skills', () => {
 
   // ── lifecycle ──
 
+  /**
+   * 同时刷新「本地技能」与「可启用平台技能」。
+   *
+   * 两个请求并行发出，等**两者都结束**（成功或失败）后再一起赋值，中间不 await：
+   * Vue 在同一次渲染里看到新的 skills + 新的 available。否则先写 skills、再等
+   * available 的那一帧会同时渲染「已安装卡片 + 可启用卡片」两张同名卡片，随后
+   * 可启用卡片消失、网格重排 → 可见跳变。失败时保留旧值（至少是上一次的正确结果）。
+   */
   async function load(options?: { rescan?: boolean }) {
-    try {
-      skills.value = options?.rescan ? await reloadSkillMeta() : await listSkills()
-    } catch (e) {
-      console.error('skills.load failed', e)
-      skills.value = []
-    } finally {
-      loaded.value = true
+    const [skillsResult, availableResult] = await Promise.allSettled([
+      options?.rescan ? reloadSkillMeta() : listSkills(),
+      listAvailableOrgSkills()
+    ] as const)
+    if (skillsResult.status === 'fulfilled') {
+      skills.value = skillsResult.value
+    } else {
+      console.error('skills.load failed', skillsResult.reason)
     }
-    await loadAvailable()
+    if (availableResult.status === 'fulfilled') {
+      available.value = availableResult.value
+    } else {
+      console.error('skills.loadAvailable failed', availableResult.reason)
+    }
+    loaded.value = true
   }
 
   /** 读「可启用」清单：目录里有、本地还没下载的平台技能。 */
@@ -158,9 +208,18 @@ export const useSkillsStore = defineStore('skills', () => {
 
   // ── 可启用（按需下载）──
 
-  /** 后端下载是异步的：轮询到它离开「可启用」清单（或超时）为止。 */
+  /** 每 1.5s 批量问后端「这些键落盘了吗」，最多 10 次；多个下载共用一个定时器。 */
   const DOWNLOAD_POLL_MS = 1500
   const DOWNLOAD_POLL_ATTEMPTS = 10
+
+  /** 每个下载键已轮询的次数。 */
+  const pollAttempts = new Map<string, number>()
+  /** 等待某个键下载结束的 resolve（`waitForDownload` 的调用方）。 */
+  const downloadWaiters = new Map<string, Array<(ok: boolean) => void>>()
+  /** 启用过某个键的 agent：下载完成后重拉它们的 effective（canonical id 才对齐）。 */
+  const downloadAgents = new Map<string, Set<string>>()
+  /** 共享轮询定时器。 */
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
 
   function markDownloading(key: string, on: boolean) {
     const next = { ...downloading.value }
@@ -181,16 +240,124 @@ export const useSkillsStore = defineStore('skills', () => {
 
   /** 该用户当前是否已启用（本地勾选状态 + 后端标记）。 */
   function availableEnabled(agentId: string, item: AvailableOrgSkill): boolean {
-    return item.enabled || enabledIdsForAgent(agentId).includes(item.id)
+    if (item.enabled) return true
+    const aliases = availableAliases(item)
+    return enabledIdsForAgent(agentId).some(id => aliases.includes(id))
   }
 
-  async function waitForDownload(key: string) {
-    for (let attempt = 0; attempt < DOWNLOAD_POLL_ATTEMPTS; attempt += 1) {
-      await new Promise(resolve => setTimeout(resolve, DOWNLOAD_POLL_MS))
-      await load()
-      if (!available.value.some(item => item.id === key)) break
-    }
+  function recordDownloadAgent(key: string, agentId: string) {
+    const agents = downloadAgents.get(key) ?? new Set<string>()
+    agents.add(agentId)
+    downloadAgents.set(key, agents)
+  }
+
+  function resolveWaiters(key: string, ok: boolean) {
+    const waiters = downloadWaiters.get(key)
+    if (!waiters) return
+    downloadWaiters.delete(key)
+    for (const resolve of waiters) resolve(ok)
+  }
+
+  /** 结束一个键的等待：清 downloading / 计次，重拉启用过它的 agent effective，再唤醒等待者。 */
+  function finishDownload(key: string, ok: boolean) {
     markDownloading(key, false)
+    pollAttempts.delete(key)
+    const agents = downloadAgents.get(key)
+    downloadAgents.delete(key)
+    if (ok && agents) {
+      for (const agentId of agents) void loadEffectiveIds(agentId)
+    }
+    resolveWaiters(key, ok)
+  }
+
+  /** 取消一个键的等待（如用户取消勾选）：按未完成唤醒等待者。 */
+  function cancelDownload(key: string) {
+    if (!downloading.value[key] && !downloadWaiters.has(key)) return
+    markDownloading(key, false)
+    pollAttempts.delete(key)
+    downloadAgents.delete(key)
+    resolveWaiters(key, false)
+  }
+
+  function schedulePoll() {
+    if (pollTimer !== null) return
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      void pollDownloads()
+    }, DOWNLOAD_POLL_MS)
+  }
+
+  /** 把落盘的 skill 合并进本地列表：同 id 或同一条可启用项对应的旧条目替换，否则追加。 */
+  function mergeDownloadedSkill(current: SkillDef[], key: string, skill: SkillDef): SkillDef[] {
+    const item = available.value.find(entry => entry.id === key)
+    const index = current.findIndex(
+      entry =>
+        entry.id === skill.id ||
+        (item
+          ? skillMatchesAvailable(entry, item)
+          : entry.id === key || sourceDirName(entry.source) === key)
+    )
+    if (index < 0) return [...current, skill]
+    return current.map((entry, i) => (i === index ? skill : entry))
+  }
+
+  /** 一轮批量轮询：只问当前 downloading 的键；本轮所有变更最后一次性赋值。 */
+  async function pollDownloads() {
+    const keys = Object.keys(downloading.value).filter(key => !!downloading.value[key])
+    if (keys.length === 0) return
+
+    let statuses: OrgSkillInstallStatus[] = []
+    try {
+      statuses = await getOrgSkillInstallStatus(keys)
+    } catch (e) {
+      // 请求异常也计次，不抛到 UI。
+      console.error('[skills] download poll failed', e)
+    }
+    const byKey = new Map(statuses.map(status => [status.key, status]))
+
+    let nextSkills: SkillDef[] | null = null
+    const removedKeys = new Set<string>()
+    const finished: Array<{ key: string; ok: boolean }> = []
+    for (const key of keys) {
+      const status = byKey.get(key)
+      if (status?.installed && status.skill) {
+        nextSkills = mergeDownloadedSkill(nextSkills ?? skills.value, key, status.skill)
+        removedKeys.add(key)
+        finished.push({ key, ok: true })
+        continue
+      }
+      const attempts = (pollAttempts.get(key) ?? 0) + 1
+      if (attempts >= DOWNLOAD_POLL_ATTEMPTS) {
+        // 超时：保留 available 条目，只收掉 loading（与旧行为一致）。
+        finished.push({ key, ok: false })
+      } else {
+        pollAttempts.set(key, attempts)
+      }
+    }
+
+    if (nextSkills) skills.value = nextSkills
+    if (removedKeys.size > 0) {
+      available.value = available.value.filter(item => !removedKeys.has(item.id))
+    }
+    for (const { key, ok } of finished) finishDownload(key, ok)
+
+    if (Object.values(downloading.value).some(Boolean)) schedulePoll()
+  }
+
+  async function waitForDownload(key: string): Promise<boolean> {
+    if (!downloading.value[key]) {
+      // 已不在「可启用」清单（且不在下载）→ 已经落盘（或本来就不需要等）。
+      if (!available.value.some(item => item.id === key)) return true
+      // 在清单里但没标 downloading：补标后一起等。
+      markDownloading(key, true)
+    }
+    const done = new Promise<boolean>(resolve => {
+      const waiters = downloadWaiters.get(key) ?? []
+      waiters.push(resolve)
+      downloadWaiters.set(key, waiters)
+    })
+    schedulePoll()
+    return await done
   }
 
   /**
@@ -209,7 +376,8 @@ export const useSkillsStore = defineStore('skills', () => {
   ) {
     if (on) {
       const ids = enabledIdsForAgent(agentId)
-      if (ids.includes(item.id)) {
+      const aliases = availableAliases(item)
+      if (aliases.some(id => ids.includes(id))) {
         setLocalAvailableEnabled(item.id, true)
         return
       }
@@ -222,18 +390,53 @@ export const useSkillsStore = defineStore('skills', () => {
         markDownloading(item.id, false)
         throw e
       }
+      recordDownloadAgent(item.id, agentId)
       void waitForDownload(item.id)
       return
     }
 
     setLocalAvailableEnabled(item.id, false)
-    markDownloading(item.id, false)
+    cancelDownload(item.id)
     try {
-      await disableAvailableForAllAgents(item.id)
+      await disableAvailableForAllAgents(item)
     } catch (e) {
       setLocalAvailableEnabled(item.id, true)
       throw e
     }
+  }
+
+  /**
+   * 启用并等待下载落盘，供输入框加号菜单「选中未启用平台技能」使用。
+   * 返回本地 SkillDef.id；超时未落盘返回 null。
+   */
+  async function enableAvailableAndWait(
+    agentId: string,
+    item: AvailableOrgSkill
+  ): Promise<string | null> {
+    const existing = findLocalSkillFor(item)
+    if (existing) return existing.id
+    if (!available.value.some(entry => entry.id === item.id)) {
+      await load()
+      const loaded = findLocalSkillFor(item)
+      if (loaded) return loaded.id
+    }
+    const ids = enabledIdsForAgent(agentId)
+    const aliases = availableAliases(item)
+    markDownloading(item.id, true)
+    setLocalAvailableEnabled(item.id, true)
+    if (!aliases.some(id => ids.includes(id))) {
+      try {
+        await setAgentEnabledIds(agentId, [...ids, item.id])
+      } catch (e) {
+        setLocalAvailableEnabled(item.id, false)
+        markDownloading(item.id, false)
+        throw e
+      }
+    }
+    recordDownloadAgent(item.id, agentId)
+    const done = await waitForDownload(item.id)
+    if (!done) return null
+    return findLocalSkillFor(item)?.id ?? null
   }
 
   /**
@@ -242,17 +445,25 @@ export const useSkillsStore = defineStore('skills', () => {
    * 后端 `enabled` 是各 agent 并集，只关当前 agent 删不掉包；所以对每个「当前启用
    * 了它」的 agent 写 `off`（企业 `default_on` 的也一并写，否则解析又给开回来）。
    */
-  async function disableAvailableForAllAgents(skillId: string) {
+  async function disableAvailableForAllAgents(item: AvailableOrgSkill) {
     const settings = useSettingsStore()
     const state = { ...(settings.userSettings.agentSkillState ?? {}) }
+    const aliases = new Set(availableAliases(item))
     const agentIds = new Set<string>([
       ...Object.keys(state),
       ...agentsCache.value.map(agent => agent.id)
     ])
     let changed = false
     for (const agentId of agentIds) {
-      if (!enabledIdsForAgent(agentId).includes(skillId)) continue
-      state[agentId] = { ...(state[agentId] ?? {}), [skillId]: 'off' }
+      const candidates = new Set<string>([
+        ...enabledIdsForAgent(agentId),
+        ...Object.keys(agentToggles(agentId) ?? {})
+      ])
+      const hits = [...candidates].filter(id => aliases.has(id))
+      if (hits.length === 0) continue
+      const toggles = { ...(state[agentId] ?? {}) }
+      for (const id of hits) toggles[id] = 'off'
+      state[agentId] = toggles
       changed = true
     }
     if (changed) {
@@ -300,6 +511,7 @@ export const useSkillsStore = defineStore('skills', () => {
     resetAgentOverride,
     availableEnabled,
     isDownloading,
-    setAvailableEnabled
+    setAvailableEnabled,
+    enableAvailableAndWait
   }
 })

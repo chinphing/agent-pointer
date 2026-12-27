@@ -2,6 +2,7 @@
 
 mod agent_recall;
 pub mod app_secrets;
+pub mod attachments;
 mod background_host_merge;
 mod cjk_fts;
 pub mod cron_jobs;
@@ -106,6 +107,10 @@ impl ConversationStore {
         // Detached: startup only pays one `store_meta` primary-key read. The
         // repair itself runs chunked in the background (no-op once flagged).
         store.spawn_message_count_backfill();
+        // Historical leftover streaming rows are repaired off the startup path.
+        // The stamp on `runs.error` is permanent, so scanning those conversations
+        // on every launch re-reads hundreds of MB of JSON in multi-GB stores.
+        store.spawn_historical_interrupted_message_repair();
         Ok(store)
     }
 
@@ -246,6 +251,43 @@ impl ConversationStore {
     ) -> Result<Vec<crate::models::MediaAttachment>> {
         let conn = self.db.conn.lock();
         persist::load_recent_user_attachments(&conn, conversation_id, min_count)
+    }
+
+    pub fn attachments_get(&self, id: &str) -> Result<Option<attachments::AttachmentRecord>> {
+        let conn = self.db.conn.lock();
+        attachments::get(&conn, id)
+    }
+
+    pub fn attachments_upsert(&self, record: &attachments::AttachmentRecord) -> Result<()> {
+        self.db.execute_write(|conn| attachments::upsert(conn, record))
+    }
+
+    pub fn attachments_list_by_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<attachments::AttachmentRecord>> {
+        let conn = self.db.conn.lock();
+        attachments::list_by_conversation(&conn, conversation_id)
+    }
+
+    pub fn attachments_list_by_owner_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<attachments::AttachmentRecord>> {
+        let conn = self.db.conn.lock();
+        attachments::list_by_owner_user(&conn, owner_user_id)
+    }
+
+    pub fn attachments_delete(&self, id: &str) -> Result<bool> {
+        self.db.execute_write(|conn| attachments::delete(conn, id))
+    }
+
+    pub fn attachments_delete_by_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<attachments::AttachmentRecord>> {
+        self.db
+            .execute_write(|conn| attachments::delete_by_conversation(conn, conversation_id))
     }
 
     /// Full DB row count plus lead LLM working-set messages (`included`, non-scoped).
@@ -1246,6 +1288,33 @@ impl ConversationStore {
         })
     }
 
+    /// 读会话级召唤的专家插件 id（空串 / 空白归一为 `None`）。
+    pub fn session_summons_expert_id(&self, conversation_id: &str) -> Result<Option<String>> {
+        let conn = self.db.conn.lock();
+        let expert_id: Option<String> = conn
+            .query_row(
+                "SELECT summon_expert_id FROM conversations WHERE id = ?1",
+                rusqlite::params![conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(expert_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()))
+    }
+
+    /// 写会话级召唤的专家插件 id（`None` → NULL = 未召唤专家）。
+    pub fn patch_session_summons_expert_id(
+        &self,
+        conversation_id: &str,
+        expert_id: Option<&str>,
+    ) -> Result<()> {
+        self.db.execute_write(|conn| {
+            write::patch_session_summons_in_conn(conn, conversation_id, expert_id)
+        })
+    }
+
     /// Set IM sidebar title when the row is new or still uses the default placeholder.
     pub fn load_im_session(&self, base_conv_id: &str) -> Result<im_session::ImSessionState> {
         self.db
@@ -1518,22 +1587,101 @@ impl ConversationStore {
     /// Cancel queued/running rows left over from a prior process (no live task),
     /// then finalize the assistant rows those dead runs left looking live
     /// (`streaming` / pending tool calls), so reloads stop reviving 「执行中」.
+    ///
+    /// Only conversations that still had a non-terminal run at the start of this
+    /// call are scanned. Historical `interrupted by server restart` stamps stay
+    /// on `runs` forever and must not pull every past conversation back into the
+    /// startup path.
     pub fn runs_reconcile_interrupted(&self) -> Result<u32> {
         self.db.execute_write(|conn| {
+            let conv_ids = runs::non_terminal_conversation_ids(conn)?;
             let n = runs::reconcile_interrupted(conn)?;
-            let conv_ids = persist::interrupted_conversation_ids(conn)?;
             let mut fixed = 0u32;
             for conv_id in &conv_ids {
                 fixed += persist::finalize_interrupted_messages_in_conn(conn, conv_id)?;
             }
-            if fixed > 0 {
-                log::info!(
-                    "conversation_store: finalized {fixed} interrupted message row(s) across {} conversation(s)",
-                    conv_ids.len()
-                );
-            }
+            log::info!(
+                "conversation_store: startup interrupted repair conversations={} finalized={fixed}",
+                conv_ids.len()
+            );
             Ok(n)
         })
+    }
+
+    /// One-shot repair of leftover `streaming` / pending rows in conversations
+    /// whose runs were interrupted by an earlier process restart.
+    ///
+    /// Idempotent via `store_meta`. Each conversation is its own write
+    /// transaction so a multi-GB store never holds the startup lock. Returns
+    /// how many message rows were rewritten (`0` when the flag is already set).
+    pub fn repair_historical_interrupted_messages_once(&self) -> Result<u32> {
+        {
+            let conn = self.db.conn.lock();
+            if persist::interrupted_message_repair_done_in_conn(&conn)? {
+                return Ok(0);
+            }
+        }
+        let conv_ids = {
+            let conn = self.db.conn.lock();
+            persist::interrupted_conversation_ids(&conn)?
+        };
+        let mut fixed = 0u32;
+        for conv_id in &conv_ids {
+            fixed += self.db.execute_write(|conn| {
+                persist::finalize_interrupted_messages_in_conn(conn, conv_id)
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.db
+            .execute_write(persist::mark_interrupted_message_repair_done_in_conn)?;
+        log::info!(
+            "conversation_store: historical interrupted message repair conversations={} finalized={fixed}",
+            conv_ids.len()
+        );
+        Ok(fixed)
+    }
+
+    /// Detached kick-off for [`Self::repair_historical_interrupted_messages_once`].
+    ///
+    /// Delayed so dispatcher startup reconcile and the first UI hydrate are not
+    /// competing with a historical JSON scan. No-op under `cfg(test)`.
+    pub fn spawn_historical_interrupted_message_repair(self: &Arc<Self>) {
+        if cfg!(test) {
+            return;
+        }
+        let done = {
+            let conn = self.db.conn.lock();
+            persist::interrupted_message_repair_done_in_conn(&conn)
+        };
+        match done {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!(
+                    "conversation_store: historical interrupted message repair flag read failed: {e:#}"
+                );
+                return;
+            }
+        }
+        let store = self.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("interrupted-msg-repair".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                match store.repair_historical_interrupted_messages_once() {
+                    Ok(n) => log::info!(
+                        "conversation_store: historical interrupted message repair finished finalized={n}"
+                    ),
+                    Err(e) => log::warn!(
+                        "conversation_store: historical interrupted message repair failed: {e:#}"
+                    ),
+                }
+            })
+        {
+            log::warn!(
+                "conversation_store: historical interrupted message repair thread spawn failed: {e}"
+            );
+        }
     }
 
     /// Finalize stale live-looking assistant rows for one conversation when no
@@ -1845,6 +1993,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
     cron_jobs::ensure_schema(conn)?;
     webhook_sources::ensure_schema(conn)?;
     app_secrets::ensure_schema(conn)?;
+    attachments::ensure_schema(conn)?;
     let version: Option<i32> = conn
         .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
             row.get(0)
@@ -1865,6 +2014,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     add_column_if_missing(conn, "conversations", "lead_agent_instance_id", "TEXT")?;
+    // 会话级召唤的专家插件 id（NULL = 未召唤专家）。只持久化专家选择；
+    // 技能引用（skill_ids）仍是一次性回合输入，不落库。
+    add_column_if_missing(conn, "conversations", "summon_expert_id", "TEXT")?;
     // v21 messages anchor flag — same always-run guard for DBs that somehow
     // reached the version without the column (schema_version was pre-written).
     add_column_if_missing(
@@ -1997,7 +2149,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
     {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT trim(session_user_id) FROM conversations
-             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'",
+             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'",
         )?;
         for uid in stmt.query_map([], |row| row.get::<_, String>(0))? {
             uids.insert(uid?);
@@ -2030,7 +2182,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
         {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT trim(workspace_root) FROM conversations
-                 WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'
+                 WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'
                    AND trim(session_user_id) = ?1
                    AND trim(workspace_root) != '' AND trim(workspace_root) != ?2",
             )?;
@@ -2051,7 +2203,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
 
         assigned_total += conn.execute(
             "UPDATE conversations SET project_id = ?1
-             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'
+             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'
                AND trim(session_user_id) = ?3
                AND (trim(workspace_root) = '' OR trim(workspace_root) = ?2)",
             params![default_id, default_root, uid],
@@ -2063,7 +2215,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
                  AND p.workspace_root = trim(conversations.workspace_root)
                LIMIT 1
              )
-             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'
+             WHERE id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'
                AND trim(session_user_id) = ?1
                AND trim(workspace_root) != '' AND trim(workspace_root) != ?2",
             params![uid, default_root],
@@ -2081,7 +2233,7 @@ fn reconcile_defaults_for_known_users(conn: &Connection) -> Result<()> {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT trim(session_user_id) FROM conversations
              WHERE trim(session_user_id) != ''
-               AND id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%'",
+               AND id NOT LIKE 'cron:%' AND id NOT LIKE 'webhook:%' AND id NOT LIKE 'im:%' AND id NOT LIKE 'cronjob-%'",
         )?;
         for uid in stmt.query_map([], |row| row.get::<_, String>(0))? {
             uids.insert(uid?);
@@ -2429,6 +2581,8 @@ fn migrate_schema_columns(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "conversations", "performance_mode", "TEXT")?;
     // v24: lead agent thread id. One id per conversation; not rotated on agent switch.
     add_column_if_missing(conn, "conversations", "lead_agent_instance_id", "TEXT")?;
+    // 会话级召唤的专家插件 id（NULL = 未召唤专家）；重启后由 AppState 懒加载恢复。
+    add_column_if_missing(conn, "conversations", "summon_expert_id", "TEXT")?;
     // v21: materialized turn-anchor flag on messages. Backfill only touches
     // user rows that should be flagged (idempotent + store_meta gated);
     // afterwards writes compute it at insert time.

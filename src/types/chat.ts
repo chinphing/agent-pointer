@@ -224,6 +224,8 @@ export interface AgentDef {
   source?: string
   /** 插件提供的 agent 归属插件 id（专家插件自带 agent，不进执行智能体选择器）。 */
   pluginId?: string | null
+  /** 专家 agent 继承的基础 agent id（general / coder / computer）；基础 agent 无此字段。 */
+  baseAgentId?: string
   resourceFiles: string[]
   ui?: AgentUiConfig
 }
@@ -237,6 +239,8 @@ export interface MessageUiBindings {
   bubbleText?: string
   /** Host-generated row kind (e.g. `idle_job_push`). */
   hostKind?: string
+  /** 用户发送时引用的技能 id（仅 UI 展示，不回灌模型上下文）。 */
+  skillIds?: string[]
 }
 
 export type ExcludedReason =
@@ -276,6 +280,7 @@ export interface OutboundQueueItem {
   id: string
   content: string
   attachments?: MediaAttachment[]
+  skillIds?: string[]
   createdAt: number
 }
 
@@ -1008,7 +1013,8 @@ export interface ModelSettings {
 }
 
 /**
- * 会话级召唤状态（内存态，按 conversationId 存）。
+ * 会话级召唤状态（按 conversationId 存）。
+ * expertId 落库持久化（重启后恢复）；skillIds 是一次性回合引用（内存态）。
  * 空召唤（expertId 为空且 skillIds 为空）等价清除。
  */
 export interface SessionSummons {
@@ -1019,6 +1025,8 @@ export interface SessionSummons {
 export interface SkillDef {
   id: string
   name: string
+  /** 面向用户的展示名（平台技能中文名）；缺省时回退到 name。 */
+  displayName?: string
   description: string
   tags: string[]
   /** Catalog responses omit body; instructions load via skill_read. */
@@ -1040,13 +1048,18 @@ export interface SkillDef {
   userInvocable?: boolean
   /** `disable-model-invocation`：为 true 时不进模型可见技能列表。 */
   disableModelInvocation?: boolean
+  /** 技能包内头像文件路径（`avatars/*` / `assets/avatar.png`）；没有头像时缺省。 */
+  avatar?: string | null
+  /** 技能分类（frontmatter `category` / `categories`，原文值；前端规范化后展示）。 */
+  categories?: string[]
 }
 
 /**
  * 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
  *
- * `id` 与 `SkillDef.id` 同口径：勾选后写进 `agentSkillState`，后端保存设置时
- * 触发按需下载。
+ * `id` 用目录稳定 slug（缺 slug 才退回显示名）：勾选后写进 `agentSkillState`，
+ * 后端保存设置时触发按需下载。包内 `SkillDef.id` 取 `SKILL.md` 的 name，可能
+ * 与 slug 不同，注册表会按 slug / 显示名 / 包内 name 别名归一。
  */
 export interface AvailableOrgSkill {
   id: string
@@ -1058,6 +1071,32 @@ export interface AvailableOrgSkill {
   sizeBytes: number
   /** 该用户当前是否已启用：`true` 但不在技能列表里 = 正在下载。 */
   enabled: boolean
+  /** 控制面头像地址（`/auth/partner/skills/<slug>/<version>/avatar`）；没有头像时为空串。 */
+  avatarUrl?: string
+  /** 平台技能分类（目录元数据；旧缓存可能没有）。 */
+  categories?: string[]
+}
+
+/**
+ * 某个平台技能键（slug / 显示名 / 包内 name）当前的落盘状态（下载轮询用）。
+ *
+ * 只读后端内存注册表得出，不触发全量重扫。
+ */
+export interface OrgSkillInstallStatus {
+  key: string
+  installed: boolean
+  /** 落盘后的技能定义；未落盘时缺省。 */
+  skill?: SkillDef
+}
+
+/**
+ * 管理端配置的推荐位（有序 slug 列表，读本地目录缓存，不联网）。
+ *
+ * 未配置 / 老控制面 → 两个列表都是空数组（客户端推荐区整段隐藏）。
+ */
+export interface OrgRecommendations {
+  skills: string[]
+  experts: string[]
 }
 
 export interface ExternalSkillSource {
@@ -1077,6 +1116,17 @@ export interface ExternalSkillsProbeResult {
 export interface SkillImportResult {
   imported: SkillDef[]
   skipped: string[]
+}
+
+/**
+ * 设置页技能详情正文（`SKILL.md`）。
+ *
+ * 已安装技能读注册表源目录；未安装但本地缓存里有企业包时读缓存。
+ * 两者都没有时 `body` 为空串、`path` 缺省（不报错）。
+ */
+export interface SkillDetailContent {
+  body: string
+  path?: string | null
 }
 
 
@@ -1258,6 +1308,14 @@ export type StreamEvent =
       messageId: string
       attachments: MediaAttachment[]
       content?: string
+    }
+  /** 用户消息正文更新（本轮注入 `<skill>` 块 / 写入气泡展示原文）。 */
+  | {
+      kind: 'user_message_content_updated'
+      conversationId: string
+      messageId: string
+      content: string
+      uiBindings?: MessageUiBindings
     }
   /** App-injected assistant line (e.g. desktop capture status); shown in thread, not from model. */
   | { kind: 'injected_assistant_message'; conversationId: string; messageId: string; content: string }

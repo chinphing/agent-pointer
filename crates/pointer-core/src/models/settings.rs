@@ -4747,8 +4747,24 @@ fn tier_cfg_from_json(
 pub struct SkillDef {
     pub id: String,
     pub name: String,
+    /// 面向用户的展示名（`SKILL.md` 的 `display_name` 或平台目录中文名）。
+    /// 缺省时 UI 回退到 `name`。
+    #[serde(
+        default,
+        rename = "displayName",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub display_name: String,
     pub description: String,
     pub tags: Vec<String>,
+    /// 技能分类（`SKILL.md` 的 `category` / `categories`，或控制面目录下发）。
+    /// 值保持原文（如 `productivity`、`工具>信息查询`），规范化交给前端。
+    #[serde(
+        default,
+        rename = "categories",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub categories: Vec<String>,
     #[serde(
         default,
         rename = "systemPrompt",
@@ -4802,6 +4818,10 @@ pub struct SkillDef {
         skip_serializing_if = "Option::is_none"
     )]
     pub primary_env: Option<String>,
+    /// 技能包内头像的本地绝对路径（`avatars/*` 图片或 `assets/avatar.png`）。
+    /// 没有头像文件时缺省；UI 在桌面端直接转 asset URL，Web 走 `/api/skills/:id/avatar`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 fn default_skill_user_invocable() -> bool {
@@ -4813,8 +4833,10 @@ impl Default for SkillDef {
         Self {
             id: String::new(),
             name: String::new(),
+            display_name: String::new(),
             description: String::new(),
             tags: Vec::new(),
+            categories: Vec::new(),
             system_prompt: String::new(),
             tool_names: Vec::new(),
             scenario: String::new(),
@@ -4829,6 +4851,7 @@ impl Default for SkillDef {
             user_invocable: true,
             requires_env: Vec::new(),
             primary_env: None,
+            avatar: None,
         }
     }
 }
@@ -4845,6 +4868,16 @@ fn default_skill_mutable() -> bool {
 pub struct SkillImportResult {
     pub imported: Vec<SkillDef>,
     pub skipped: Vec<String>,
+}
+
+/// 技能详情正文（设置页详情弹窗用）：`SKILL.md` 正文 + 清单路径。
+///
+/// 已安装技能走注册表读源目录；未安装但本地缓存里有企业包时读缓存。
+/// 两者都没有时 `body` 为空串、`path` 为 `None`（不报错，UI 显示空态）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillDetailContent {
+    pub body: String,
+    pub path: Option<String>,
 }
 
 /// Tool identity exposed to the UI / API. Human-readable docs and argument shapes live in markdown

@@ -98,7 +98,7 @@ pub struct AppTokenBody {
     pub redirect_uri: Option<String>,
 }
 
-fn require_configured(state: &Shared) -> ApiResult<()> {
+pub(crate) fn require_configured(state: &Shared) -> ApiResult<()> {
     if state.config.oauth_secret.is_none() {
         return Err(ApiError::ServiceUnavailable(
             "控制面尚未配置 OAuth 客户端（POINTER_ADMIN_OAUTH_SECRET）".to_string(),
@@ -164,7 +164,7 @@ fn user_json(user: &User, quota: (u64, u64, bool), snake: bool) -> Value {
     }
 }
 
-async fn build_token_payload(
+pub(crate) async fn build_token_payload(
     state: &Shared,
     user: &User,
     access_token: &str,

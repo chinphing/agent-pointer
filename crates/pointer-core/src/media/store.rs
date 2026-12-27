@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::env::session_env::{user_env, EnvUse};
+use crate::conversation_store::attachments::SOURCE_UPLOAD;
 use crate::env::Environment;
 use crate::host::app_data;
 use crate::models::ChatMediaPreview;
@@ -13,8 +13,11 @@ use crate::user_storage::session_user_id_for_conversation;
 
 use super::access::{assert_app_media_preview_allowed, path_has_traversal};
 use super::filename::safe_attachment_basename;
+use super::manager::AttachmentManager;
+use super::scope::MediaScope;
 use super::layout::{
-    parse_storage_rel, resolve_v2_host_path, verify_storage_rel_access, LAYOUT_VERSION_PREFIX,
+    bucketed_attachment_id_from_user_rel, parse_storage_rel, resolve_v2_host_path,
+    verify_storage_rel_access, LAYOUT_VERSION_PREFIX,
 };
 use super::path_hint::MEDIA_URI_SCHEME;
 use super::resolve::resolve_local_media_path;
@@ -68,20 +71,11 @@ pub fn short_attachment_id_from_sandbox_rel(raw: &str) -> Option<String> {
     }
 }
 
-fn attachment_write_env(conversation_id: &str) -> Result<Arc<dyn Environment>> {
-    let uid = session_user_id_for_conversation(conversation_id)?;
-    if uid.trim().is_empty() {
-        // 匿名会话没有 user id，用户树由会话 id 定位（`users/anon/{conversation}`）。
-        return crate::env::session_env::user_host_view_env_for("", conversation_id);
-    }
-    user_env(&uid, EnvUse::Volume)
-}
-
 /// 宿主口径的 IO：`{app_data}` 下的旧媒体库、沙箱产物目录、文件选择器给出的路径
 /// 都在宿主上——会话环境只挂该用户的 `home` / `data`，答不了这些位置。
 ///
 /// 用户卷的读路径**不走这里**：那些走 [`user_volume_env`]（卷根由环境给）。
-fn host_io() -> Arc<dyn Environment> {
+pub(crate) fn host_io() -> Arc<dyn Environment> {
     crate::env::process_io()
 }
 
@@ -105,11 +99,13 @@ fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environme
     Ok(Arc::new(crate::env::LocalEnv::for_user(home, data, workspace)))
 }
 
-/// 附件目录（**环境坐标**）与 `data:` 相对前缀。
+/// 旧布局的会话附件目录 `data:attachments/{conv}/`（**环境坐标**）与 `data:` 相对前缀。
 ///
+/// 新附件走 [`crate::media::manager::AttachmentManager::create_bytes`] 的 id 分桶布局
+/// `data:attachments/{id[..4]}/{id}_{name}`；这里只服务旧布局的只读兼容（查找 + 懒回填）。
 /// 目录由 `env.data_root()` 拼：local 档位就是宿主上的用户数据卷，容器档位是容器里的
 /// `~/.pointer`——两者是同一份卷（`~/.pointer` 的挂载源），所以写进去的文件容器里也看得到。
-fn attachment_dir_in_env(
+pub(crate) fn attachment_dir_in_env(
     env: &dyn Environment,
     conversation_id: &str,
 ) -> Result<(PathBuf, String)> {
@@ -203,7 +199,7 @@ pub fn register_sandbox_output_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn next_short_attachment_id() -> u64 {
+pub(crate) fn next_short_attachment_id() -> u64 {
     let raw = Uuid::new_v4().simple().to_string();
     u64::from_str_radix(&raw[..SHORT_ATTACHMENT_ID_LEN], 16).unwrap_or(0)
 }
@@ -237,11 +233,17 @@ fn reserve_attachment_file_in(
     anyhow::bail!("unable to allocate a unique 12-character attachment ID")
 }
 
-/// 用户卷相对段里自带的会话 id（`attachments/{conv}/…`、`media/chat/{conv}/…` 等）。
+/// 用户卷相对段里自带的会话 id（旧布局 `attachments/{conv}/…`、`media/chat/{conv}/…` 等）。
 ///
-/// 没有会话段（`memories/…`）返回空串。宿主解析与入口层的归属校验共用这一处判定，
-/// 避免两边对「会话段在哪」有不同理解。
+/// 没有会话段（`memories/…`）返回空串。新附件布局 `attachments/{id[..4]}/{id}_{name}`
+/// 的第二段是 id 前缀而不是会话 id，也返回空串（归属由 `attachments` 表给出）。
+/// 宿主解析与入口层的归属校验共用这一处判定，避免两边对「会话段在哪」有不同理解。
 pub fn conversation_segment_from_user_rel(rel: &crate::user_data_paths::UserRelPath) -> String {
+    // New id-bucketed attachment layout (`attachments/{id[..4]}/{id}_{name}`):
+    // the second segment is an id prefix, never a conversation id.
+    if bucketed_attachment_id_from_user_rel(rel).is_some() {
+        return String::new();
+    }
     let parts: Vec<&str> = rel
         .rel
         .components()
@@ -269,6 +271,9 @@ fn resolve_user_rel_host(
     stored: &crate::user_data_paths::UserRelPath,
     actor: Option<&str>,
 ) -> Result<PathBuf> {
+    if let Some(id) = bucketed_attachment_id_from_user_rel(stored) {
+        return resolve_bucketed_attachment_host(stored, &id);
+    }
     let conv = conversation_segment_from_user_rel(stored);
     let uid = if conv.is_empty() {
         actor.unwrap_or_default().to_string()
@@ -311,6 +316,45 @@ fn resolve_user_rel_host(
         return Ok(canonical);
     }
     log::warn!("media: user file missing {}", path.display());
+    anyhow::bail!("media file not found under user data: {}", path.display())
+}
+
+/// Host path for a new id-bucketed attachment. The owner comes from the
+/// `attachments` row — the bucket segment is never treated as a conversation.
+fn resolve_bucketed_attachment_host(
+    stored: &crate::user_data_paths::UserRelPath,
+    id: &str,
+) -> Result<PathBuf> {
+    let record = super::manager::load_attachment_record(id)?
+        .ok_or_else(|| anyhow::anyhow!("attachment {id} not found"))?;
+    let scope = MediaScope::for_owner(&record.owner_user_id, &record.owner_conversation_id)?;
+    let env = scope.host_env()?;
+    let root = match stored.root {
+        crate::user_data_paths::UserRootKind::Home => env.home_root(),
+        crate::user_data_paths::UserRootKind::Data => env.data_root(),
+    };
+    if root.as_os_str().is_empty() {
+        anyhow::bail!("会话环境缺少目录根");
+    }
+    let path = stored.join_host(env.home_root(), env.data_root());
+    if !path.starts_with(root) {
+        log::warn!(
+            "media: bucketed attachment escaped {} -> {}",
+            root.display(),
+            path.display()
+        );
+        anyhow::bail!("媒体文件不在当前用户目录内");
+    }
+    if is_file_in(env.as_ref(), &path) {
+        let canonical = env
+            .canonicalize(&path)
+            .with_context(|| format!("canonicalize {}", path.display()))?;
+        if !canonical.starts_with(root) {
+            anyhow::bail!("媒体文件不在当前用户目录内");
+        }
+        return Ok(canonical);
+    }
+    log::warn!("media: attachment file missing {}", path.display());
     anyhow::bail!("media file not found under user data: {}", path.display())
 }
 
@@ -440,12 +484,38 @@ pub fn session_display_path_in(
 
 /// 媒体相对路径里编码的会话 id → 该会话的环境（只查缓存，不建沙箱）。
 fn session_env_for_storage_rel(storage_rel_path: &str) -> Option<Arc<dyn crate::env::Environment>> {
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        if let Some(id) = bucketed_attachment_id_from_user_rel(&stored) {
+            let record = super::manager::load_attachment_record(&id).ok().flatten()?;
+            let conv = record.owner_conversation_id.trim();
+            if !conv.is_empty() {
+                if let Some(env) = crate::env::session_env::env_for_conversation(conv) {
+                    return Some(env);
+                }
+            }
+            let uid = record.owner_user_id.trim();
+            if !uid.is_empty() {
+                let key = crate::user_key::user_key(uid);
+                if let Some(env) = crate::env::session_env::env_for_user(&key) {
+                    return Some(env);
+                }
+            }
+            return None;
+        }
+        let conv = conversation_segment_from_user_rel(&stored);
+        if !conv.is_empty() {
+            return crate::env::session_env::env_for_conversation(&conv);
+        }
+    }
     let conv = conversation_segment_from_storage_rel(storage_rel_path)?;
     crate::env::session_env::env_for_conversation(&conv)
 }
 
 fn conversation_segment_from_storage_rel(storage_rel_path: &str) -> Option<String> {
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        if bucketed_attachment_id_from_user_rel(&stored).is_some() {
+            return None;
+        }
         let conv = conversation_segment_from_user_rel(&stored);
         if !conv.is_empty() {
             return Some(conv);
@@ -652,11 +722,8 @@ pub fn user_volume_rel_from_abs(
     best.map(|(_, stored)| stored.encode())
 }
 
-/// 保存附件字节到用户卷（**环境版**）。
-///
-/// 路径用 `env.data_root()` 拼、落盘走 `env.write_file`：容器档位下写的是容器里的
-/// `~/.pointer/attachments/{conv}`，local 档位下就是宿主上的同一棵目录。返回的 rel 不变
-/// （`data:attachments/{conv}/{id}_{name}`），与读路径共用同一套编码。
+/// 保存附件字节到用户卷（**环境版**）。兼容包装：默认 `source = upload`，内部走
+/// [`AttachmentManager::create_bytes`]（新布局 `data:attachments/{bucket}/{id}_{name}` + 表行）。
 pub fn save_attachment_bytes_in(
     env: &dyn Environment,
     conversation_id: &str,
@@ -664,42 +731,51 @@ pub fn save_attachment_bytes_in(
     bytes: &[u8],
     file_name: &str,
 ) -> Result<String> {
+    save_attachment_bytes_in_with_source(env, conversation_id, bytes, file_name, SOURCE_UPLOAD)
+}
+
+/// 带来源标记的附件写入（`generated` / `webhook` / `reply` / `audio` …）。
+pub fn save_attachment_bytes_in_with_source(
+    env: &dyn Environment,
+    conversation_id: &str,
+    bytes: &[u8],
+    file_name: &str,
+    source: &str,
+) -> Result<String> {
     if conversation_id.trim().is_empty() {
         anyhow::bail!("conversation_id required");
     }
-    let (dir, rel_base) = attachment_dir_in_env(env, conversation_id)?;
-    env.create_dir_all(&dir)
-        .with_context(|| format!("create attachment dir {}", dir.display()))?;
-    let (id, file_path) = reserve_attachment_file_in(env, &dir, file_name)?;
-    if let Err(e) = env.write_file(&file_path, bytes) {
-        let _ = env.remove_file(&file_path);
-        return Err(e).with_context(|| format!("write attachment file {}", file_path.display()));
-    }
-    let file_name = file_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("sandbox attachment filename is not UTF-8")?;
-    let rel = format!("{rel_base}/{file_name}");
-    log::info!(
-        "save_attachment_bytes conv={conversation_id} id={id} env={:?} -> {} rel={} ({} bytes)",
-        env.kind(),
-        file_path.display(),
-        rel,
-        bytes.len()
-    );
-    Ok(rel)
+    let scope = MediaScope::for_conversation(conversation_id)?;
+    let manager = AttachmentManager::new()?;
+    let record = manager.create_bytes(&scope, env, bytes, file_name, source)?;
+    Ok(record.storage_rel_path)
 }
 
-/// 过渡期签名：自己取环境（用户卷宿主视图，[`EnvUse::Volume`]）后委托
-/// [`save_attachment_bytes_in`]。新代码请显式传环境。
+/// 过渡期签名：自己取环境（用户卷宿主视图）后委托 [`save_attachment_bytes_with_source`]。
 pub fn save_attachment_bytes(
     conversation_id: &str,
-    attachment_id: &str,
+    _attachment_id: &str,
     bytes: &[u8],
     file_name: &str,
 ) -> Result<String> {
-    let env = attachment_write_env(conversation_id)?;
-    save_attachment_bytes_in(env.as_ref(), conversation_id, attachment_id, bytes, file_name)
+    save_attachment_bytes_with_source(conversation_id, bytes, file_name, SOURCE_UPLOAD)
+}
+
+/// 带来源标记的附件写入（自取环境）。
+pub fn save_attachment_bytes_with_source(
+    conversation_id: &str,
+    bytes: &[u8],
+    file_name: &str,
+    source: &str,
+) -> Result<String> {
+    if conversation_id.trim().is_empty() {
+        anyhow::bail!("conversation_id required");
+    }
+    let scope = MediaScope::for_conversation(conversation_id)?;
+    let env = scope.write_env()?;
+    let manager = AttachmentManager::new()?;
+    let record = manager.create_bytes(&scope, env.as_ref(), bytes, file_name, source)?;
+    Ok(record.storage_rel_path)
 }
 
 /// Copy a local filesystem file into the conversation sandbox (no base64 / full-buffer IPC).
@@ -718,58 +794,10 @@ pub fn save_attachment_from_path_in(
     if conversation_id.trim().is_empty() {
         anyhow::bail!("conversation_id required");
     }
-    let source = super::access::normalize_user_path(&source_path.to_string_lossy())
-        .with_context(|| format!("normalize attachment source {}", source_path.display()))?;
-    // 源是宿主文件选择器给出的路径（不在用户卷里）：只有宿主环境看得见。
-    let io = host_io();
-    if !is_file_in(io.as_ref(), &source) {
-        anyhow::bail!("文件不存在: {}", source.display());
-    }
-    let display_name = {
-        let trimmed = file_name.trim();
-        if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else {
-            source
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("attachment")
-                .to_string()
-        }
-    };
-    if super::video::is_video_file_name(&display_name) {
-        anyhow::bail!("视频请通过 OSS 上传，勿直接复制到沙箱");
-    }
-    let meta = io
-        .metadata(&source)
-        .with_context(|| format!("stat attachment source {}", source.display()))?;
-    ensure_composer_attachment_size(meta.len, &display_name)?;
-
-    let (dir, rel_base) = attachment_dir_in_env(env, conversation_id)?;
-    env.create_dir_all(&dir)
-        .with_context(|| format!("create attachment dir {}", dir.display()))?;
-    let (id, dest_path) = reserve_attachment_file_in(env, &dir, &display_name)?;
-    let bytes = io
-        .read_file(&source)
-        .with_context(|| format!("read attachment source {}", source.display()))?;
-    if let Err(e) = env.write_file(&dest_path, &bytes) {
-        let _ = env.remove_file(&dest_path);
-        return Err(e).with_context(|| format!("write attachment to {}", dest_path.display()));
-    }
-    let stored_name = dest_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("sandbox attachment filename is not UTF-8")?;
-    let rel = format!("{rel_base}/{stored_name}");
-    log::info!(
-        "save_attachment_from_path conv={conversation_id} id={id} src={} -> {} rel={} ({} bytes)",
-        source.display(),
-        dest_path.display(),
-        rel,
-        meta.len
-    );
-    Ok(rel)
+    let scope = MediaScope::for_conversation(conversation_id)?;
+    let manager = AttachmentManager::new()?;
+    let record = manager.create_from_path(&scope, env, source_path, file_name, SOURCE_UPLOAD)?;
+    Ok(record.storage_rel_path)
 }
 
 /// 过渡期签名：自己取环境后委托 [`save_attachment_from_path_in`]。
@@ -778,15 +806,24 @@ pub fn save_attachment_from_path(
     source_path: &Path,
     file_name: &str,
 ) -> Result<String> {
-    let env = attachment_write_env(conversation_id)?;
-    save_attachment_from_path_in(env.as_ref(), conversation_id, source_path, file_name)
+    if conversation_id.trim().is_empty() {
+        anyhow::bail!("conversation_id required");
+    }
+    let scope = MediaScope::for_conversation(conversation_id)?;
+    let env = scope.write_env()?;
+    let manager = AttachmentManager::new()?;
+    let record =
+        manager.create_from_path(&scope, env.as_ref(), source_path, file_name, SOURCE_UPLOAD)?;
+    Ok(record.storage_rel_path)
 }
 
-/// 会话附件目录里按短 id 找一个文件（存成 `<short_id>_<原名>`）。
+/// 按短 id 找附件（经 [`AttachmentManager::find_for_conversation`]）：先查 `attachments` 表
+/// （带会话 owner 校验），未命中再扫旧布局的会话目录 `data:attachments/{conv}/`
+/// （文件存成 `<short_id>_<原名>`）并按需回填表行。
 ///
 /// 附件不一定要先进过某条消息：ask 卡片上传的文件只有 tool 返回里的字符串，
 /// 消息里没有 `attachments` 条目。按 `attachmentId` 解析时消息里查不到，就落到
-/// 这里——文件名的短 id 前缀本身就是索引。
+/// 这里——新布局按 id 分桶查表，旧布局靠文件名的短 id 前缀作索引。
 pub fn find_stored_attachment_in_conversation(
     conversation_id: &str,
     short_id: &str,
@@ -795,44 +832,12 @@ pub fn find_stored_attachment_in_conversation(
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
     }
-    let env = attachment_write_env(conversation_id)?;
-    let (dir, rel_base) = attachment_dir_in_env(env.as_ref(), conversation_id)?;
-    let io = crate::env::io_for_path(&dir)?;
-    if !io.exists(&dir) {
-        return Ok(None);
-    }
-    let prefix = format!("{id}_");
-    let Some(entry) = io
-        .list_dir(&dir)?
-        .into_iter()
-        .find(|entry| !entry.is_dir && entry.name.starts_with(&prefix))
-    else {
-        return Ok(None);
-    };
-    let file_name = entry
-        .name
-        .split_once('_')
-        .map(|(_, rest)| rest.to_string())
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or_else(|| entry.name.clone());
-    let size_bytes = io.metadata(&entry.path).map(|meta| meta.len).unwrap_or(0);
-    Ok(Some(crate::models::MediaAttachment {
-        id,
-        kind: attachment_kind_for_name(&file_name),
-        mime_type: mime_from_path(&entry.path),
-        file_name,
-        size_bytes,
-        storage_rel_path: Some(format!("{rel_base}/{}", entry.name)),
-        content_base64: None,
-        derived_text: None,
-        local_abs_path: Some(entry.path.to_string_lossy().to_string()),
-        remote_url: None,
-        oss_object_key: None,
-    }))
+    let manager = AttachmentManager::new()?;
+    manager.find_for_conversation(conversation_id, &id)
 }
 
 /// 粗分类型；`media_understand` 真正看的是 mime 和扩展名。
-fn attachment_kind_for_name(file_name: &str) -> String {
+pub(crate) fn attachment_kind_for_name(file_name: &str) -> String {
     let lower = file_name.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
     match ext {
@@ -1053,7 +1058,8 @@ pub fn chat_media_body_in_env(
 
 /// 沙箱档位下把 `storage_rel_path` 解成**环境内路径**（容器坐标）。
 ///
-/// 附件写入用的是 `data:attachments/{conv}/{file}`（[`crate::user_data_paths::UserRelPath::encode`]），
+/// 附件写入用的是 `data:attachments/{id[..4]}/{id}_{name}`（[`crate::user_data_paths::UserRelPath::encode`]；
+/// 旧布局 `data:attachments/{conv}/{id}_{name}` 只读兼容），
 /// 这类路径本来就在容器里可见（`users/{key}/home/.pointer` → `~/.pointer`，`users/{key}/home` → `/home/pointer`），
 /// 只是没被解码。回落顺序：
 ///
@@ -1189,8 +1195,9 @@ pub const MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// 媒体引用在**会话环境内**的路径。
 ///
-/// 只有绝对路径才按会话环境解析：相对 / 存储 rel 路径是应用数据目录里的附件，
-/// 宿主解析失败就是真的没有，不该拿去环境里猜。
+/// 只有绝对路径才按会话环境解析：相对 / 存储 rel 路径（用户卷 `data:attachments/…`、
+/// app-data 的 `conversation-media/…` 等）由各自的宿主解析负责，宿主解析失败就是真的没有，
+/// 不该拿去环境里猜。
 pub fn media_ref_env_path(media_ref: &str) -> Result<PathBuf> {
     let trimmed = media_ref.trim();
     if trimmed.is_empty() {
@@ -1398,7 +1405,7 @@ fn finish_media_preview(
     })
 }
 
-fn mime_from_path(path: &Path) -> String {
+pub(crate) fn mime_from_path(path: &Path) -> String {
     match path
         .extension()
         .and_then(|e| e.to_str())

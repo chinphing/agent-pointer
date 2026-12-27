@@ -33,7 +33,7 @@ use pointer_core::{
     plugins::manifest::McpServerDecl,
     plugins::registry::PluginView,
     provider::OpenAIProvider,
-    skills::org_sync::AvailableOrgSkill,
+    skills::org_sync::{AvailableOrgSkill, OrgSkillInstallStatus},
     storage,
     workspace_read::WorkspaceMediaBody,
 };
@@ -750,6 +750,9 @@ async fn run() -> anyhow::Result<()> {
     if let Err(err) = pointer_core::skills::external::install_deploy_bundled_skills() {
         log::warn!("bundled skills install failed: {err:#}");
     }
+    if let Err(err) = pointer_core::connectors::registry::install_deploy_bundled_connectors() {
+        log::warn!("bundled system connectors install failed: {err:#}");
+    }
 
     storage::set_platform_auth_persist_enabled(false);
     if pointer_core::deployment_mode::is_standalone() {
@@ -1021,6 +1024,15 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
         .route("/api/skills/available", get(list_available_skills))
+        .route("/api/skills/install-status", post(org_skill_install_status))
+        .route("/api/skills/detail", post(skill_detail_content))
+        .route(
+            "/api/skills/available/:slug/avatar",
+            get(skill_org_avatar),
+        )
+        .route("/api/skills/:skill_id/avatar", get(skill_avatar))
+        .route("/api/org/refresh", post(refresh_org_catalog))
+        .route("/api/org/recommendations", get(get_org_recommendations))
         .route("/api/skills/effective", get(get_effective_skill_ids))
         .route("/api/skills/external-probe", get(probe_external_skills))
         .route("/api/skills/import-external", post(import_external_skills))
@@ -1032,17 +1044,23 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/plugins/import-zip", post(import_plugin_zip))
         .route("/api/plugins/discover", post(discover_plugins))
         .route("/api/plugins/:plugin_id/avatar", get(plugin_avatar))
+        .route("/api/plugins/org/:slug/avatar", get(org_plugin_avatar))
         .route("/api/plugins/:plugin_id/enable", post(enable_plugin))
         .route("/api/plugins/:plugin_id/disable", post(disable_plugin))
         .route("/api/plugins/:plugin_id/uninstall", post(uninstall_plugin))
         .route("/api/plugins/external-probe", get(probe_external_plugins))
         .route("/api/plugins/import-external", post(import_external_plugin))
         .route("/api/connectors", get(list_connectors))
+        .route("/api/connectors/:connector_id", get(get_connector))
         .route("/api/connectors/rescan", post(rescan_connectors))
         .route("/api/connectors/market", get(list_connector_market))
         .route(
             "/api/connectors/market/:slug/install",
             post(install_connector_market),
+        )
+        .route(
+            "/api/connectors/market/:slug/avatar",
+            get(connector_market_avatar),
         )
         .route(
             "/api/connectors/import-local",
@@ -1059,6 +1077,10 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/api/connectors/:connector_id/disable",
             post(disable_connector),
+        )
+        .route(
+            "/api/connectors/:connector_id/unbind",
+            post(unbind_connector),
         )
         .route(
             "/api/connectors/:connector_id/authorize",
@@ -1586,6 +1608,77 @@ async fn list_available_skills(
     Ok(Json(skills))
 }
 
+#[derive(serde::Deserialize)]
+struct OrgSkillInstallStatusBody {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+/// 按需查询若干平台技能键是否已落盘（下载轮询用）。
+///
+/// 只读内存注册表：不触发全量重扫，下载线程落盘后已自行 `reload_meta`。
+async fn org_skill_install_status(
+    State(state): State<ServerState>,
+    Json(body): Json<OrgSkillInstallStatusBody>,
+) -> Result<Json<Vec<OrgSkillInstallStatus>>, ApiError> {
+    require_platform_access(&state)?;
+    let core = state.core.clone();
+    let keys = body.keys;
+    let statuses = spawn_blocking_web(&state, move || {
+        core.org_skill_install_status_for_ui(&keys)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(statuses))
+}
+
+#[derive(serde::Deserialize)]
+struct SkillDetailBody {
+    #[serde(default)]
+    key: String,
+}
+
+/// 技能详情正文（设置页详情弹窗）：读 `SKILL.md`，未安装且无缓存返回空正文。
+async fn skill_detail_content(
+    State(state): State<ServerState>,
+    Json(body): Json<SkillDetailBody>,
+) -> Result<Json<pointer_core::models::SkillDetailContent>, ApiError> {
+    require_platform_access(&state)?;
+    let core = state.core.clone();
+    let key = body.key;
+    let content = spawn_blocking_web(&state, move || core.skill_detail_content_for_ui(&key))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(content))
+}
+
+/// 刷新企业技能 / 插件目录缓存（只拉元数据，不下载包）。
+///
+/// 后台不再按周期轮询；打开面板时调它把「可启用」列表刷到最新。
+async fn refresh_org_catalog(
+    State(state): State<ServerState>,
+) -> Result<StatusCode, ApiError> {
+    require_platform_access(&state)?;
+    state
+        .core
+        .refresh_org_catalog()
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 管理端配置的推荐位（技能 / 专家，有序 slug 列表；读本地目录缓存，不联网）。
+async fn get_org_recommendations(
+    State(state): State<ServerState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_platform_access(&state)?;
+    use pointer_core::skills::org_sync::{read_catalog_recommended, PackageKind};
+    Ok(Json(serde_json::json!({
+        "skills": read_catalog_recommended(PackageKind::Skill),
+        "experts": read_catalog_recommended(PackageKind::Plugin),
+    })))
+}
+
 /// 某 agent 的最终技能启用列表（与运行时 `build_plan` 同源）。
 async fn get_effective_skill_ids(
     State(state): State<ServerState>,
@@ -1685,6 +1778,23 @@ async fn list_connectors(
     Ok(Json(views))
 }
 
+/// 连接器：单个连接器详情（`GET /api/connectors/:connector_id`）。
+///
+/// 列表只返回元数据；技能名与工具名在打开详情时按需读取。
+async fn get_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let view = spawn_blocking_web(&state, move || core.connector_view(&uid, &connector_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connector detail task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
 /// 连接器：重新扫描包目录，返回扫描到的连接器数量（`POST /api/connectors/rescan`）。
 async fn rescan_connectors(State(state): State<ServerState>) -> Result<Json<usize>, ApiError> {
     require_platform_access(&state)?;
@@ -1709,6 +1819,134 @@ async fn list_connector_market(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(catalog))
+}
+
+/// 连接器市场头像：懒加载回源（控制面带 Bearer 拉取并缓存到本地）后返回图片字节。
+///
+/// `<img>` 不能带 Bearer，所以 Web 端由本地 server 代取；没有头像 / 拉取失败统一 404，
+/// 让前端回退首字占位（不做负缓存）。
+async fn connector_market_avatar(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let path = state
+        .core
+        .connector_market_avatar_path(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("connector market avatar not found")));
+    };
+    cached_avatar_response(path, "connector market").await
+}
+
+/// 读市场头像缓存文件（无扩展名，按文件头判 MIME）并返回图片响应。
+async fn cached_avatar_response(
+    path: std::path::PathBuf,
+    label: &str,
+) -> Result<Response, ApiError> {
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("read {label} avatar failed: {e}")))?;
+    let mime = avatar_mime_from_bytes(&bytes);
+    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+}
+
+/// 读本地包内头像文件（按扩展名判 MIME）并返回图片响应。
+async fn local_avatar_response(
+    path: std::path::PathBuf,
+    label: &str,
+) -> Result<Response, ApiError> {
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("read {label} avatar failed: {e}")))?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "image/png",
+    };
+    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+}
+
+/// 企业技能（未安装的「可启用」项）头像：懒加载回源（控制面带 Bearer 拉取并缓存）。
+async fn skill_org_avatar(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let path = state
+        .core
+        .skill_org_avatar_path(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("skill market avatar not found")));
+    };
+    cached_avatar_response(path, "skill market").await
+}
+
+/// 企业插件（未安装项）头像：懒加载回源（控制面带 Bearer 拉取并缓存）。
+async fn org_plugin_avatar(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let path = state
+        .core
+        .org_plugin_avatar_path(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("plugin market avatar not found")));
+    };
+    cached_avatar_response(path, "plugin market").await
+}
+
+/// 已安装技能头像（包内 `avatars/*` 图片 / `assets/avatar.png`）。
+async fn skill_avatar(
+    State(state): State<ServerState>,
+    Path(skill_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let path = spawn_blocking_web(&state, move || core.skill_avatar_path(&uid, &skill_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skill avatar task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("skill avatar not found")));
+    };
+    local_avatar_response(path, "skill").await
+}
+
+/// 按文件头识别头像 MIME（市场头像缓存文件没有扩展名）。
+fn avatar_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if text.starts_with("<svg")
+        || (text.starts_with("<?xml") && text.to_ascii_lowercase().contains("<svg"))
+    {
+        return "image/svg+xml";
+    }
+    "application/octet-stream"
 }
 
 /// 连接器市场：按 slug 下载并安装远端包。
@@ -1763,21 +2001,7 @@ async fn connector_avatar(
     let Some(path) = path else {
         return Err(ApiError(anyhow::anyhow!("connector avatar not found")));
     };
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ApiError(anyhow::anyhow!("read connector avatar failed: {e}")))?;
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        _ => "image/png",
-    };
-    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+    local_avatar_response(path, "connector").await
 }
 
 async fn enable_connector(
@@ -1809,6 +2033,25 @@ async fn connector_set_enabled_handler(
     })
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("connector task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
+/// 解绑连接器：撤销远端授权、清除本地凭据并禁用。
+async fn unbind_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let cid = connector_id.clone();
+    let view = spawn_blocking_web(&state, move || -> anyhow::Result<_> {
+        core.connector_unbind(&uid, &cid)?;
+        core.connector_view(&uid, &cid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("connector unbind task failed: {e}")))?
     .map_err(ApiError::from)?;
     Ok(Json(view))
 }
@@ -2007,21 +2250,7 @@ async fn plugin_avatar(
     let Some(path) = path else {
         return Err(ApiError(anyhow::anyhow!("plugin avatar not found")));
     };
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ApiError(anyhow::anyhow!("read plugin avatar failed: {e}")))?;
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        _ => "image/png",
-    };
-    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
+    local_avatar_response(path, "plugin").await
 }
 
 async fn enable_plugin(
@@ -3325,6 +3554,14 @@ fn media_rel_user_segment(rel: &str) -> Result<Option<String>, MediaRelSegmentEr
         return Err(MediaRelSegmentError::NotMedia);
     }
     if let Ok(stored) = pointer_core::user_data_paths::UserRelPath::decode(rel) {
+        // New id-bucket layout (`data:attachments/{id[..4]}/{id}_{name}`): the
+        // bucket is an id prefix, not a conversation — owner comes from the table.
+        if let Some(id) = pointer_core::media::layout::bucketed_attachment_id_from_user_rel(&stored)
+        {
+            return user_rel_owner_segment_for_bucket(&id)
+                .map(Some)
+                .map_err(MediaRelSegmentError::UnresolvedOwner);
+        }
         return user_rel_owner_segment(&stored).map_err(MediaRelSegmentError::UnresolvedOwner);
     }
     let parsed = pointer_core::media::layout::parse_storage_rel(rel)
@@ -3344,6 +3581,20 @@ fn user_rel_owner_segment(
     stored: &pointer_core::user_data_paths::UserRelPath,
 ) -> anyhow::Result<Option<String>> {
     user_rel_owner_segment_with(stored, pointer_core::user_storage::session_user_id_for_conversation)
+}
+
+/// Id-bucketed attachment rel 的归属段：按附件 id 查 `attachments` 表的 owner。
+fn user_rel_owner_segment_for_bucket(id: &str) -> anyhow::Result<String> {
+    user_rel_owner_segment_for_bucket_with(id, pointer_core::media::scope::attachment_owner_user_id)
+}
+
+/// [`user_rel_owner_segment_for_bucket`] 的显式查表版本（测试用，避免依赖会话库）。
+fn user_rel_owner_segment_for_bucket_with(
+    id: &str,
+    lookup: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let uid = lookup(id)?;
+    Ok(pointer_core::user_storage::user_storage_segment(&uid))
 }
 
 /// [`user_rel_owner_segment`] 的显式查表版本（测试用，避免依赖会话库）。
@@ -3620,6 +3871,38 @@ mod conversation_access_tests {
         );
     }
 
+    /// 新 id 分桶附件路径：归属按附件 id 查表，不把 bucket 当会话 id。
+    #[test]
+    fn bucketed_attachment_rel_owner_comes_from_the_table() {
+        use pointer_core::media::layout::bucketed_attachment_id_from_user_rel;
+        use pointer_core::media::store::conversation_segment_from_user_rel;
+        use pointer_core::user_data_paths::UserRelPath;
+        use pointer_core::user_storage::user_storage_segment;
+
+        let stored = UserRelPath::decode("data:attachments/ab12/ab1234567890_pic.png")
+            .expect("decode user rel");
+        let id = bucketed_attachment_id_from_user_rel(&stored).expect("bucket id");
+        assert_eq!(id, "ab1234567890");
+        assert_eq!(conversation_segment_from_user_rel(&stored), "");
+        assert_eq!(
+            user_rel_owner_segment_with(&stored, |_| panic!("bucket must not be a conversation"))
+                .expect("no conv segment"),
+            None
+        );
+
+        let segment = user_rel_owner_segment_for_bucket_with(&id, |lookup_id| {
+            assert_eq!(lookup_id, "ab1234567890");
+            Ok("user-a".to_string())
+        })
+        .expect("owner segment");
+        assert_eq!(segment, user_storage_segment("user-a"));
+
+        // Non-bucket legacy path still resolves through the conversation segment.
+        let legacy = UserRelPath::decode("data:attachments/conv-a/ab1234567890_pic.png")
+            .expect("decode legacy");
+        assert!(bucketed_attachment_id_from_user_rel(&legacy).is_none());
+    }
+
     /// 用户卷路径不再被 `parse_storage_rel` 误判成「第 1 段是身份」。
     ///
     /// 回归背景：`data:attachments/{conv}/{file}` 曾解析出身份段 `data:attachments`，
@@ -3784,7 +4067,7 @@ struct ConversationMetasQuery {
     limit: Option<i64>,
 }
 
-/// `GET /api/conversations/:id/summons` — 会话级召唤状态（专家插件 + 技能，内存态）。
+/// `GET /api/conversations/:id/summons` — 会话级召唤状态（专家插件已落库，技能为内存态一次性引用）。
 async fn get_conversation_summons(
     State(state): State<ServerState>,
     Path(conversation_id): Path<String>,
@@ -4519,7 +4802,7 @@ async fn delete_conversation_handler(
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("conversation delete task failed: {e}")))?
         .map_err(ApiError)?;
-    // 会话删了，内存态的召唤状态一并清掉（不留孤儿）。
+    // 会话删了，内存态召唤状态与 skill/agent overlay 一并清掉（不留孤儿）。
     state.core.clear_session_summons(&conversation_id);
     log::info!("server: deleted conversation id={conversation_id}");
     Ok(StatusCode::NO_CONTENT)
@@ -4572,6 +4855,7 @@ fn send_chat_trigger_request(
     headers: &HeaderMap,
 ) -> TriggerRequest {
     TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(payload.conversation_id),
@@ -5258,6 +5542,7 @@ async fn webhook_ingress(
     let deliver =
         pointer_core::dispatcher::apply_deliver_string(&mut trigger_meta, body.deliver.as_deref());
     let req = TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: body.idempotency_key,
         conversation_id: Some(conversation_id.clone()),
@@ -5360,6 +5645,17 @@ struct CreateCronJobBody {
     /// None = no override: every firing follows the agent default chain.
     #[serde(default, rename = "performanceMode")]
     performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Blank / None = no expert for the
+    /// job's runs (never falls back to the conversation's own summons).
+    #[serde(default, rename = "expertId")]
+    expert_id: Option<String>,
+    /// Optional task-level skill ids (normalized: trimmed / non-empty / deduped).
+    #[serde(default, rename = "skillIds")]
+    skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Each entry must carry a `storageRelPath`
+    /// uploaded into the job's own `cronjob-{id}` attachment conversation.
+    #[serde(default)]
+    attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 fn default_true() -> bool {
@@ -5480,7 +5776,27 @@ async fn create_cron_job(
         return Err(ApiError(anyhow::anyhow!(e)));
     }
     let performance_mode = parse_cron_performance_mode(body.performance_mode.as_deref())?;
+    let expert_id = body
+        .expert_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let skill_ids = pointer_core::conversation_store::cron_jobs::normalize_skill_ids(
+        body.skill_ids.as_deref().unwrap_or(&[]),
+    );
+    let attachments = body.attachments.unwrap_or_default();
+    if let Err(e) =
+        pointer_core::media::manager::validate_cron_job_attachments(&body.id, &attachments)
+    {
+        return Err(ApiError(anyhow::anyhow!(
+            "invalid cron job attachments: {e}"
+        )));
+    }
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
+        expert_id: expert_id.as_deref(),
+        skill_ids: &skill_ids,
+        attachments: &attachments,
         id: &body.id,
         label: &body.label,
         cron_expr: &cron_expr,
@@ -5557,6 +5873,18 @@ struct UpdateCronJobBody {
     /// a tier name to change it, or omit the field to leave it untouched.
     #[serde(default, rename = "performanceMode")]
     performance_mode: Option<String>,
+    /// Optional task-level expert plugin id. Pass empty string to clear it, or
+    /// omit the field to leave it unchanged.
+    #[serde(default, rename = "expertId")]
+    expert_id: Option<String>,
+    /// Optional task-level skill ids. Pass `[]` to clear, or omit the field to
+    /// leave them unchanged.
+    #[serde(default, rename = "skillIds")]
+    skill_ids: Option<Vec<String>>,
+    /// Optional task attachments. Pass `[]` to clear (files / `attachments`
+    /// rows are never deleted), or omit the field to leave them unchanged.
+    #[serde(default)]
+    attachments: Option<Vec<pointer_core::models::MediaAttachment>>,
 }
 
 /// `GET /api/cron-jobs/delivery-targets` — home-channel targets for the UI dropdown.
@@ -5614,14 +5942,35 @@ async fn update_cron_job(
             format!("cron job not found: {job_id}"),
         ));
     };
+    // Task-level expert / skill summons: `Some("")` / `Some([])` clears,
+    // `None` leaves the stored value untouched.
+    let expert_update = body.expert_id.as_deref().map(|s| s.trim().to_string());
+    let skill_update = body
+        .skill_ids
+        .as_deref()
+        .map(pointer_core::conversation_store::cron_jobs::normalize_skill_ids);
+    if let Some(attachments) = body.attachments.as_deref() {
+        if let Err(e) = pointer_core::media::manager::validate_cron_job_attachments(&job_id, attachments)
+        {
+            return Err(ApiError(anyhow::anyhow!(
+                "invalid cron job attachments: {e}"
+            )));
+        }
+    }
     if body.label.is_some()
         || body.prompt_text.is_some()
         || body.lead_agent_id.is_some()
         || body.schedule.is_some()
         || body.cron_expr.is_some()
+        || expert_update.is_some()
+        || skill_update.is_some()
+        || body.attachments.is_some()
     {
         let schedule = body.schedule.as_deref().or(body.cron_expr.as_deref());
         let fields = pointer_core::conversation_store::cron_jobs::UpdateCronJob {
+            expert_id: expert_update.as_deref(),
+            skill_ids: skill_update.as_deref(),
+            attachments: body.attachments.as_deref(),
             label: body.label.as_deref(),
             prompt_text: body.prompt_text.as_deref(),
             lead_agent_id: body.lead_agent_id.as_deref(),
@@ -6850,6 +7199,7 @@ impl IntoResponse for ApiError {
         if msg.contains("invalid_capture_rel_path")
             || msg.contains("invalid user settings payload")
             || msg.contains("invalid performanceMode")
+            || msg.contains("invalid cron job attachments")
         {
             return (StatusCode::BAD_REQUEST, msg).into_response();
         }

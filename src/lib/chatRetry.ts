@@ -1,4 +1,5 @@
 import type { ChatMessage, MediaAttachment } from '../types/chat'
+import { splitSkillInjections } from './messageNormalizer'
 
 /** What a failed turn needs to be replayed: the original user text + attachments. */
 export interface ChatRetryPayload {
@@ -11,6 +12,8 @@ export interface ChatRetryPayload {
    * re-upload or copy anything.
    */
   attachments: MediaAttachment[]
+  /** 用户本轮引用的技能 id（重发时重新注入 `<skill>` 块）。 */
+  skillIds: string[]
 }
 
 /**
@@ -45,7 +48,13 @@ export function chatRetryPayload(
   const source = retrySourceUserMessage(messages, failedMessageId)
   if (!source) return null
   const attachments = source.attachments ?? []
-  const content = source.content ?? ''
+  // 重试时重新发送用户原文；旧的 `<skill>` 注入块由后端按 skillIds / `/技能` 重新生成。
+  const content = splitSkillInjections(source.content ?? '').userText
   if (!content.trim() && attachments.length === 0) return null
-  return { sourceMessageId: source.id, content, attachments: [...attachments] }
+  return {
+    sourceMessageId: source.id,
+    content,
+    attachments: [...attachments],
+    skillIds: [...(source.uiBindings?.skillIds ?? [])]
+  }
 }

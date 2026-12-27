@@ -97,6 +97,7 @@ fn chat_completion_sse_body(content: &str) -> String {
 
 fn build_request(conv: &str, text: &str) -> TriggerRequest {
     TriggerRequest {
+        turn_summons: None,
         run_id: None,
         idempotency_key: None,
         conversation_id: Some(conv.to_string()),

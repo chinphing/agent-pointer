@@ -10,9 +10,12 @@ use crate::db::{now_ts, sha256_hex, AdminStore};
 
 pub const CLIENT_SERVER: &str = "pointer-server";
 pub const CLIENT_DESKTOP: &str = "pointer-desktop";
+/// 管理端连接器（`pointer-admin-connector`）：走设备授权，没有浏览器回跳。
+pub const CLIENT_CONNECTOR: &str = "pointer-admin-connector";
 
 pub const KIND_SERVER: &str = "server";
 pub const KIND_DESKTOP: &str = "desktop";
+pub const KIND_CONNECTOR: &str = "connector";
 
 pub async fn upsert(
     store: &AdminStore,
@@ -74,14 +77,26 @@ pub async fn exists(store: &AdminStore, client_id: &str) -> Result<bool> {
 /// code_verifier，不带密钥。两者的区别在 redirect_uri 规则（桌面端 loopback
 /// 任意端口，服务端按 `POINTER_ADMIN_SERVER_REDIRECT` 白名单），不在鉴权方式。
 pub async fn is_public_client(store: &AdminStore, client_id: &str) -> Result<bool> {
+    let Some(kind) = kind(store, client_id).await? else {
+        return Ok(false);
+    };
+    Ok(kind == KIND_DESKTOP || kind == KIND_SERVER || kind == KIND_CONNECTOR)
+}
+
+/// 客户端登记的类型（`None` 表示未登记）。
+pub async fn kind(store: &AdminStore, client_id: &str) -> Result<Option<String>> {
     let sql = store.sql("SELECT kind FROM oauth_clients WHERE client_id = ?");
     let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
-    let Some(row) = row else { return Ok(false) };
-    let kind: String = row.try_get(0)?;
-    Ok(kind == KIND_DESKTOP || kind == KIND_SERVER)
+    let Some(row) = row else { return Ok(None) };
+    Ok(Some(row.try_get(0)?))
+}
+
+/// 是否是连接器客户端（设备授权只给连接器用）。
+pub async fn is_connector(store: &AdminStore, client_id: &str) -> Result<bool> {
+    Ok(kind(store, client_id).await?.as_deref() == Some(KIND_CONNECTOR))
 }
 
 pub async fn verify_secret(store: &AdminStore, client_id: &str, secret: &str) -> Result<bool> {
@@ -160,6 +175,23 @@ mod tests {
         assert!(is_public_client(&store, CLIENT_SERVER).await.expect("server"));
         assert!(is_public_client(&store, CLIENT_DESKTOP).await.expect("desktop"));
         assert!(!is_public_client(&store, "unknown").await.expect("unknown"));
+    }
+
+    #[tokio::test]
+    async fn connector_client_is_public_and_identifiable() {
+        let store = store().await;
+        upsert(&store, CLIENT_CONNECTOR, "", KIND_CONNECTOR, &[])
+            .await
+            .expect("upsert connector");
+
+        assert!(is_public_client(&store, CLIENT_CONNECTOR).await.expect("public"));
+        assert!(is_connector(&store, CLIENT_CONNECTOR).await.expect("connector"));
+        assert!(!is_connector(&store, CLIENT_SERVER).await.expect("server is not connector"));
+        assert_eq!(
+            kind(&store, "unknown").await.expect("kind"),
+            None,
+            "未登记的 client_id 没有类型"
+        );
     }
 
     #[tokio::test]

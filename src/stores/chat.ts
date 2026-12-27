@@ -1123,7 +1123,8 @@ export const useChatStore = defineStore('chat', () => {
       content: item.content,
       status: 'done',
       createdAt: Date.now(),
-      ...(item.attachments?.length ? { attachments: item.attachments } : {})
+      ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+      ...(item.skillIds?.length ? { uiBindings: { skillIds: item.skillIds } } : {})
     }
     conv.messages.push(userMsg)
     markUserMessageViewed(convId, userMsg.id, userMsg.createdAt)
@@ -1709,6 +1710,8 @@ export const useChatStore = defineStore('chat', () => {
 
   /** Ensure an automation session shell exists when stream events target the active view. */
   function ensureCronStreamConversation(conversationId: string) {
+    // `cronjob-{id}` conversations only own job attachment files — never a chat shell.
+    if (conversationId.startsWith('cronjob-')) return
     if (!conversationId.startsWith('cron:') && !conversationId.startsWith('webhook:')) return
     if (currentId.value !== conversationId) return
     if (conversations.value.some(c => c.id === conversationId)) return
@@ -3982,7 +3985,11 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function sendUserMessage(content: string, attachments: ComposerAttachment[] = []) {
+  async function sendUserMessage(
+    content: string,
+    attachments: ComposerAttachment[] = [],
+    skillIds: string[] = []
+  ) {
     if (!current.value) newConversation()
     const conv = current.value!
     const hasAttachments = attachments.length > 0
@@ -4085,10 +4092,12 @@ export const useChatStore = defineStore('chat', () => {
         ...(a.ossObjectKey ? { ossObjectKey: a.ossObjectKey } : {})
       })
     }
+    const skillRefs = skillIds.map(id => id.trim()).filter(Boolean)
     const userMsg: ChatMessage = {
       id: uid(), role: 'user', content,
       status: 'done', createdAt: Date.now(),
-      ...(wireAttachments.length ? { attachments: wireAttachments } : {})
+      ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
+      ...(skillRefs.length ? { uiBindings: { skillIds: skillRefs } } : {})
     }
 
     if (isConversationGenerating(conv.id)) {
@@ -4096,7 +4105,8 @@ export const useChatStore = defineStore('chat', () => {
         id: userMsg.id,
         content,
         createdAt: userMsg.createdAt,
-        ...(wireAttachments.length ? { attachments: wireAttachments } : {})
+        ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
+        ...(skillRefs.length ? { skillIds: skillRefs } : {})
       })
       for (const att of attachments) {
         releaseComposerAttachment(att.id)
@@ -4140,7 +4150,7 @@ export const useChatStore = defineStore('chat', () => {
     if (isConversationGenerating(conv.id)) return false
     const payload = chatRetryPayload(conv.messages, failedMessageId)
     if (!payload) return false
-    await sendUserMessage(payload.content, payload.attachments)
+    await sendUserMessage(payload.content, payload.attachments, payload.skillIds)
     return true
   }
 
@@ -4158,7 +4168,7 @@ export const useChatStore = defineStore('chat', () => {
     const attachments = source.attachments ?? []
     const content = source.content ?? ''
     if (!content.trim() && attachments.length === 0) return false
-    await sendUserMessage(content, [...attachments])
+    await sendUserMessage(content, [...attachments], source.uiBindings?.skillIds ?? [])
     return true
   }
 

@@ -135,6 +135,241 @@ class ConvertOneTest(unittest.TestCase):
             )
             self.assertEqual(hooks["hooks"]["PreToolUse"][0]["command"], "scripts/guard.sh")
 
+    def test_prefers_profession_over_display_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = make_expert(Path(tmp), "indie-coach")
+            manifest_path = pkg / ".codebuddy-plugin" / "plugin.json"
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data["displayName"] = {"zh": "创迪", "en": "Indy"}
+            data["profession"] = {"zh": "独立创业教练", "en": "Indie Founder Coach"}
+            manifest_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            out_root = Path(tmp) / "out"
+            out_root.mkdir()
+            report = conv.convert_one(pkg, out_root)
+            manifest = (out_root / "workbuddy.indie-coach" / "pointer-plugin.toml").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('name = "独立创业教练"', manifest)
+            self.assertNotIn('name = "创迪"', manifest)
+            self.assertEqual(report["name_source"], "profession")
+            # 人格名不影响 agent 自己的展示名。
+            agent = (out_root / "workbuddy.indie-coach" / "agents" / "demo-expert" / "AGENT.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('name: "演示专家"', agent)
+
+    def test_missing_profession_falls_back_to_agent_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = make_expert(Path(tmp), "legacy-finance")
+            manifest_path = pkg / ".codebuddy-plugin" / "plugin.json"
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data.pop("displayName", None)
+            manifest_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            write(
+                pkg / "agents" / "demo-expert.md",
+                "---\nname: demo-expert\ndescription: 旧版专家\n---\n# 记账账（财务会计专家）\n\n正文。\n",
+            )
+
+            out_root = Path(tmp) / "out"
+            out_root.mkdir()
+            report = conv.convert_one(pkg, out_root)
+            manifest = (out_root / "workbuddy.legacy-finance" / "pointer-plugin.toml").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('name = "财务会计专家"', manifest)
+            self.assertEqual(report["name_source"], "agent-title")
+
+    def test_team_lead_display_name_avatar_and_skill_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "team-expert"
+            write(
+                pkg / ".codebuddy-plugin" / "plugin.json",
+                json.dumps(
+                    {
+                        "name": "team-expert",
+                        "displayName": {"zh": "演示专家团", "en": "Demo Team"},
+                        "description": "团队专家",
+                        "version": "2.0.0",
+                        "expertType": "team",
+                        "agentName": "team-lead",
+                        "teamInfo": {
+                            "leadAgent": "team-lead",
+                            "memberAgents": ["team-pm"],
+                        },
+                        "agents": ["./agents/team-lead.md", "./agents/team-pm.md"],
+                        "skills": ["./skills/shared-skill"],
+                        "avatar": "avatars/team.png",
+                        "members": [
+                            {
+                                "id": "team-lead",
+                                "name": {"zh": "团长"},
+                                "avatar": "avatars/lead.png",
+                            },
+                            {
+                                "id": "team-pm",
+                                "name": {"zh": "产品"},
+                                "avatar": "avatars/pm.png",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            write(
+                pkg / "skills" / "shared-skill" / "SKILL.md",
+                "---\nname: shared-skill\ndescription: 共享技能\n---\n# 共享技能\n",
+            )
+            write(pkg / "agents" / "team-lead.md", "---\nname: team-lead\n---\n# 团长\n")
+            write(pkg / "agents" / "team-pm.md", "---\nname: team-pm\n---\n# 产品\n")
+            (pkg / "avatars").mkdir(parents=True)
+            (pkg / "avatars" / "team.png").write_bytes(b"team")
+            (pkg / "avatars" / "lead.png").write_bytes(b"lead")
+            (pkg / "avatars" / "pm.png").write_bytes(b"pm")
+
+            out_root = root / "out"
+            out_root.mkdir()
+            report = conv.convert_one(pkg, out_root)
+            out = out_root / "workbuddy.team-expert"
+
+            manifest = (out / "pointer-plugin.toml").read_text(encoding="utf-8")
+            self.assertIn('name = "演示专家团"', manifest)
+            self.assertIn('lead = "team-lead"', manifest)
+            self.assertIn('teamInfo = ', manifest)
+            self.assertEqual(report["lead"], "team-lead")
+            self.assertEqual(report["avatar"], "avatars/000-avatar.png")
+            # plugin.json.avatar 声明的 team.png 必须排到 avatars/ 第一张。
+            self.assertEqual((out / "avatars" / "000-avatar.png").read_bytes(), b"team")
+
+            lead_text = (out / "agents" / "team-lead" / "AGENT.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('name: "团长"', lead_text)
+            self.assertIn('baseAgent: "general"', lead_text)
+            self.assertIn('avatar: "avatars/lead.png"', lead_text)
+            self.assertIn('  - "shared-skill"', lead_text)
+
+            pm_text = (out / "agents" / "team-pm" / "AGENT.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('name: "产品"', pm_text)
+            self.assertIn('avatar: "avatars/pm.png"', pm_text)
+            # agent 未写 skills → 用 plugin.json.skills 清单兜底。
+            self.assertIn('  - "shared-skill"', pm_text)
+            self.assertEqual(report["agents"][1]["skills_source"], "plugin")
+
+    def test_agent_name_selects_lead_and_skips_localized_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "sec-expert"
+            write(
+                pkg / ".codebuddy-plugin" / "plugin.json",
+                json.dumps(
+                    {
+                        "name": "sec-expert",
+                        "description": "安全专家",
+                        "version": "1.0.0",
+                        "expertType": "agent",
+                        "agentName": "sec-expert",
+                        "agents": "./agents/",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            write(pkg / "agents" / "sec-expert.md", "---\nname: sec-expert\n---\n# EN\n")
+            write(
+                pkg / "agents" / "SecExpert_zh.md",
+                "---\nname: 腾讯安全专家\n---\n# 中文\n",
+            )
+            out_root = root / "out"
+            out_root.mkdir()
+            report = conv.convert_one(pkg, out_root)
+            out = out_root / "workbuddy.sec-expert"
+
+            manifest = (out / "pointer-plugin.toml").read_text(encoding="utf-8")
+            self.assertIn('lead = "sec-expert"', manifest)
+            self.assertEqual(report["lead"], "sec-expert")
+            self.assertEqual(report["skipped_agents"], ["SecExpert_zh.md"])
+            self.assertEqual(
+                [a["id"] for a in report["agents"]], ["sec-expert"]
+            )
+            self.assertFalse((out / "agents" / "腾讯安全专家").exists())
+            settings = json.loads((out / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(settings["agent"], "sec-expert")
+
+    def test_agent_without_skills_falls_back_to_all_converted_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "no-skill-list"
+            write(
+                pkg / ".codebuddy-plugin" / "plugin.json",
+                json.dumps(
+                    {
+                        "name": "no-skill-list",
+                        "displayName": {"zh": "无清单专家"},
+                        "description": "演示",
+                        "version": "1.0.0",
+                        "expertType": "agent",
+                        "agentName": "no-skill-list",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            write(
+                pkg / "skills" / "auto-skill" / "SKILL.md",
+                "---\nname: auto-skill\ndescription: 自动兜底\n---\n# x\n",
+            )
+            write(
+                pkg / "agents" / "no-skill-list.md",
+                "---\nname: no-skill-list\n---\n# x\n",
+            )
+            out_root = root / "out"
+            out_root.mkdir()
+            report = conv.convert_one(pkg, out_root)
+            agent = report["agents"][0]
+            self.assertEqual(agent["skills"], ["auto-skill"])
+            self.assertEqual(agent["skills_source"], "plugin")
+
+    def test_lenient_frontmatter_handles_duplicate_keys_and_colons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "messy-yaml"
+            write(
+                pkg / ".codebuddy-plugin" / "plugin.json",
+                json.dumps(
+                    {
+                        "name": "messy-yaml",
+                        "description": "演示",
+                        "version": "1.0.0",
+                        "expertType": "agent",
+                        "agentName": "messy-yaml",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            write(
+                pkg / "agents" / "messy-yaml.md",
+                "---\n"
+                "name: messy-yaml\n"
+                "displayName: 凌乱专家\n"
+                "displayName: 凌乱专家\n"
+                "description: Messy YAML: routes requests to experts\n"
+                "---\n"
+                "# x\n",
+            )
+            out_root = root / "out"
+            out_root.mkdir()
+            report = conv.convert_one(pkg, out_root)
+            self.assertEqual(report["agents"][0]["display_name"], "凌乱专家")
+            agent_text = (
+                out_root / "workbuddy.messy-yaml" / "agents" / "messy-yaml" / "AGENT.md"
+            ).read_text(encoding="utf-8")
+            self.assertIn(
+                'description: "Messy YAML: routes requests to experts"',
+                agent_text,
+            )
+
 
 class CliTest(unittest.TestCase):
     def run_main(self, argv: list[str]) -> tuple[int, str, str]:

@@ -34,6 +34,15 @@ impl OwnerId {
         Self("local-admin".into())
     }
 
+    /// Channel owner for the desktop surface: the current logged-in Pointer
+    /// user id, falling back to `local-admin` only when no identity exists
+    /// (standalone builds resolve to `local` via `owner_user_id`).
+    pub fn desktop(auth: &pointer_core::platform_auth::PlatformAuthManager) -> Self {
+        pointer_core::platform_auth::owner_user_id(auth)
+            .map(Self::new)
+            .unwrap_or_else(Self::local_admin)
+    }
+
     /// Filesystem-safe, collision-free encoding for owner-scoped paths.
     pub fn path_segment(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.as_str().as_bytes())
@@ -636,6 +645,54 @@ pub fn migrate_legacy_config_to(owner: &OwnerId) -> Result<bool> {
     migrate_legacy_config_at(owner, &root)
 }
 
+/// Move an owner-scoped config file to another owner when the target does not
+/// exist yet. Used on desktop to follow the logged-in user id after the
+/// earlier `local-admin` migration.
+pub fn migrate_owner_config_to(from: &OwnerId, to: &OwnerId) -> Result<bool> {
+    let root = pointer_core::storage::app_data_dir()?;
+    migrate_owner_config_at(from, to, &root)
+}
+
+fn migrate_owner_config_at(from: &OwnerId, to: &OwnerId, root: &Path) -> Result<bool> {
+    if from.is_empty() || to.is_empty() {
+        anyhow::bail!("migrate owner channels config owner is empty");
+    }
+    if from == to {
+        return Ok(false);
+    }
+    let source = root
+        .join("channels")
+        .join(from.path_segment())
+        .join("channels_config.json");
+    if !source.exists() {
+        return Ok(false);
+    }
+    let target_dir = root.join("channels").join(to.path_segment());
+    let target = target_dir.join("channels_config.json");
+    if target.exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&target_dir)?;
+    move_file(&source, &target)?;
+    log::info!(
+        "channels config migrated owner={} -> owner={}",
+        from.as_str(),
+        to.as_str()
+    );
+    Ok(true)
+}
+
+fn move_file(source: &Path, target: &Path) -> Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(source, target)?;
+            fs::remove_file(source)?;
+            Ok(())
+        }
+    }
+}
+
 fn migrate_legacy_config_at(owner: &OwnerId, root: &Path) -> Result<bool> {
     if owner.is_empty() {
         anyhow::bail!("migrate legacy channels config owner is empty");
@@ -819,6 +876,82 @@ mod tests {
         let b = ScopedAccountKey::new(OwnerId::new("u2"), "feishu", "default");
         assert_ne!(a.namespace(), b.namespace());
         assert!(a.namespace().contains(&OwnerId::new("u1").path_segment()));
+    }
+
+    #[test]
+    fn desktop_owner_follows_logged_in_platform_user() {
+        let auth = pointer_core::platform_auth::PlatformAuthManager::new();
+        let session: pointer_core::platform_auth::PlatformSession = serde_json::from_str(
+            r#"{"access_token":"t","refresh_token":"","expires_at":9999999999,"agent_id":"","user":{"id":"0ceff437d7ba6420a5d7a38e24bf92a8"}}"#,
+        )
+        .unwrap();
+        auth.set_partner_session(session);
+        assert_eq!(
+            OwnerId::desktop(&auth),
+            OwnerId::new("0ceff437d7ba6420a5d7a38e24bf92a8")
+        );
+    }
+
+    #[test]
+    fn migrate_owner_config_moves_local_admin_config_to_logged_in_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = OwnerId::local_admin();
+        let to = OwnerId::new("0ceff437d7ba6420a5d7a38e24bf92a8");
+        let source_dir = dir.path().join("channels").join(from.path_segment());
+        fs::create_dir_all(&source_dir).unwrap();
+        let mut cfg = ChannelsConfig::default();
+        cfg.meta.public_base_url = "https://im.acme.internal".to_string();
+        fs::write(
+            source_dir.join("channels_config.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        assert!(migrate_owner_config_at(&from, &to, dir.path()).unwrap());
+        assert!(!source_dir.join("channels_config.json").exists());
+        let target = dir
+            .path()
+            .join("channels")
+            .join(to.path_segment())
+            .join("channels_config.json");
+        let migrated: ChannelsConfig =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(migrated.meta.public_base_url, "https://im.acme.internal");
+
+        // Idempotent once the source is gone.
+        assert!(!migrate_owner_config_at(&from, &to, dir.path()).unwrap());
+    }
+
+    #[test]
+    fn migrate_owner_config_does_not_overwrite_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = OwnerId::local_admin();
+        let to = OwnerId::new("u1");
+        let source_dir = dir.path().join("channels").join(from.path_segment());
+        let target_dir = dir.path().join("channels").join(to.path_segment());
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let mut source_cfg = ChannelsConfig::default();
+        source_cfg.meta.public_base_url = "https://source".to_string();
+        let mut target_cfg = ChannelsConfig::default();
+        target_cfg.meta.public_base_url = "https://target".to_string();
+        fs::write(
+            source_dir.join("channels_config.json"),
+            serde_json::to_string(&source_cfg).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            target_dir.join("channels_config.json"),
+            serde_json::to_string(&target_cfg).unwrap(),
+        )
+        .unwrap();
+
+        assert!(!migrate_owner_config_at(&from, &to, dir.path()).unwrap());
+        let kept: ChannelsConfig =
+            serde_json::from_str(&fs::read_to_string(target_dir.join("channels_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(kept.meta.public_base_url, "https://target");
+        assert!(source_dir.join("channels_config.json").exists());
     }
 }
 

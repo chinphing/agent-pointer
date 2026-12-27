@@ -7,6 +7,7 @@ pub mod error;
 pub mod guard;
 pub mod insight;
 pub mod market;
+pub mod recommendations;
 pub mod resources;
 pub mod roles;
 pub mod tokens;
@@ -228,5 +229,14 @@ pub fn router(state: Shared) -> Router<Shared> {
         .route(
             "/api/admin/overview",
             get(insight::overview).require(&state, "system:read"),
+        )
+        .route(
+            "/api/admin/recommendations",
+            get(recommendations::get_recommendations)
+                .require(&state, "system:read")
+                .merge(
+                    axum::routing::put(recommendations::set_recommendations)
+                        .require(&state, "system:write"),
+                ),
         )
 }

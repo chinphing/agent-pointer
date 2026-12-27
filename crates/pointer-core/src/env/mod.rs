@@ -2296,7 +2296,7 @@ mod tests {
         ("agents/prompt_profile.rs", System, "`POINTER_SYSTEM_PROMPT_FILE` 指定的绝对路径", "提示词覆盖文件由进程环境变量给出，属于启动配置而不是会话内文件", "", 1),
         ("client_env.rs", System, "宿主 OS（`sw_vers` / `/etc/os-release`）", "描述的是宿主，不是会话", "", 4),
         ("console_session.rs", UserVolume, "运维 / CLI 指定的任意绝对目录（控制台 cwd）", "**保留项**：控制台会话的目录由运维在宿主 CLI / 控制台上指定，是宿主上的任意绝对目录；会话环境只看得见该用户的 `home` / `data`，答不了「宿主上这个目录在哪」——而且它不属于任何用户卷", "保留项：目录来自宿主 UI / CLI 参数，不是用户文件；要迁得先让控制台会话只接受会话内路径（产品口径变更）", 3),
-        ("connectors/", System, "`{app_data}/connectors-marketplace/connectors`（org 桶软链目标）与本地导入源目录", "连接器模块内已无 `std::fs` / `process_io` 直连（处数 0）：双桶（`{home}/.pointer/connectors/{user,org}`）与状态目录全部走调用方传入的 `&dyn Environment`；共享市场包目录与宿主文件选择器给出的本地导入源是系统共享资源，统一走 `registry::marketplace_io()`（唯一一处 `host_env()`，见 `HOST_ENV_CALLERS`）", "", 0),
+        ("connectors/", System, "`{app_data}/connectors-marketplace/connectors`（org 桶软链目标）、`{app_data}/system-connectors` 与安装源目录（exe 旁 / deb share / 环境变量指定）", "双桶（`{home}/.pointer/connectors/{user,org}`）与状态目录全部走调用方传入的 `&dyn Environment`；共享市场包目录与宿主文件选择器给出的本地导入源统一走 `registry::marketplace_io()`（唯一一处 `host_env()`，见 `HOST_ENV_CALLERS`）。新增 15 处 `std::fs`：系统连接器安装源发现与同步到 `{app_data}/system-connectors`（`sync_system_connector_dirs` / `copy_dir_contents` / `push_unique_source_dir`）——源是进程安装目录与系统共享目录，目标是应用数据共享缓存，均不在任何用户卷内", "", 15),
         ("conversation_snapshot.rs", System, "`{app_data}/token_usage_archives/{conversation_id}_{agent_instance_id}.zip`", "会话快照归档落在应用数据", "", 1),
         ("conversation_store/db.rs", System, "`{app_data}/conversations` 目录", "会话库文件目录", "", 1),
         ("conversation_store/migrate.rs", System, "`{app_data}/conversations/*.json`（+ `.bak` / `.deprecated`）", "旧版 JSON 会话库迁移", "", 11),
@@ -2306,6 +2306,7 @@ mod tests {
         ("llm_prompt_dump.rs", System, "`{app_data}/logs/llm_prompts/{conversation_id}`", "提示词调试转储目录", "", 2),
         ("logging.rs", System, "`{app_data}/logs`", "日志目录创建", "", 1),
         ("login_hooks.rs", UserVolume, "`{app_data}/users/**`（服务端插件目录越界校验 + 用户树 mtime / 权限位）", "**保留项**：登录钩子由宿主进程在登录时执行，注入的就是宿主路径；服务端插件目录的越界校验与用户树 mtime / 权限位读取都发生在会话建立之前", "保留项：钩子跑在宿主进程里，此时没有会话环境可取；要迁得先把钩子挪进会话生命周期（产品口径变更）", 11),
+        ("marketplace_avatar.rs", System, "`{app_data}/connectors-marketplace/avatars`、`{app_data}/org-skills/avatars`、`{app_data}/org-plugins/avatars` 等共享头像缓存", "企业下发 / 市场资源头像的公共下载缓存：应用数据目录下的共享缓存，所有用户共用，不在任何用户卷内；路径由调用方按资源类型传入", "", 9),
         ("media/exec.rs", System, "`host::temp` 下的暂存文件", "local 档位把附件暂存成临时文件再读回（remote 分支已走 env）", "", 4),
         ("media/ffmpeg.rs", System, "`host::install` 旁 / PATH 上的 ffmpeg", "仅 local 档位走宿主 which；headless 已走 env.exec", "", 5),
         ("platform/app_access/", System, "宿主桌面（`mdfind` / `open` / `wmctrl` / 开始菜单 / `~/Applications` / `~/.local/share/applications`）", "定位并启动宿主桌面应用", "", 54),
@@ -2931,10 +2932,16 @@ mod tests {
     /// **必须在容器之前落盘**。新会话的第一条消息就带附件时容器还没建，文件必须先写进
     /// 用户卷（容器建好后 `/home/pointer` 就是这份卷的挂载源，数据根是其中的 `.pointer`）。登记在这里的每一处都要说清
     /// 「为什么不能等容器」；别处拿 Volume 等于绕开容器直接写宿主。
-    const VOLUME_CALLERS: &[(&str, &str)] = &[(
-        "media/store.rs",
-        "上传附件 / 生成媒体 / 语音产物的落盘：新会话第一条消息带附件时容器还没建，文件必须先写进用户卷",
-    )];
+    const VOLUME_CALLERS: &[(&str, &str)] = &[
+        (
+            "media/store.rs",
+            "上传附件 / 生成媒体 / 语音产物的落盘：新会话第一条消息带附件时容器还没建，文件必须先写进用户卷",
+        ),
+        (
+            "media/scope.rs",
+            "`MediaScope::write_env`：旧版 `save_attachment_*` 上传落盘入口，同样要在容器建好前把附件写进用户卷",
+        ),
+    ];
 
     /// `host_env()` 的调用点白名单：(模块路径, 理由, 登记处数)。
     ///
@@ -2967,7 +2974,7 @@ mod tests {
         (
             "pointer-core/src/chat_service/session_inner.rs",
             "默认项目目录存在性：问的是用户数据卷的宿主背面（容器档位挂进 `/home/pointer/.pointer` 的是同一份目录），回合开始处还没有会话环境，不为此拉容器",
-            2,
+            1,
         ),
         (
             "pointer-core/src/media/media_marker.rs",
@@ -3381,7 +3388,18 @@ mod tests {
                 if line_text.trim_start().starts_with("//") {
                     continue;
                 }
-                if line_text.contains(needle) {
+                // `host_env()` 只认函数调用：`scope.host_env()` 是 `MediaScope` 的
+                // 方法（按 owner 构造用户卷环境），不是整机直通的 `crate::env::host_env()`。
+                let hit = line_text.match_indices(needle).any(|(pos, _)| {
+                    let prev = line_text[..pos].chars().next_back();
+                    let is_method_or_ident = match prev {
+                        Some('.') | Some('_') => true,
+                        Some(c) => c.is_alphanumeric(),
+                        None => false,
+                    };
+                    !is_method_or_ident
+                });
+                if hit {
                     out.push((rel.clone(), idx + 1));
                 }
             }

@@ -1443,7 +1443,10 @@ fn skill_id_for_manifest(manifest: &SkillManifest, dir: &Path) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::trim)
-        .filter(|name| !name.is_empty());
+        .filter(|name| !name.is_empty())
+        // 扁平包布局（连接器 `skills/SKILL.md`）里目录名只是容器名 `skills`，
+        // 不能当技能 id，否则所有扁平技能都会注册成同一个 `skills`。
+        .filter(|name| !name.eq_ignore_ascii_case("skills") && !name.eq_ignore_ascii_case("skill"));
     match dir_name {
         Some(dir_name) => dir_name.to_string(),
         None => manifest.name.trim().to_string(),

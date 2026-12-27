@@ -742,11 +742,13 @@ pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
             .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg"))
             .unwrap_or(false)
     };
+    let io = crate::env::process_io();
     let avatars = dir.join("avatars");
-    if let Ok(entries) = std::fs::read_dir(&avatars) {
+    if let Ok(entries) = io.list_dir(&avatars) {
         let mut files: Vec<_> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && is_image(p))
+            .into_iter()
+            .filter(|e| !e.is_dir && is_image(std::path::Path::new(&e.name)))
+            .map(|e| e.path)
             .collect();
         files.sort();
         if let Some(first) = files.into_iter().next() {
@@ -754,7 +756,7 @@ pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
         }
     }
     let fallback = dir.join("assets").join("avatar.png");
-    fallback.is_file().then_some(fallback)
+    io.exists(&fallback).then_some(fallback)
 }
 
 /// 判断插件是否来自 WorkBuddy 专家包：metadata 带 `source = "workbuddy-expert"`

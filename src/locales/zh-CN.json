@@ -218,7 +218,7 @@
     "addMenuSkillEnableTimeout": "技能「{name}」启用超时，请重试",
     "addMenuSkillEnableFailed": "技能「{name}」启用失败，请重试",
     "addMenuExpertInstallFailed": "专家「{name}」安装失败，请重试",
-    "cronFixedPrompt": "固定提示词",
+    "cronFixedPrompt": "定时任务",
     "addMenuShowAll": "显示全部",
     "addMenuSearchResults": "搜索结果",
     "addMenuSearchSkills": "搜索技能",

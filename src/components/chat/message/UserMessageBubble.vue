@@ -357,11 +357,7 @@ function inlineActionsFor(att: RenderableAttachment) {
             <span
               class="cron-fixed-prompt-chip inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2 py-1 text-xs text-foreground"
             >
-              <span
-                class="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] bg-muted text-muted"
-              >
-                <Clock class="h-3 w-3" />
-              </span>
+              <Clock class="h-3.5 w-3.5 shrink-0 text-muted" />
               <span class="min-w-0 truncate">{{ t('chat.cronFixedPrompt') }}</span>
             </span>
           </div>

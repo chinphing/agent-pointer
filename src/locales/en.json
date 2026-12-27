@@ -218,7 +218,7 @@
     "addMenuSkillEnableTimeout": "Skill “{name}” timed out while enabling. Please try again.",
     "addMenuSkillEnableFailed": "Failed to enable skill “{name}”. Please try again.",
     "addMenuExpertInstallFailed": "Failed to install expert “{name}”. Please try again.",
-    "cronFixedPrompt": "Fixed prompt",
+    "cronFixedPrompt": "Scheduled task",
     "addMenuShowAll": "Show all",
     "addMenuSearchResults": "Search results",
     "addMenuSearchSkills": "Search skills",

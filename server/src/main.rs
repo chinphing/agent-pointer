@@ -3554,6 +3554,14 @@ fn media_rel_user_segment(rel: &str) -> Result<Option<String>, MediaRelSegmentEr
         return Err(MediaRelSegmentError::NotMedia);
     }
     if let Ok(stored) = pointer_core::user_data_paths::UserRelPath::decode(rel) {
+        // New id-bucket layout (`data:attachments/{id[..4]}/{id}_{name}`): the
+        // bucket is an id prefix, not a conversation — owner comes from the table.
+        if let Some(id) = pointer_core::media::layout::bucketed_attachment_id_from_user_rel(&stored)
+        {
+            return user_rel_owner_segment_for_bucket(&id)
+                .map(Some)
+                .map_err(MediaRelSegmentError::UnresolvedOwner);
+        }
         return user_rel_owner_segment(&stored).map_err(MediaRelSegmentError::UnresolvedOwner);
     }
     let parsed = pointer_core::media::layout::parse_storage_rel(rel)
@@ -3573,6 +3581,20 @@ fn user_rel_owner_segment(
     stored: &pointer_core::user_data_paths::UserRelPath,
 ) -> anyhow::Result<Option<String>> {
     user_rel_owner_segment_with(stored, pointer_core::user_storage::session_user_id_for_conversation)
+}
+
+/// Id-bucketed attachment rel 的归属段：按附件 id 查 `attachments` 表的 owner。
+fn user_rel_owner_segment_for_bucket(id: &str) -> anyhow::Result<String> {
+    user_rel_owner_segment_for_bucket_with(id, pointer_core::media::scope::attachment_owner_user_id)
+}
+
+/// [`user_rel_owner_segment_for_bucket`] 的显式查表版本（测试用，避免依赖会话库）。
+fn user_rel_owner_segment_for_bucket_with(
+    id: &str,
+    lookup: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let uid = lookup(id)?;
+    Ok(pointer_core::user_storage::user_storage_segment(&uid))
 }
 
 /// [`user_rel_owner_segment`] 的显式查表版本（测试用，避免依赖会话库）。
@@ -3847,6 +3869,38 @@ mod conversation_access_tests {
             user_rel_owner_segment_with(&stored, |_| panic!("不该查会话归属")).expect("none"),
             None
         );
+    }
+
+    /// 新 id 分桶附件路径：归属按附件 id 查表，不把 bucket 当会话 id。
+    #[test]
+    fn bucketed_attachment_rel_owner_comes_from_the_table() {
+        use pointer_core::media::layout::bucketed_attachment_id_from_user_rel;
+        use pointer_core::media::store::conversation_segment_from_user_rel;
+        use pointer_core::user_data_paths::UserRelPath;
+        use pointer_core::user_storage::user_storage_segment;
+
+        let stored = UserRelPath::decode("data:attachments/ab12/ab1234567890_pic.png")
+            .expect("decode user rel");
+        let id = bucketed_attachment_id_from_user_rel(&stored).expect("bucket id");
+        assert_eq!(id, "ab1234567890");
+        assert_eq!(conversation_segment_from_user_rel(&stored), "");
+        assert_eq!(
+            user_rel_owner_segment_with(&stored, |_| panic!("bucket must not be a conversation"))
+                .expect("no conv segment"),
+            None
+        );
+
+        let segment = user_rel_owner_segment_for_bucket_with(&id, |lookup_id| {
+            assert_eq!(lookup_id, "ab1234567890");
+            Ok("user-a".to_string())
+        })
+        .expect("owner segment");
+        assert_eq!(segment, user_storage_segment("user-a"));
+
+        // Non-bucket legacy path still resolves through the conversation segment.
+        let legacy = UserRelPath::decode("data:attachments/conv-a/ab1234567890_pic.png")
+            .expect("decode legacy");
+        assert!(bucketed_attachment_id_from_user_rel(&legacy).is_none());
     }
 
     /// 用户卷路径不再被 `parse_storage_rel` 误判成「第 1 段是身份」。

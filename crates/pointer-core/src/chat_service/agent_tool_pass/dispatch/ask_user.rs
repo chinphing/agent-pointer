@@ -433,7 +433,9 @@ fn file_entry(conversation_id: &str, file: crate::tools::ask_user::AskUserFile) 
         .or_else(|| crate::media::store::short_attachment_id_from_sandbox_rel(&rel));
     if file.kind.is_none() && file.mime_type.is_none() {
         if let Some(id) = id.as_deref() {
-            if let Ok(Some(att)) = crate::media::find_attachment_by_id(conversation_id, id) {
+            if let Ok(Some(att)) = crate::media::manager::AttachmentManager::new()
+                .and_then(|manager| manager.find_by_id(conversation_id, id))
+            {
                 return crate::media::manifest::attachment_summary_json(&att);
             }
         }

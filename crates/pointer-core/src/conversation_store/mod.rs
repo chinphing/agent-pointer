@@ -2,6 +2,7 @@
 
 mod agent_recall;
 pub mod app_secrets;
+pub mod attachments;
 mod background_host_merge;
 mod cjk_fts;
 pub mod cron_jobs;
@@ -250,6 +251,43 @@ impl ConversationStore {
     ) -> Result<Vec<crate::models::MediaAttachment>> {
         let conn = self.db.conn.lock();
         persist::load_recent_user_attachments(&conn, conversation_id, min_count)
+    }
+
+    pub fn attachments_get(&self, id: &str) -> Result<Option<attachments::AttachmentRecord>> {
+        let conn = self.db.conn.lock();
+        attachments::get(&conn, id)
+    }
+
+    pub fn attachments_upsert(&self, record: &attachments::AttachmentRecord) -> Result<()> {
+        self.db.execute_write(|conn| attachments::upsert(conn, record))
+    }
+
+    pub fn attachments_list_by_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<attachments::AttachmentRecord>> {
+        let conn = self.db.conn.lock();
+        attachments::list_by_conversation(&conn, conversation_id)
+    }
+
+    pub fn attachments_list_by_owner_user(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<attachments::AttachmentRecord>> {
+        let conn = self.db.conn.lock();
+        attachments::list_by_owner_user(&conn, owner_user_id)
+    }
+
+    pub fn attachments_delete(&self, id: &str) -> Result<bool> {
+        self.db.execute_write(|conn| attachments::delete(conn, id))
+    }
+
+    pub fn attachments_delete_by_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<attachments::AttachmentRecord>> {
+        self.db
+            .execute_write(|conn| attachments::delete_by_conversation(conn, conversation_id))
     }
 
     /// Full DB row count plus lead LLM working-set messages (`included`, non-scoped).
@@ -1955,6 +1993,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
     cron_jobs::ensure_schema(conn)?;
     webhook_sources::ensure_schema(conn)?;
     app_secrets::ensure_schema(conn)?;
+    attachments::ensure_schema(conn)?;
     let version: Option<i32> = conn
         .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
             row.get(0)

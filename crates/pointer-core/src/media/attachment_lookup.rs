@@ -1,66 +1,25 @@
-//! Resolve persisted attachment metadata by `pointer-media://` ref.
+//! Compatibility wrappers for attachment lookup.
+//!
+//! The lookup logic lives in [`crate::media::manager::AttachmentManager`]; these
+//! free functions keep the historical signatures for existing callers and
+//! tests. New code should call the manager directly.
 
-use crate::media::path_hint::MEDIA_URI_SCHEME;
+use crate::media::manager::{media_ref_rel, AttachmentManager};
 use crate::models::MediaAttachment;
 use anyhow::Result;
-
-fn rel_from_media_ref(raw: &str) -> &str {
-    raw.trim()
-        .strip_prefix(MEDIA_URI_SCHEME)
-        .unwrap_or(raw.trim())
-        .trim_start_matches('/')
-}
 
 /// Find the most recent user attachment matching a manifest `ref`.
 pub fn find_attachment_by_media_ref(
     conversation_id: &str,
     media_ref: &str,
 ) -> Result<Option<MediaAttachment>> {
-    let rel = rel_from_media_ref(media_ref);
-    if rel.is_empty() {
+    if media_ref_rel(media_ref).is_empty() {
         return Ok(None);
     }
-    let tail_id = rel.rsplit('/').next().unwrap_or(rel);
-    find_attachment(conversation_id, rel, tail_id, |att| {
-        att.storage_rel_path
-            .as_deref()
-            .is_some_and(|p| p.trim() == rel)
-            || att.id == tail_id
-            || att
-                .storage_rel_path
-                .as_deref()
-                .is_some_and(|p| p.rsplit('/').next() == Some(tail_id))
-            || att.file_name.eq_ignore_ascii_case(tail_id)
-            || storage_basename_matches_id_prefix(att, tail_id)
-            || tail_id
-                .strip_prefix(&format!("{}_", att.id))
-                .is_some_and(|rest| !rest.is_empty())
-    })
+    AttachmentManager::new()?.find_by_media_ref(conversation_id, media_ref)
 }
 
-/// `482af79dec0f_sample-envd.pdf` 匹配裸文件名 `sample-envd.pdf` 或完整 basename。
-fn storage_basename_matches_id_prefix(att: &MediaAttachment, needle: &str) -> bool {
-    let Some(base) = att
-        .storage_rel_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .and_then(|p| p.rsplit('/').next())
-    else {
-        return false;
-    };
-    if base.eq_ignore_ascii_case(needle) {
-        return true;
-    }
-    let prefix = format!("{}_", att.id);
-    base.strip_prefix(&prefix)
-        .is_some_and(|rest| rest.eq_ignore_ascii_case(needle))
-}
-
-/// 按 `attachmentId` 找附件：直接扫本会话的附件目录，文件名的短 id 前缀就是索引。
-///
-/// 消息里的 `attachments` 数组不再参与——它只覆盖「作为用户消息发出去的附件」，
-/// ask 卡片上传的文件根本不在里面。目录里两样都有，一条路就够。
+/// 按 `attachmentId` 找附件（委托 [`AttachmentManager::find_by_id`]）。
 pub fn find_attachment_by_id(
     conversation_id: &str,
     attachment_id: &str,
@@ -69,22 +28,12 @@ pub fn find_attachment_by_id(
     if id.is_empty() {
         return Ok(None);
     }
-    crate::media::store::find_stored_attachment_in_conversation(conversation_id, id)
+    AttachmentManager::new()?.find_by_id(conversation_id, id)
 }
 
+/// Most recent user-message attachments for a conversation (message JSON).
 pub fn conversation_user_attachments(conversation_id: &str) -> Result<Vec<MediaAttachment>> {
-    let store = crate::conversation_store::global_store()?;
-    store.load_recent_user_attachments(conversation_id, 3)
-}
-
-fn find_attachment(
-    conversation_id: &str,
-    needle: &str,
-    alt_needle: &str,
-    matches: impl Fn(&MediaAttachment) -> bool,
-) -> Result<Option<MediaAttachment>> {
-    let store = crate::conversation_store::global_store()?;
-    store.find_user_attachment(conversation_id, needle, alt_needle, matches)
+    AttachmentManager::new()?.recent_user_attachments(conversation_id, 3)
 }
 
 #[cfg(test)]
@@ -115,6 +64,44 @@ mod tests {
         assert!(found.local_abs_path.is_some());
 
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    /// New id-bucket layout: `pointer-media://data:attachments/{bucket}/{id}_name`
+    /// resolves through the attachments table (and not from another conversation).
+    #[test]
+    fn media_ref_resolves_new_layout_through_table() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let rel = crate::media::save_attachment_bytes("conv-lookup-ref", "ignored", b"hello", "ticket.pdf")
+            .expect("save attachment");
+        let short_id = crate::media::store::short_attachment_id_from_sandbox_rel(&rel)
+            .expect("文件名带短 id");
+        assert!(rel.starts_with(&format!("data:attachments/{}/", &short_id[..4])));
+
+        let ref_uri = format!("pointer-media://{rel}");
+        let found = find_attachment_by_media_ref("conv-lookup-ref", &ref_uri)
+            .unwrap()
+            .expect("media ref resolves");
+        assert_eq!(found.id, short_id);
+        assert_eq!(found.file_name, "ticket.pdf");
+        assert_eq!(found.storage_rel_path.as_deref(), Some(rel.as_str()));
+        assert!(found.local_abs_path.is_some());
+
+        // Same id from another conversation is not visible.
+        assert!(find_attachment_by_media_ref("conv-lookup-ref-other", &ref_uri)
+            .unwrap()
+            .is_none());
+        assert!(find_attachment_by_id("conv-lookup-ref-other", &short_id)
+            .unwrap()
+            .is_none());
+
+        // Bare display name matches the table row (not present in message JSON).
+        let by_name = find_attachment_by_media_ref("conv-lookup-ref", "ticket.pdf")
+            .unwrap()
+            .expect("bare name resolves from table");
+        assert_eq!(by_name.id, short_id);
+        assert!(find_attachment_by_media_ref("conv-lookup-ref-other", "ticket.pdf")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

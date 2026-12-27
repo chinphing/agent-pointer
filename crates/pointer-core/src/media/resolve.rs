@@ -251,9 +251,11 @@ fn accept_stored_media_path(
 
 /// `home:` / `data:` 相对键在**当前会话卷内**解析。
 ///
-/// 带会话段的键（`attachments/{conv}/…`）由 [`super::store::media_abs_path`] 自己
-/// 推用户；`workspaces/…`、`memories/…` 这类没有会话段的键推不出来，只能靠当前会话
-/// 的两棵卷根。canonicalize 后必须仍在卷根内，`..` / 符号链接逃逸一律拒绝。
+/// 带会话段的旧附件键（`attachments/{conv}/…`）由 [`super::store::media_abs_path`] 自己
+/// 推用户；新分桶附件（`attachments/{id[..4]}/{id}_{name}`）的第二段是 id 前缀而不是会话 id，
+/// 归属由 `attachments` 表给出，同样由 `media_abs_path` 解析；`workspaces/…`、`memories/…`
+/// 这类没有会话段的键推不出来，只能靠当前会话的两棵卷根。
+/// canonicalize 后必须仍在卷根内，`..` / 符号链接逃逸一律拒绝。
 fn resolve_user_rel_under_session(
     session: Option<&crate::env::SessionEnv>,
     raw: &str,

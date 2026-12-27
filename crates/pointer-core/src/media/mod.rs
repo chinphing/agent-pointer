@@ -1,6 +1,7 @@
 pub mod access;
 pub mod apply;
 pub mod attachment_lookup;
+pub mod attachment_ref;
 pub mod audio;
 pub mod capabilities;
 pub mod dashscope_audio;
@@ -13,6 +14,7 @@ pub mod filename;
 pub mod image_dir;
 pub mod jpeg_vision;
 pub mod layout;
+pub mod manager;
 pub mod manifest;
 pub mod media_marker;
 pub mod media_ref;
@@ -23,9 +25,11 @@ pub mod path_hint;
 pub mod pdf;
 pub mod pdf_render;
 pub mod public_download;
+pub mod ref_input;
 pub mod reply_attachments;
 pub mod resolve;
 pub mod retry;
+pub mod scope;
 pub mod store;
 pub mod token;
 pub mod understand;
@@ -92,7 +96,8 @@ pub use store::{
     media_path_in_env, media_ref_body_in_env, media_ref_env_path, path_is_under_app_data,
     read_chat_media_preview_in_env,
     read_media_bytes, read_media_ref_preview, read_media_ref_preview_in_env, save_attachment_bytes,
-    save_attachment_bytes_in, save_attachment_from_path, save_attachment_from_path_in,
+    save_attachment_bytes_in, save_attachment_bytes_in_with_source,
+    save_attachment_bytes_with_source, save_attachment_from_path, save_attachment_from_path_in,
     MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES, MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
 };
 pub use understand::{

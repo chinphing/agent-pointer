@@ -21,7 +21,7 @@ const DOC_SOURCE: &str = "tools/prompts/tool_search.md";
 const MAX_RESULTS: usize = 10;
 
 const DOC: &str = "### `ToolSearch`\n\n\
-Load deferred tools (MCP tools are registered as deferred by default) into this session.\n\n\
+Load deferred tools (MCP / connector, not in your tool list) into this session.\n\n\
 Call with `{\"tool_names\": [\"<exact name>\"]}` to load specific tools (accepts the canonical\n\
 `mcp__<server>__<tool>` name and legacy aliases), or `{\"query\": \"...\"}` for a simple\n\
 name/description match. Loaded tools are returned as `{name, description, input_schema}`\n\

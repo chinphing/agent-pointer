@@ -20,7 +20,8 @@ pub const DEFER_EXECUTE_NAME: &str = "DeferExecuteTool";
 const DOC_SOURCE: &str = "tools/prompts/defer_execute.md";
 
 const DOC: &str = "### `DeferExecuteTool`\n\n\
-Execute a deferred tool that was loaded via `ToolSearch` in this session.\n\n\
+Execute a deferred (MCP / connector) tool that `ToolSearch` loaded into this\n\
+session. Anything already in your own tool list is native — call it directly.\n\n\
 Call with `{\"tool_name\": \"<loaded name>\", \"arguments\": {...}}`. The inner tool's\n\
 risk and approval rules apply; calling an unloaded deferred tool is an error.\n";
 
@@ -88,7 +89,8 @@ pub fn parse_inner_arguments(args: &Value) -> Result<Value> {
     }
 }
 
-/// 校验内层工具在当前 agent allowlist 内，且（若为 deferred）已被当前 session 加载。
+/// 校验内层工具在当前 agent allowlist 内、是 deferred 工具，且（若为 deferred）已被当前
+/// session 加载。
 pub fn check_inner_tool_allowed_and_loaded(
     reg: &ToolRegistry,
     allowed_tools: &[String],
@@ -97,6 +99,11 @@ pub fn check_inner_tool_allowed_and_loaded(
 ) -> Result<()> {
     if !allowed_tools.is_empty() && !registry_tool_in_allow_list(allowed_tools, inner) {
         bail!("当前 agent 不允许调用工具 `{inner}`");
+    }
+    if reg.is_registered(inner) && !reg.is_deferred(inner) {
+        bail!(
+            "`{inner}` 是原生工具，已在你的工具列表里，请直接调用；DeferExecuteTool 只用于 ToolSearch 加载的 deferred（MCP/连接器）工具"
+        );
     }
     if reg.is_deferred(inner) && !reg.loaded_for(loaded_key).contains(inner) {
         bail!(
@@ -257,5 +264,35 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("尚未加载"), "err={err}");
+    }
+
+    #[test]
+    fn defer_execute_rejects_native_tool_and_says_call_directly() {
+        let reg = ToolRegistry::new();
+        register_all(&reg);
+        let handler: ToolHandler = Arc::new(|_ctx, _args| Ok("native-ran".into()));
+        reg.register(
+            ToolEntry::new("ask_user", "tools/ask_user.md", "low", false, "doc", handler)
+                .with_schema(json!({"type": "object", "properties": {}})),
+        );
+        let tc = ctx(
+            "conv-n",
+            "alice",
+            &["DeferExecuteTool", "ask_user"],
+            Some("i1"),
+        );
+        let err = reg
+            .invoke(
+                &tc,
+                DEFER_EXECUTE_NAME,
+                json!({"tool_name": "ask_user", "arguments": {"question": "hi"}}),
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("原生工具"), "err={msg}");
+        assert!(msg.contains("`ask_user`"), "err={msg}");
+        assert!(msg.contains("直接调用"), "err={msg}");
+        // 原生工具不被执行
+        assert!(!msg.contains("native-ran"), "err={msg}");
     }
 }

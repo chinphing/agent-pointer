@@ -1,12 +1,12 @@
 <script setup lang="ts">
 /**
  * Cron job configuration composer: prompt textarea with `/` skill menu,
- * skill/expert/attachment chips, plus the add menu / expert / mode / attach
- * controls. Mirrors the chat composer surface without touching the chat store.
+ * skill/expert/attachment chips, plus the add menu (which owns file upload) /
+ * expert / mode controls. Mirrors the chat composer surface without touching the chat store.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Paperclip, Plus } from 'lucide-vue-next'
+import { Plus } from 'lucide-vue-next'
 import AttachmentChip from '../chat/AttachmentChip.vue'
 import ComposerAddMenu from '../chat/ComposerAddMenu.vue'
 import ComposerExpertButton from '../chat/ComposerExpertButton.vue'
@@ -429,6 +429,7 @@ onBeforeUnmount(() => {
       v-if="showAddMenu"
       ref="addMenuRef"
       data-composer-add-root
+      placement="inline"
       :skills="summonSkillCatalog"
       :experts="summonExpertCatalog"
       :connectors="[]"
@@ -477,7 +478,7 @@ onBeforeUnmount(() => {
 
     <textarea
       ref="textareaRef"
-      class="w-full min-h-[72px] resize-y bg-transparent px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed"
+      class="w-full min-h-[72px] resize-none bg-transparent px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed"
       :value="promptText"
       :placeholder="placeholder || t('settings.automation.promptPlaceholder')"
       :disabled="disabled"
@@ -525,18 +526,6 @@ onBeforeUnmount(() => {
         placement="inline"
         @select="onSelectMode"
       />
-      <span class="flex-1" />
-      <button
-        type="button"
-        class="composer-agent-trigger cursor-pointer"
-        :title="t('chat.addMenuUploadFile')"
-        :aria-label="t('chat.addMenuUploadFile')"
-        :disabled="disabled"
-        data-testid="cron-composer-attach"
-        @click="openAttachmentPicker"
-      >
-        <Paperclip class="w-4 h-4 shrink-0 text-muted" />
-      </button>
     </div>
   </div>
 </template>

@@ -2502,6 +2502,7 @@ onUnmounted(() => {
           v-if="showAddMenu"
           ref="addMenuRef"
           data-composer-add-root
+          :placement="props.placement"
           :skills="summonSkillCatalog"
           :experts="summonExpertCatalog"
           :connectors="connectors"

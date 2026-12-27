@@ -3,6 +3,15 @@
 // Pin the composer "+" add-menu wiring without mounting Composer.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import {
+  MENU_EDGE_GAP_PX,
+  MENU_FOOTER_GAP_PX,
+  MENU_INLINE_GAP_PX,
+  addMenuAnchorStyle,
+  addMenuMaxHeight,
+  addMenuSpaces,
+  chooseMenuDirection
+} from '../../lib/composerAddMenuLayout'
 
 function source(path: string): string {
   return readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -369,6 +378,156 @@ describe('composer add menu', () => {
     expect(menu).toContain(
       ':src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"'
     )
+  })
+
+  it('chooses the direction purely by available space (below first, then above, then the larger side)', () => {
+    // 定时任务实测：加号 top=371 bottom=403，topLimit=40、bottomLimit=757
+    // 可用空间（已扣间距与 16 边缘留白）：above = 371-8-40-16 = 307、below = 757-403-4-16 = 334，菜单高 138 → 朝下
+    const cron = addMenuSpaces({ top: 371, bottom: 403 }, { topLimit: 40, bottomLimit: 757 })
+    expect(cron).toEqual({ aboveSpace: 307, belowSpace: 334 })
+    expect(chooseMenuDirection(138, cron.aboveSpace, cron.belowSpace)).toBe('down')
+    // 聊天欢迎页：above = 389-16 = 373、below = 296-16 = 280，菜单高 180 → 两侧都放得下也按下方
+    expect(chooseMenuDirection(180, 373, 280)).toBe('down')
+    // 会话底部：below 84-16 = 68 放不下、above 580-16 = 564 放得下 → 朝上
+    expect(chooseMenuDirection(180, 564, 68)).toBe('up')
+    // 视口 500 时：加号 top=452 bottom=476，topLimit=40 → below = 500-476-4-16 = 4、above = 452-8-40-16 = 388
+    // 菜单高 180 下方放不下 → 朝上
+    const shortViewport = addMenuSpaces({ top: 452, bottom: 476 }, { topLimit: 40, bottomLimit: 500 })
+    expect(shortViewport).toEqual({ aboveSpace: 388, belowSpace: 4 })
+    expect(chooseMenuDirection(180, shortViewport.aboveSpace, shortViewport.belowSpace)).toBe('up')
+    // 下方恰好放得下也算放得下
+    expect(chooseMenuDirection(180, 0, 180)).toBe('down')
+    // 两侧都放不下 → 选空间更大的一侧
+    expect(chooseMenuDirection(300, 200, 84)).toBe('up')
+    expect(chooseMenuDirection(300, 84, 200)).toBe('down')
+    // 两侧都不够且相等 → 朝下
+    expect(chooseMenuDirection(300, 100, 100)).toBe('down')
+    // 上方恰好放得下 → 朝上
+    expect(chooseMenuDirection(180, 180, 0)).toBe('up')
+  })
+
+  it('anchors the menu right under the plus button when down and right above it when up', () => {
+    // 定时任务实测：shell left=286 top=270 bottom=416；加号 left=299 top=371 bottom=403
+    const cronShell = { left: 286, top: 270, right: 1000, bottom: 416 }
+    const cronPlus = { left: 299, top: 371, right: 333, bottom: 403 }
+    // down：top = 403 - 270 + 4 = 137，left = 299 - 286 = 13（紧贴按钮下方 4px）
+    expect(addMenuAnchorStyle('down', cronShell, cronPlus)).toEqual({
+      left: '13px',
+      top: '137px'
+    })
+    // 绝对坐标整体偏移不影响相对 shell 的定位结果
+    expect(
+      addMenuAnchorStyle('down', { ...cronShell, left: 86, top: 70 }, { ...cronPlus, left: 99, top: 171, bottom: 203 })
+    ).toEqual({ left: '13px', top: '137px' })
+
+    // up：聊天会话底部，bottom = shell.bottom - plus.top + 8 = 600 - 556 + 8 = 52，left = 12
+    const chatShell = { left: 0, top: 500, right: 800, bottom: 600 }
+    const chatPlus = { left: 12, top: 556, right: 44, bottom: 580 }
+    expect(addMenuAnchorStyle('up', chatShell, chatPlus)).toEqual({
+      left: '12px',
+      bottom: '52px'
+    })
+    expect(MENU_INLINE_GAP_PX).toBe(4)
+    expect(MENU_FOOTER_GAP_PX).toBe(8)
+  })
+
+  it('computes the max height from the same space that decides the direction (no double edge gap)', () => {
+    const limits = { topLimit: 40, bottomLimit: 768 }
+    // 加号 top=371 bottom=403：below = 768 - 403 - 4 - 16 = 345、above = 371 - 40 - 8 - 16 = 307
+    const spaces = addMenuSpaces({ top: 371, bottom: 403 }, limits)
+    expect(spaces).toEqual({ aboveSpace: 307, belowSpace: 345 })
+    // maxHeight 直接取可用空间（已扣过 16 边缘留白，不再二次扣）
+    expect(addMenuMaxHeight(spaces.belowSpace)).toBe(345)
+    expect(addMenuMaxHeight(spaces.aboveSpace)).toBe(307)
+    expect(MENU_EDGE_GAP_PX).toBe(16)
+    // 放得下 → maxHeight 一定 >= 菜单高度（口径一致，不会被压成 desiredHeight - 16）
+    expect(addMenuMaxHeight(spaces.belowSpace)).toBeGreaterThanOrEqual(138)
+    expect(chooseMenuDirection(138, spaces.aboveSpace, spaces.belowSpace)).toBe('down')
+    // 空间不足时保底 120
+    const crampedBelow = addMenuSpaces({ top: 371, bottom: 403 }, { ...limits, bottomLimit: 410 })
+    expect(crampedBelow.belowSpace).toBe(-13)
+    expect(addMenuMaxHeight(crampedBelow.belowSpace)).toBe(120)
+    const crampedAbove = addMenuSpaces({ top: 100, bottom: 124 }, limits)
+    expect(crampedAbove.aboveSpace).toBe(36)
+    expect(addMenuMaxHeight(crampedAbove.aboveSpace)).toBe(120)
+  })
+
+  it('resolves the direction adaptively and falls back to the shell edge when the plus is missing', () => {
+    expect(menu).toContain('placement?: MenuPlacement')
+    expect(menu).toContain("placement: 'footer'")
+    expect(menu).toContain('resolvedDirection')
+    // 方向完全按空间自适应，不再用 placement 决定
+    expect(menu).toContain("const resolvedDirection = ref<MenuDirection>('down')")
+    expect(menu).toContain('chooseMenuDirection(desiredHeight, aboveSpace, belowSpace)')
+    expect(menu).not.toContain('chooseMenuDirection(props.placement')
+    expect(menu).toContain('addMenuAnchorStyle(direction, shellRect, anchorRect)')
+    // 可用空间与 maxHeight 同口径：都用 addMenuSpaces（已扣间距 + 16 边缘留白），maxHeight 不再二次扣
+    expect(menu).toContain('const { aboveSpace, belowSpace } = addMenuSpaces(anchorRect, { topLimit, bottomLimit })')
+    expect(menu).toContain("maxHeight.value = addMenuMaxHeight(direction === 'down' ? belowSpace : aboveSpace)")
+    expect(menu).not.toContain('MENU_EDGE_GAP_PX')
+    expect(menu).not.toContain('MENU_FOOTER_GAP_PX')
+    expect(menu).not.toContain('MENU_INLINE_GAP_PX')
+    // 期望高度取菜单实测高度与左菜单高度较大值，避免被上一轮 maxHeight 压小后误判
+    expect(menu).toContain('menu.getBoundingClientRect().height')
+    expect(menu).toContain('Math.max(measured, leftPanelHeight.value ?? 0) || 180')
+    // 左菜单高度变化时重算
+    expect(menu).toContain('watch(leftPanelHeight, () => updateMaxHeight())')
+    // 菜单打开期间滚动 / 视口缩放也要重算，并在卸载时清理
+    expect(menu).toContain(
+      "window.addEventListener('scroll', updateMaxHeight, { capture: true, passive: true })"
+    )
+    expect(menu).toContain("window.removeEventListener('scroll', updateMaxHeight, { capture: true })")
+    expect(menu).toContain("window.visualViewport?.addEventListener('resize', updateMaxHeight)")
+    expect(menu).toContain("window.visualViewport?.removeEventListener('resize', updateMaxHeight)")
+    // 根节点对齐与回退 class 跟随解析后的方向
+    expect(menu).toContain('const down = resolvedDirection.value === ')
+    expect(menu).toContain("'items-start top-full left-0 mt-1'")
+    expect(menu).toContain("'items-end bottom-full left-0 mb-2'")
+    const rootIdx = menu.indexOf('ref="menuRef"')
+    const rootTag = menu.slice(menu.lastIndexOf('<div', rootIdx), menu.indexOf('>', rootIdx) + 1)
+    expect(rootTag).toContain(':class="menuPlacementClass"')
+    expect(rootTag).toContain(':style="anchorStyle ?? undefined"')
+    expect(rootTag).not.toContain('bottom-full left-0 z-50 mb-2')
+    // 加号按钮限定为 button[data-composer-add-root] 且宽高 > 0（菜单根节点是 div 也带该属性）
+    expect(menu).toContain("shell.querySelectorAll<HTMLElement>('button[data-composer-add-root]')")
+    expect(menu).toContain('if (rect.width > 0 && rect.height > 0) return button')
+    // 底部界取视口底边与裁剪祖先底边的最小值
+    expect(menu).toContain('let bottomLimit =')
+    expect(menu).toContain('window.innerHeight')
+    expect(menu).toContain('bottomLimit = Math.min(bottomLimit, rect.bottom)')
+    // 找不到加号时回退按偏好方向挂在 shell 边缘，可用空间同样走 addMenuSpaces
+    expect(menu).toContain('const direction = preferredMenuDirection(props.placement)')
+    expect(menu).toContain('const spaces = addMenuSpaces(shellRect, { topLimit, bottomLimit })')
+    expect(menu).toContain('direction === \'down\' ? spaces.belowSpace : spaces.aboveSpace')
+    // 左菜单不再被撑高，只受 maxHeight 约束
+    expect(menu).not.toContain('leftPanelStretchHeight')
+    expect(menu).not.toContain('leftPanelStyle')
+    expect(menu).toContain(':style="maxHeight ? { maxHeight: `${maxHeight}px` } : undefined"')
+  })
+
+  it('passes placement to the add menu from the chat composer and the cron composer', () => {
+    const chatTag = composer.slice(
+      composer.indexOf('<ComposerAddMenu'),
+      composer.indexOf('/>', composer.indexOf('<ComposerAddMenu'))
+    )
+    expect(chatTag).toContain(':placement="props.placement"')
+    const cron = source('../automation/CronJobComposer.vue')
+    const cronTag = cron.slice(
+      cron.indexOf('<ComposerAddMenu'),
+      cron.indexOf('/>', cron.indexOf('<ComposerAddMenu'))
+    )
+    expect(cronTag).toContain('placement="inline"')
+  })
+
+  it('drops the duplicate attach button and the textarea resize handle in the cron composer', () => {
+    const cron = source('../automation/CronJobComposer.vue')
+    expect(cron).not.toContain('cron-composer-attach')
+    expect(cron).not.toContain('<Paperclip')
+    expect(cron).not.toContain('resize-y')
+    expect(cron).toContain('resize-none')
+    // 隐藏 file input 保留，供加号菜单「上传文件」与测试触发
+    expect(cron).toContain('data-testid="cron-composer-file-input"')
+    expect(cron).toContain('openAttachmentPicker()')
   })
 
   it('syncs summons with the conversation API on both web and tauri', () => {

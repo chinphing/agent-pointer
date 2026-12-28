@@ -356,6 +356,8 @@ describe('composer add menu', () => {
 
   it('merges uninstalled market connectors into the menu and installs them on click', () => {
     expect(composer).toContain('listConnectorMarket')
+    // standalone 没有控制面：不请求连接器市场。
+    expect(composer).toContain('platformAuth.isStandalone')
     expect(composer).toContain('installConnectorFromMarket')
     expect(composer).toContain('mergeConnectorsWithMarket')
     expect(composer).toContain('marketConnectorItems')

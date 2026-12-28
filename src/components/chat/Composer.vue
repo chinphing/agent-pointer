@@ -524,10 +524,12 @@ function ensureConnectorsLoaded(): Promise<void> {
           console.error('[composer] load connectors failed', e)
           return null
         }),
-        listConnectorMarket().catch(e => {
-          console.error('[composer] load connector market failed', e)
-          return null
-        })
+        platformAuth.isStandalone
+          ? Promise.resolve(null)
+          : listConnectorMarket().catch(e => {
+              console.error('[composer] load connector market failed', e)
+              return null
+            })
       ])
       if (market) marketConnectorItems.value = market.connectors ?? []
       if (local) localConnectors.value = local

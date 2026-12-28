@@ -64,6 +64,7 @@ vi.mock('../../composables/useAgentUi', () => ({
 
 import SkillsPanel from './SkillsPanel.vue'
 import { useSkillsStore } from '../../stores/skills'
+import { usePlatformAuthStore } from '../../stores/platformAuth'
 
 const mountedApps: Array<ReturnType<typeof createApp>> = []
 
@@ -93,11 +94,11 @@ function pluginSkill(): SkillDef {
   }
 }
 
-function mountPanel(): HTMLElement {
+function mountPanel(pinia: ReturnType<typeof createPinia> = createPinia()): HTMLElement {
   const host = document.createElement('div')
   document.body.append(host)
   const app = createApp(SkillsPanel)
-  app.use(createPinia())
+  app.use(pinia)
   app.use(i18n)
   mountedApps.push(app)
   app.mount(host)
@@ -296,6 +297,18 @@ describe('SkillsPanel 未加载过技能时的兜底刷新（loaded=false）', (
     await settle()
 
     expect(apiState.refreshOrgCatalog).toHaveBeenCalledTimes(1)
+    expect(apiState.reloadSkillMeta).toHaveBeenCalled()
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('standalone 挂载不刷新企业目录与推荐位', async () => {
+    const pinia = createPinia()
+    usePlatformAuthStore(pinia).authMode = 'standalone'
+    const host = mountPanel(pinia)
+    await settle()
+
+    expect(apiState.refreshOrgCatalog).not.toHaveBeenCalled()
+    expect(apiState.getOrgRecommendations).not.toHaveBeenCalled()
     expect(apiState.reloadSkillMeta).toHaveBeenCalled()
     expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
   })

@@ -17,6 +17,7 @@ import type {
 } from '../types/chat'
 import { GENERAL_AGENT_ID } from '../lib/agentUi'
 import { useSettingsStore } from './settings'
+import { usePlatformAuthStore } from './platformAuth'
 import { agentsCache } from '../composables/useAgentUi'
 
 /** 平台技能在设置/注册表里的键：只有稳定 slug（= 后端 `SkillDef.id`）。 */
@@ -179,9 +180,13 @@ export const useSkillsStore = defineStore('skills', () => {
    * 可启用卡片消失、网格重排 → 可见跳变。失败时保留旧值（至少是上一次的正确结果）。
    */
   async function load(options?: { rescan?: boolean }) {
+    // standalone 没有控制面：不请求企业目录（可启用平台技能恒为空）。
+    const availableRequest = usePlatformAuthStore().isStandalone
+      ? Promise.resolve<AvailableOrgSkill[]>([])
+      : listAvailableOrgSkills()
     const [skillsResult, availableResult] = await Promise.allSettled([
       options?.rescan ? reloadSkillMeta() : listSkills(),
-      listAvailableOrgSkills()
+      availableRequest
     ] as const)
     if (skillsResult.status === 'fulfilled') {
       skills.value = skillsResult.value
@@ -198,6 +203,10 @@ export const useSkillsStore = defineStore('skills', () => {
 
   /** 读「可启用」清单：目录里有、本地还没下载的平台技能。 */
   async function loadAvailable() {
+    if (usePlatformAuthStore().isStandalone) {
+      available.value = []
+      return
+    }
     try {
       available.value = await listAvailableOrgSkills()
     } catch (e) {

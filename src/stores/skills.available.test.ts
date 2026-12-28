@@ -35,6 +35,7 @@ vi.mock('../composables/useAgentUi', () => ({
 
 import { useSettingsStore } from './settings'
 import { useSkillsStore } from './skills'
+import { usePlatformAuthStore } from './platformAuth'
 
 function orgSkill(overrides: Partial<AvailableOrgSkill> = {}): AvailableOrgSkill {
   return {
@@ -106,6 +107,16 @@ describe('skills store 可启用清单', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('standalone：load 不请求企业可启用技能清单', async () => {
+    usePlatformAuthStore().authMode = 'standalone'
+    const store = useSkillsStore()
+    await store.load()
+    expect(listAvailableOrgSkills).not.toHaveBeenCalled()
+    expect(listSkills).toHaveBeenCalledTimes(1)
+    expect(store.available).toEqual([])
+    expect(store.loaded).toBe(true)
   })
 
   it('enabledIdsForAgent 读后端解析结果，不再本地合并企业默认技能', async () => {

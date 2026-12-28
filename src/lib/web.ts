@@ -1884,15 +1884,25 @@ export async function revealWebhookSourceToken(
   )
 }
 
-/** 企业插件下发只在桌面端（客户端直连控制面）；Web 端没有这条链路。 */
+/** 企业下发插件目录（含未安装项）：读本地目录缓存，不联网。 */
 export async function listOrgPlugins(): Promise<import('../types/plugin').OrgPluginView[]> {
-  return []
+  return await request<import('../types/plugin').OrgPluginView[]>('/api/plugins/org')
 }
 
-export async function previewOrgPlugin(): Promise<import('../types/plugin').OrgPluginPreview> {
-  throw new Error('企业专家详情仅在桌面端可用')
+/** 未下载企业插件的详情预览（后端解析 zip，不安装；下载包可能较慢）。 */
+export async function previewOrgPlugin(
+  slug: string
+): Promise<import('../types/plugin').OrgPluginPreview> {
+  return await request<import('../types/plugin').OrgPluginPreview>(
+    `/api/plugins/org/${encodeURIComponent(slug)}/preview`,
+    { timeoutMs: 60_000 }
+  )
 }
 
-export async function installOrgPlugin(): Promise<void> {
-  throw new Error('企业专家下发仅在桌面端可用')
+/** 按需安装一个企业插件（下载并落盘，安装后后端会重扫插件目录）。 */
+export async function installOrgPlugin(slug: string): Promise<void> {
+  await request<void>(`/api/plugins/org/${encodeURIComponent(slug)}/install`, {
+    method: 'POST',
+    timeoutMs: 120_000
+  })
 }

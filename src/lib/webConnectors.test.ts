@@ -21,7 +21,10 @@ import {
   getSkillDetailContent,
   orgPluginAvatarPath,
   importConnectorLocal,
-  refreshOrgCatalog
+  refreshOrgCatalog,
+  listOrgPlugins,
+  previewOrgPlugin,
+  installOrgPlugin
 } from './web'
 
 /** 连接器 API 的前端封装：路径、方法与参数编码必须与 pointer-server 路由一致。 */
@@ -163,6 +166,44 @@ describe('web connector API', () => {
 
   it('returns the local org-plugin avatar route with an encoded slug', async () => {
     await expect(orgPluginAvatarPath('a/b')).resolves.toBe('/api/plugins/org/a%2Fb/avatar')
+  })
+
+  it('lists enterprise plugins from GET /api/plugins/org', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify([{ slug: 'workbuddy.remote', name: '远程专家' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    )
+    await expect(listOrgPlugins()).resolves.toEqual([
+      { slug: 'workbuddy.remote', name: '远程专家' }
+    ])
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/plugins/org')
+    expect((init?.method ?? 'GET').toUpperCase()).toBe('GET')
+  })
+
+  it('previews an enterprise plugin via GET /api/plugins/org/:slug/preview', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ description: '专家', tags: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    )
+    await expect(previewOrgPlugin('a/b')).resolves.toEqual({ description: '专家', tags: [] })
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/plugins/org/a%2Fb/preview')
+    expect((init?.method ?? 'GET').toUpperCase()).toBe('GET')
+  })
+
+  it('installs an enterprise plugin via POST /api/plugins/org/:slug/install', async () => {
+    fetchMock.mockImplementation(async () => new Response(null, { status: 204 }))
+    await expect(installOrgPlugin('a/b')).resolves.toBeUndefined()
+    const { url, init } = lastCall()
+    expect(url.pathname).toBe('/api/plugins/org/a%2Fb/install')
+    expect(init?.method).toBe('POST')
   })
 
   it('imports a local connector with a JSON path body', async () => {

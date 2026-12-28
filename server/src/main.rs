@@ -33,7 +33,9 @@ use pointer_core::{
     plugins::manifest::McpServerDecl,
     plugins::registry::PluginView,
     provider::OpenAIProvider,
-    skills::org_sync::{AvailableOrgSkill, OrgSkillInstallStatus},
+    skills::org_sync::{
+        AvailableOrgSkill, OrgPluginPreview, OrgPluginView, OrgSkillInstallStatus,
+    },
     storage,
     workspace_read::WorkspaceMediaBody,
 };
@@ -1043,6 +1045,9 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/plugins", get(list_plugins).post(import_plugin))
         .route("/api/plugins/import-zip", post(import_plugin_zip))
         .route("/api/plugins/discover", post(discover_plugins))
+        .route("/api/plugins/org", get(list_org_plugins))
+        .route("/api/plugins/org/:slug/preview", get(preview_org_plugin))
+        .route("/api/plugins/org/:slug/install", post(install_org_plugin))
         .route("/api/plugins/:plugin_id/avatar", get(plugin_avatar))
         .route("/api/plugins/org/:slug/avatar", get(org_plugin_avatar))
         .route("/api/plugins/:plugin_id/enable", post(enable_plugin))
@@ -1600,6 +1605,10 @@ async fn list_available_skills(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<AvailableOrgSkill>>, ApiError> {
     require_platform_access(&state)?;
+    // standalone 没有控制面：不读旧目录缓存，可启用清单恒为空。
+    if pointer_core::deployment_mode::is_standalone() {
+        return Ok(Json(Vec::new()));
+    }
     let core = state.core.clone();
     // 远端目录 + 本地落盘对比，可能走网络，进阻塞池。
     let skills = spawn_blocking_web(&state, move || core.available_org_skills_for_ui())
@@ -1659,6 +1668,10 @@ async fn refresh_org_catalog(
     State(state): State<ServerState>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
+    // standalone 没有控制面：不发起目录刷新请求，直接视为已是最新。
+    if pointer_core::deployment_mode::is_standalone() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     state
         .core
         .refresh_org_catalog()
@@ -1672,11 +1685,15 @@ async fn get_org_recommendations(
     State(state): State<ServerState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_platform_access(&state)?;
-    use pointer_core::skills::org_sync::{read_catalog_recommended, PackageKind};
-    Ok(Json(serde_json::json!({
-        "skills": read_catalog_recommended(PackageKind::Skill),
-        "experts": read_catalog_recommended(PackageKind::Plugin),
-    })))
+    // standalone 没有控制面：推荐位恒为空，旧目录缓存不展示。
+    if pointer_core::deployment_mode::is_standalone() {
+        return Ok(Json(serde_json::json!({
+            "skills": [],
+            "experts": [],
+        })));
+    }
+    let (skills, experts) = state.core.org_recommendations_for_ui();
+    Ok(Json(serde_json::json!({ "skills": skills, "experts": experts })))
 }
 
 /// 某 agent 的最终技能启用列表（与运行时 `build_plan` 同源）。
@@ -1763,6 +1780,57 @@ async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<Plugi
     Ok(Json(views))
 }
 
+/// 企业下发插件目录（含未安装项）：读本地目录缓存，不联网。
+///
+/// standalone 没有控制面 → 返回空列表（前端也不会请求）。
+async fn list_org_plugins(
+    State(state): State<ServerState>,
+) -> Result<Json<Vec<OrgPluginView>>, ApiError> {
+    require_platform_access(&state)?;
+    if pointer_core::deployment_mode::is_standalone() {
+        return Ok(Json(Vec::new()));
+    }
+    let core = state.core.clone();
+    let views = spawn_blocking_web(&state, move || core.list_org_plugins_for_ui())
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("org plugins task failed: {e}")))?;
+    Ok(Json(views))
+}
+
+/// 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不安装）。
+async fn preview_org_plugin(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Json<OrgPluginPreview>, ApiError> {
+    require_platform_access(&state)?;
+    if pointer_core::deployment_mode::is_standalone() {
+        return Err(ApiError(anyhow::anyhow!("企业专家详情仅在平台模式可用")));
+    }
+    let preview = state
+        .core
+        .preview_org_plugin_for_ui(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(preview))
+}
+
+/// 按需安装一个企业插件（`optional` 的走这里；`default_on` 后台已自动下过）。
+async fn install_org_plugin(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_platform_access(&state)?;
+    if pointer_core::deployment_mode::is_standalone() {
+        return Err(ApiError(anyhow::anyhow!("企业专家下发仅在平台模式可用")));
+    }
+    state
+        .core
+        .install_org_plugin_for_ui(&slug)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- Connector management API ----
 
 async fn list_connectors(
@@ -1812,6 +1880,10 @@ async fn list_connector_market(
     State(state): State<ServerState>,
 ) -> Result<Json<pointer_core::connectors::market::ConnectorMarketCatalog>, ApiError> {
     require_platform_access(&state)?;
+    // standalone 没有控制面：连接器市场为空，不向外部发请求。
+    if pointer_core::deployment_mode::is_standalone() {
+        return Ok(Json(Default::default()));
+    }
     let uid = platform_session_user_id(&state);
     let catalog = state
         .core
@@ -7684,6 +7756,39 @@ mod web_scope_blocking_tests {
             Some("admin"),
             "管理员判定依赖 scoped auth 的 platform_user_id，不能丢"
         );
+    }
+}
+
+#[cfg(test)]
+mod standalone_platform_entry_tests {
+    /// standalone 下平台入口必须短路返回空，且短路要排在读目录缓存 / 阻塞任务之前。
+    #[test]
+    fn standalone_short_circuits_available_skills_and_recommendations() {
+        let source = include_str!("main.rs");
+        for (handler, empty_return) in [
+            ("list_available_skills", "return Ok(Json(Vec::new()));"),
+            ("get_org_recommendations", "\"skills\": [],"),
+        ] {
+            let start = source
+                .find(&format!("async fn {handler}("))
+                .unwrap_or_else(|| panic!("{handler} 不在 main.rs 里了"));
+            let body = &source[start..];
+            let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+            let body = &body[..end];
+            let guard = body
+                .find("if pointer_core::deployment_mode::is_standalone()")
+                .unwrap_or_else(|| panic!("{handler} 缺少 standalone 短路"));
+            let ret = body
+                .find(empty_return)
+                .unwrap_or_else(|| panic!("{handler} standalone 短路未返回空结果"));
+            assert!(guard < ret, "{handler}: 空结果必须在 standalone 短路里返回");
+            if let Some(core) = body.find("state.core") {
+                assert!(
+                    guard < core,
+                    "{handler}: standalone 短路必须排在访问 core 之前"
+                );
+            }
+        }
     }
 }
 

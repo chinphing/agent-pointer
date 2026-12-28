@@ -924,29 +924,8 @@ pub fn list_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginView>, 
 
 // ---- 企业下发插件（按需安装）----
 
-/// 企业目录里的一条插件。`installed=false` 表示只在清单里，还没下载到本地。
-#[derive(serde::Serialize)]
-pub struct OrgPluginView {
-    pub slug: String,
-    pub name: String,
-    #[serde(rename = "pluginId")]
-    pub plugin_id: Option<String>,
-    /// 简介（控制面目录可能不下发，缺省空串）。
-    #[serde(default)]
-    pub description: String,
-    pub version: String,
-    #[serde(rename = "sizeBytes")]
-    pub size_bytes: i64,
-    /// `optional` / `default_on`
-    pub activation: String,
-    pub installed: bool,
-    /// 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。
-    #[serde(rename = "avatarUrl")]
-    pub avatar_url: String,
-    /// 目录随附的详情预览（标签 / 示例问题 / 自带技能）；旧缓存可能没有。
-    #[serde(default)]
-    pub preview: Option<pointer_core::skills::org_sync::OrgPluginPreview>,
-}
+/// 企业目录里的一条插件（视图类型已下沉到 core，与 Web server 共用）。
+pub use pointer_core::skills::org_sync::OrgPluginView;
 
 /// 管理端配置的推荐位（技能 / 专家，有序 slug 列表）。
 #[derive(serde::Serialize)]
@@ -955,41 +934,17 @@ pub struct OrgRecommendationsView {
     pub experts: Vec<String>,
 }
 
-/// 读上次同步下来的推荐位（不联网）。未配置 / 老控制面 → 空列表。
+/// 读上次同步下来的推荐位（不联网）。未配置 / 老控制面 / standalone → 空列表。
 #[tauri::command]
-pub fn get_org_recommendations() -> OrgRecommendationsView {
-    use pointer_core::skills::org_sync::{read_catalog_recommended, PackageKind};
-    OrgRecommendationsView {
-        skills: read_catalog_recommended(PackageKind::Skill),
-        experts: read_catalog_recommended(PackageKind::Plugin),
-    }
+pub fn get_org_recommendations(state: State<'_, Arc<AppState>>) -> OrgRecommendationsView {
+    let (skills, experts) = state.org_recommendations_for_ui();
+    OrgRecommendationsView { skills, experts }
 }
 
 /// 列出企业提供的插件（读上次同步下来的目录缓存，不联网）。
 #[tauri::command]
 pub fn list_org_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<OrgPluginView>, String> {
-    use pointer_core::skills::org_sync::{read_catalog_cache, PackageKind};
-    let installed: std::collections::HashSet<String> =
-        state.plugin_list().iter().map(|r| r.id.clone()).collect();
-    Ok(read_catalog_cache(PackageKind::Plugin)
-        .into_iter()
-        .map(|item| OrgPluginView {
-            installed: item
-                .plugin_id
-                .as_deref()
-                .map(|id| installed.contains(id))
-                .unwrap_or(false),
-            slug: item.slug,
-            name: item.name,
-            plugin_id: item.plugin_id,
-            description: item.description.trim().to_string(),
-            version: item.version,
-            size_bytes: item.size_bytes,
-            activation: item.activation,
-            avatar_url: item.avatar_url.trim().to_string(),
-            preview: item.preview,
-        })
-        .collect())
+    Ok(state.list_org_plugins_for_ui())
 }
 
 /// 企业技能（未安装的「可启用」项）头像：带 Bearer 拉取并缓存到本地，返回本地缓存路径。
@@ -1028,9 +983,9 @@ pub async fn preview_org_plugin(
     state: State<'_, Arc<AppState>>,
     slug: String,
 ) -> Result<pointer_core::skills::org_sync::OrgPluginPreview, String> {
-    use pointer_core::skills::org_sync::{preview_package, PackageKind};
     crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
-    preview_package(state.platform_auth.as_ref(), PackageKind::Plugin, &slug)
+    state
+        .preview_org_plugin_for_ui(&slug)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -1041,14 +996,10 @@ pub async fn install_org_plugin(
     state: State<'_, Arc<AppState>>,
     slug: String,
 ) -> Result<(), String> {
-    use pointer_core::skills::org_sync::{install_package, PackageKind};
-    install_package(state.platform_auth.as_ref(), PackageKind::Plugin, &slug)
+    state
+        .install_org_plugin_for_ui(&slug)
         .await
-        .map_err(|e| e.to_string())?;
-    let (env, _user_env) = state.settings_user_env().map_err(|e| e.to_string())?;
-    state.plugins.scan_bound().map_err(|e| e.to_string())?;
-    state.apply_plugins(Some(&env));
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

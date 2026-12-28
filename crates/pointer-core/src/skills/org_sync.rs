@@ -682,6 +682,31 @@ pub struct OrgPluginPreview {
     pub category_id: Option<String>,
 }
 
+/// 企业目录里的一条插件。`installed=false` 表示只在清单里，还没下载到本地。
+///
+/// 桌面端 Tauri 命令与 Web server 共用同一份视图，避免两端字段 / 序列化漂移。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgPluginView {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
+    /// 简介（控制面目录可能不下发，缺省空串）。
+    #[serde(default)]
+    pub description: String,
+    pub version: String,
+    pub size_bytes: i64,
+    /// `optional` / `default_on`
+    pub activation: String,
+    pub installed: bool,
+    /// 控制面头像地址（`/auth/partner/plugins/<slug>/<version>/avatar`）；没有头像时为空串。
+    pub avatar_url: String,
+    /// 目录随附的详情预览（标签 / 示例问题 / 自带技能）；旧缓存可能没有。
+    #[serde(default)]
+    pub preview: Option<OrgPluginPreview>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ManifestEntry {
     remote_hash: String,

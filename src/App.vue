@@ -148,9 +148,16 @@ onMounted(() => {
       }
       await channelAccess.load()
       // 启动时先刷新企业目录元数据（只拉元数据，不下载包），让技能页复用内存数据时目录仍是最新。
-      // 失败不阻断启动；仅登录后执行一次。
-      await refreshOrgCatalog().catch(() => {})
-      await Promise.all([skills.load(), plugins.load(), orgRecommendations.load(true)])
+      // 失败不阻断启动；仅登录后执行一次。standalone 没有控制面：不请求企业目录 / 推荐位。
+      const standalone = platformAuth.isStandalone
+      if (!standalone) {
+        await refreshOrgCatalog().catch(() => {})
+      }
+      await Promise.all([
+        skills.load(),
+        plugins.load(),
+        standalone ? Promise.resolve() : orgRecommendations.load(true)
+      ])
       await checkExternalSkillsOnBoot()
       await chat.init()
       // One-shot, failure-safe: fold the legacy localStorage turn-elapsed blob

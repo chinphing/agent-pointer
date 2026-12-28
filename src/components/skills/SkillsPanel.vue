@@ -13,6 +13,7 @@ import { isTauriRuntime } from '../../lib/runtime'
 import { skillAvatarSrc, skillOrgAvatarSrc } from '../../lib/summonAvatars'
 import { skillCategoriesFor, skillCategoryLabel } from '../../lib/catalogCategories'
 import { useOrgRecommendationsStore } from '../../stores/orgRecommendations'
+import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { usePinnedSkills } from '../../lib/pinned'
 import type { AvailableOrgSkill, SkillDef, SkillDetailContent } from '../../types/chat'
 
@@ -31,6 +32,7 @@ type EnabledFilter = 'all' | 'enabled' | 'disabled'
 
 const skills = useSkillsStore()
 const orgRecommendations = useOrgRecommendationsStore()
+const platformAuth = usePlatformAuthStore()
 const pinned = usePinnedSkills()
 const q = ref('')
 const importing = ref(false)
@@ -64,14 +66,17 @@ onMounted(async () => {
       await skills.loadEffectiveIds(currentAgentId.value)
     }
     // 推荐位通常已随启动加载；单测 / 直接挂载时兜底拉一次。
-    void orgRecommendations.load()
+    // standalone 没有控制面：不展示企业推荐位。
+    if (!platformAuth.isStandalone) void orgRecommendations.load()
     return
   }
   // 还没走过启动加载（如单测直接挂载）：退回全量刷新。
   // 先拉一次企业目录元数据（只拉元数据，不下载包）；失败不阻断本地列表。
-  await refreshOrgCatalog().catch(() => {})
+  if (!platformAuth.isStandalone) {
+    await refreshOrgCatalog().catch(() => {})
+  }
   // 目录刷新后再读推荐位（读本地缓存，不联网）。
-  void orgRecommendations.load(true)
+  if (!platformAuth.isStandalone) void orgRecommendations.load(true)
   await refreshSkills()
 })
 

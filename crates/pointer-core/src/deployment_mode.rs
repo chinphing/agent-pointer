@@ -117,9 +117,43 @@ pub fn deployment_mode() -> &'static str {
 }
 
 fn resolved_mode() -> DeploymentMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MODE.with(|cell| cell.get()) {
+        return mode;
+    }
     match try_deployment_mode() {
         Some(mode) => mode,
         None => unresolved_mode(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MODE: std::cell::Cell<Option<DeploymentMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 测试用：在当前线程临时覆盖档位，`Drop` 时恢复。
+///
+/// 单测进程里的 `MODE` 是全局的（部分用例会 `init_from_env()`），并行跑时
+/// 全局改档位会串味；需要指定档位的用例用这个 guard 做线程级覆盖。
+#[cfg(test)]
+pub struct TestModeGuard {
+    prev: Option<DeploymentMode>,
+}
+
+#[cfg(test)]
+impl TestModeGuard {
+    pub fn enter(mode: DeploymentMode) -> Self {
+        let prev = TEST_MODE.with(|cell| cell.replace(Some(mode)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestModeGuard {
+    fn drop(&mut self) {
+        TEST_MODE.with(|cell| cell.set(self.prev));
     }
 }
 

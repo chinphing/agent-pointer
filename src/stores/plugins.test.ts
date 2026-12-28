@@ -15,6 +15,7 @@ vi.mock('../lib/api', () => ({
 }))
 
 import { usePluginsStore } from './plugins'
+import { usePlatformAuthStore } from './platformAuth'
 
 function localPlugin(overrides: Partial<PluginView> = {}): PluginView {
   return {
@@ -119,6 +120,21 @@ describe('plugins store', () => {
     org.resolve([orgPlugin()])
     await Promise.all([first, second])
     expect(store.loaded).toBe(true)
+  })
+
+  it('standalone：跳过企业目录刷新与企业专家列表，仅拉本地插件', async () => {
+    usePlatformAuthStore().authMode = 'standalone'
+    const store = usePluginsStore()
+    await store.load({ refreshCatalog: true })
+    expect(refreshOrgCatalog).not.toHaveBeenCalled()
+    expect(listOrgPlugins).not.toHaveBeenCalled()
+    expect(listPlugins).toHaveBeenCalledTimes(1)
+    expect(store.loaded).toBe(true)
+    expect(store.availableOrgPlugins).toEqual([])
+
+    // standalone 不发起企业专家安装请求。
+    await expect(store.install('workbuddy.remote')).resolves.toBeUndefined()
+    expect(installOrgPlugin).not.toHaveBeenCalled()
   })
 
   it('install 安装后重拉列表，并返回安装好的本地专家', async () => {

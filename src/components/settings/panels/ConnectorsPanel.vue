@@ -8,6 +8,7 @@ import PanelSearch from '../PanelSearch.vue'
 import PanelTabs from '../PanelTabs.vue'
 import { openExternalUrl } from '../../../lib/openExternalUrl'
 import { isTauriRuntime } from '../../../lib/runtime'
+import { usePlatformAuthStore } from '../../../stores/platformAuth'
 import { connectorAvatarSrc, connectorMarketAvatarSrc } from '../../../lib/summonAvatars'
 import {
   listConnectors,
@@ -36,6 +37,9 @@ import type {
 const { t } = useI18n()
 
 const isDesktop = isTauriRuntime()
+const platformAuth = usePlatformAuthStore()
+/** standalone 没有控制面：隐藏并跳过连接器市场。 */
+const isStandalone = computed(() => platformAuth.isStandalone)
 
 const POLL_INTERVAL_MS = 2000
 /** OAuth 后台等待 loopback 回调的最长时间（与后端 180s 超时对齐）。 */
@@ -308,6 +312,13 @@ function connectorAvatarFor(c: ConnectorView): string | null {
 
 /** 拉取连接器市场目录；失败只记录市场错误，不影响本地列表。 */
 async function loadMarketCatalog() {
+  // standalone 没有控制面：不请求市场目录，也不展示市场入口。
+  if (isStandalone.value) {
+    marketCatalog.value = null
+    marketError.value = ''
+    marketLoading.value = false
+    return
+  }
   marketLoading.value = true
   marketError.value = ''
   try {
@@ -1074,7 +1085,7 @@ function closeAuthModal() {
     <PanelTabs v-model="statusFilter" :tabs="statusTabs" />
 
     <div
-      v-if="marketError"
+      v-if="!isStandalone && marketError"
       class="flex items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
     >
       <span class="min-w-0 truncate">{{ marketError }}</span>
@@ -1086,7 +1097,10 @@ function closeAuthModal() {
         {{ t('settings.connectors.marketRetry') }}
       </button>
     </div>
-    <div v-else-if="marketLoading && !marketCatalog" class="text-xs text-muted">
+    <div
+      v-else-if="!isStandalone && marketLoading && !marketCatalog"
+      class="text-xs text-muted"
+    >
       {{ t('settings.connectors.marketLoading') }}
     </div>
 

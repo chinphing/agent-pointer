@@ -149,6 +149,19 @@ describe('ConnectorsPanel wiring', () => {
     expect(mount).toContain('void refresh()')
   })
 
+  it('skips the connector market in standalone and hides its banners', () => {
+    const start = panel.indexOf('async function loadMarketCatalog')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const body = panel.slice(start, panel.indexOf('async function refresh()', start))
+    const guard = body.indexOf('if (isStandalone.value)')
+    const request = body.indexOf('listConnectorMarket()')
+    expect(guard).toBeGreaterThanOrEqual(0)
+    expect(request).toBeGreaterThan(guard)
+    expect(panel).toContain('const isStandalone = computed(() => platformAuth.isStandalone)')
+    expect(panel).toContain('!isStandalone && marketError')
+    expect(panel).toContain('!isStandalone && marketLoading && !marketCatalog')
+  })
+
   it('only fetches CLI status for enabled connectors on initial load', () => {
     const start = panel.indexOf('function fetchEnabledCliStatuses')
     expect(start).toBeGreaterThanOrEqual(0)

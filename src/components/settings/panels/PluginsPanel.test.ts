@@ -43,6 +43,7 @@ vi.mock('../../../stores/chat', () => ({
 
 import PluginsPanel from './PluginsPanel.vue'
 import { usePluginsStore } from '../../../stores/plugins'
+import { usePlatformAuthStore } from '../../../stores/platformAuth'
 
 const sfc = readFileSync('src/components/settings/panels/PluginsPanel.vue', 'utf8')
 /** 列表与推荐区共用的专家卡片模板：卡片级标记与按钮都在这里。 */
@@ -333,10 +334,11 @@ function defaultRecommendations(): { skills: string[]; experts: string[] } {
   }
 }
 
-function mountPanelWithPinia(): { host: HTMLElement; pinia: ReturnType<typeof createPinia> } {
+function mountPanelWithPinia(
+  pinia: ReturnType<typeof createPinia> = createPinia()
+): { host: HTMLElement; pinia: ReturnType<typeof createPinia> } {
   const host = document.createElement('div')
   document.body.append(host)
-  const pinia = createPinia()
   const app = createApp(PluginsPanel)
   app.use(pinia)
   app.use(i18n)
@@ -619,6 +621,18 @@ describe('PluginsPanel 置顶', () => {
 })
 
 describe('PluginsPanel 推荐专家区', () => {
+  it('standalone 不请求推荐位接口，也不展示推荐区', async () => {
+    const pinia = createPinia()
+    usePlatformAuthStore(pinia).authMode = 'standalone'
+    const { host } = mountPanelWithPinia(pinia)
+    await settle()
+
+    expect(apiState.getOrgRecommendations).not.toHaveBeenCalled()
+    expect(apiState.listOrgPlugins).not.toHaveBeenCalled()
+    expect(apiState.refreshOrgCatalog).not.toHaveBeenCalled()
+    expect(host.querySelector('[data-recommended-experts]')).toBeNull()
+  })
+
   it('按管理端配置顺序展示全部推荐专家，没有「换一批」', async () => {
     const host = mountPanel()
     await settle()

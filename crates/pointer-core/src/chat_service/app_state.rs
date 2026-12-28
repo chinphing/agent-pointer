@@ -3643,6 +3643,10 @@ impl AppState {
     pub fn available_org_skills_for_ui(
         &self,
     ) -> anyhow::Result<Vec<crate::skills::org_sync::AvailableOrgSkill>> {
+        // standalone 没有控制面：旧目录缓存也不得露出平台技能。
+        if crate::deployment_mode::is_standalone() {
+            return Ok(Vec::new());
+        }
         let (env, _user_env) = self.settings_user_env()?;
         let uid = self.settings_scope_uid()?;
         let present: std::collections::HashSet<String> = self
@@ -3770,6 +3774,84 @@ impl AppState {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// 企业下发插件目录（含未安装项）：读本地目录缓存并叠加当前用户已安装状态，不联网。
+    pub fn list_org_plugins_for_ui(&self) -> Vec<crate::skills::org_sync::OrgPluginView> {
+        use crate::skills::org_sync::{read_catalog_cache, OrgPluginView, PackageKind};
+        // standalone 没有控制面：旧目录缓存也不得露出企业专家。
+        if crate::deployment_mode::is_standalone() {
+            return Vec::new();
+        }
+        let installed: std::collections::HashSet<String> =
+            self.plugin_list().iter().map(|r| r.id.clone()).collect();
+        read_catalog_cache(PackageKind::Plugin)
+            .into_iter()
+            .map(|item| OrgPluginView {
+                installed: item
+                    .plugin_id
+                    .as_deref()
+                    .map(|id| installed.contains(id))
+                    .unwrap_or(false),
+                slug: item.slug,
+                name: item.name,
+                plugin_id: item.plugin_id,
+                description: item.description.trim().to_string(),
+                version: item.version,
+                size_bytes: item.size_bytes,
+                activation: item.activation,
+                avatar_url: item.avatar_url.trim().to_string(),
+                preview: item.preview,
+            })
+            .collect()
+    }
+
+    /// 管理端配置的技能 / 专家推荐位（读本地目录缓存，不联网）。
+    ///
+    /// standalone 没有控制面：直接返回空列表，旧目录缓存不展示。
+    pub fn org_recommendations_for_ui(&self) -> (Vec<String>, Vec<String>) {
+        use crate::skills::org_sync::{read_catalog_recommended, PackageKind};
+        if crate::deployment_mode::is_standalone() {
+            return (Vec::new(), Vec::new());
+        }
+        (
+            read_catalog_recommended(PackageKind::Skill),
+            read_catalog_recommended(PackageKind::Plugin),
+        )
+    }
+
+    /// 未下载企业插件的详情预览（从包内 manifest / SKILL.md 解析，不安装）。
+    ///
+    /// 桌面端与 Web server 共用：鉴权走 [`Self::active_platform_auth`]（Web 端取请求
+    /// 作用域会话，桌面端回落到进程级会话）。
+    pub async fn preview_org_plugin_for_ui(
+        &self,
+        slug: &str,
+    ) -> anyhow::Result<crate::skills::org_sync::OrgPluginPreview> {
+        let auth = self.active_platform_auth();
+        crate::skills::org_sync::preview_package(
+            auth.as_ref(),
+            crate::skills::org_sync::PackageKind::Plugin,
+            slug,
+        )
+        .await
+    }
+
+    /// 按需安装一个企业插件（`optional` 的走这里；`default_on` 后台已自动下过）。
+    ///
+    /// 安装后重扫插件目录并应用，让新专家立刻出现在本地插件列表里。
+    pub async fn install_org_plugin_for_ui(&self, slug: &str) -> anyhow::Result<()> {
+        let auth = self.active_platform_auth();
+        crate::skills::org_sync::install_package(
+            auth.as_ref(),
+            crate::skills::org_sync::PackageKind::Plugin,
+            slug,
+        )
+        .await?;
+        let (env, _user_env) = self.settings_user_env()?;
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
+        Ok(())
     }
 
     /// 设置页 zip 导入：写入当前用户 `skills/user` 并刷新注册表。
@@ -4548,7 +4630,9 @@ impl AppState {
         if added.is_empty() && removed.is_empty() {
             return;
         }
-        let auth = self.platform_auth.clone();
+        // Web platform 的登录态在请求作用域里（task-local），全局 `platform_auth`
+        // 在 web 请求线程里是未登录状态；必须取当前作用域的 auth 再带进下载线程。
+        let auth = self.active_platform_auth();
         let skills = self.skills_for(uid);
         let uid = uid.to_string();
         // 设置保存是同步命令（桌面端不一定在 tokio 上下文里），这里用一条短命线程跑
@@ -8214,6 +8298,186 @@ mod skills_ui_bind_tests {
     }
 
     #[test]
+    fn list_org_plugins_for_ui_reads_catalog_cache_and_maps_fields() {
+        let _guard = isolate_app_data_dir();
+        let _mode = crate::deployment_mode::TestModeGuard::enter(
+            crate::deployment_mode::DeploymentMode::Platform,
+        );
+        let state = desktop_state("org-plugins-user");
+        // 空缓存 → 空列表。
+        assert!(state.list_org_plugins_for_ui().is_empty());
+
+        let cache = crate::skills::org_sync::org_plugins_cache_dir().expect("org plugins cache");
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            r#"{
+                "plugins": [{
+                    "slug": "workbuddy.remote",
+                    "name": "远程专家",
+                    "pluginId": "workbuddy.remote",
+                    "description": "  远程简介  ",
+                    "version": "1.2.3",
+                    "hash": "h1",
+                    "sizeBytes": 4096,
+                    "activation": "optional",
+                    "url": "/x",
+                    "avatarUrl": "  /auth/partner/plugins/workbuddy.remote/1.2.3/avatar  "
+                }],
+                "recommended": ["workbuddy.remote"]
+            }"#,
+        )
+        .expect("write catalog");
+
+        let listed = state.list_org_plugins_for_ui();
+        assert_eq!(listed.len(), 1, "expected one plugin, got {listed:?}");
+        let view = &listed[0];
+        assert_eq!(view.slug, "workbuddy.remote");
+        assert_eq!(view.plugin_id.as_deref(), Some("workbuddy.remote"));
+        assert_eq!(view.description, "远程简介");
+        assert_eq!(view.size_bytes, 4096);
+        assert_eq!(view.activation, "optional");
+        assert!(!view.installed, "未安装到本地时 installed 应为 false");
+        assert_eq!(
+            view.avatar_url,
+            "/auth/partner/plugins/workbuddy.remote/1.2.3/avatar"
+        );
+        // platform 模式下推荐位正常透传。
+        let (skills, experts) = state.org_recommendations_for_ui();
+        assert!(skills.is_empty());
+        assert_eq!(experts, vec!["workbuddy.remote".to_string()]);
+    }
+
+    /// standalone 没有控制面：即使残留旧目录缓存，企业专家 / 可启用技能 / 推荐位都返回空。
+    #[test]
+    fn standalone_hides_org_catalog_lists_and_recommendations() {
+        let _guard = isolate_app_data_dir();
+        let _mode = crate::deployment_mode::TestModeGuard::enter(
+            crate::deployment_mode::DeploymentMode::Standalone,
+        );
+        let state = desktop_state("standalone-org-user");
+
+        let plugin_cache = crate::skills::org_sync::org_plugins_cache_dir().expect("plugin cache");
+        std::fs::write(
+            plugin_cache.join(".org_catalog.json"),
+            r#"{"plugins":[{"slug":"workbuddy.remote","name":"远程专家","pluginId":"workbuddy.remote","version":"1.0.0"}],"recommended":["workbuddy.remote"]}"#,
+        )
+        .expect("write plugin catalog");
+        let skill_cache = crate::skills::external::org_skills_cache_dir().expect("skill cache");
+        std::fs::write(
+            skill_cache.join(".org_catalog.json"),
+            r#"{"skills":[{"slug":"travel","name":"travel","version":"1.0.0","hash":"h1","url":"/x"}],"recommended":["travel"]}"#,
+        )
+        .expect("write skill catalog");
+
+        assert!(
+            state.list_org_plugins_for_ui().is_empty(),
+            "standalone 不得露出旧缓存里的企业专家"
+        );
+        assert!(
+            state
+                .available_org_skills_for_ui()
+                .expect("available org skills")
+                .is_empty(),
+            "standalone 不得露出旧缓存里的可启用平台技能"
+        );
+        let (skills, experts) = state.org_recommendations_for_ui();
+        assert!(skills.is_empty(), "standalone 技能推荐位必须为空: {skills:?}");
+        assert!(
+            experts.is_empty(),
+            "standalone 专家推荐位必须为空: {experts:?}"
+        );
+    }
+
+    /// Web platform 的登录态在请求作用域里；启用平台技能后的后台下载必须带
+    /// 作用域 auth（全局 `platform_auth` 在 web 请求线程里是未登录）。
+    #[tokio::test]
+    async fn enabling_platform_skill_downloads_with_request_scoped_auth() {
+        use std::sync::Arc;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = isolate_app_data_dir();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg.zip"))
+            .and(header("authorization", "Bearer scoped-token"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let cache = crate::skills::external::org_skills_cache_dir().expect("org cache");
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            r#"{"skills":[{"slug":"travel","name":"travel","version":"1.0.0","hash":"h1","url":"/pkg.zip"}]}"#,
+        )
+        .expect("write catalog");
+
+        let state = AppState::new();
+        assert!(
+            state.platform_auth.access_token().is_none(),
+            "全局 auth 未登录，模拟 web 请求线程"
+        );
+
+        let scoped = Arc::new(crate::platform_auth::PlatformAuthManager::new());
+        scoped.set_request_base_for_test(server.uri());
+        scoped.set_session(PlatformSession {
+            access_token: "scoped-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: "agent-1".into(),
+            user: PlatformUserSummary {
+                id: "scoped-user".into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+
+        let mut incoming = crate::models::UserSettings::default();
+        incoming.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "travel".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
+        crate::web_request_auth::run_scoped(
+            scoped,
+            crate::platform_auth::PlatformLoginCredentials::default(),
+            crate::web_request_auth::WebSessionAuthKind::Platform,
+            || async {
+                state
+                    .update_user_settings_for(Some("scoped-user"), incoming)
+                    .expect("save settings");
+            },
+        )
+        .await;
+
+        let mut seen = false;
+        for _ in 0..100 {
+            let requests = server.received_requests().await.unwrap_or_default();
+            if requests.iter().any(|req| {
+                req.url.path() == "/pkg.zip"
+                    && req
+                        .headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("Bearer scoped-token")
+            }) {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            seen,
+            "启用平台技能的下载必须带请求作用域登录态，而不是全局未登录 auth"
+        );
+    }
+
+    #[test]
     fn org_skill_install_status_matches_registry_id_directly() {
         let _guard = isolate_app_data_dir();
         let uid = "install-status-user";
@@ -8384,6 +8648,9 @@ mod skills_ui_bind_tests {
     #[test]
     fn mount_point_view_lists_shared_package_through_overlay() {
         let _guard = isolate_app_data_dir();
+        let _mode = crate::deployment_mode::TestModeGuard::enter(
+            crate::deployment_mode::DeploymentMode::Platform,
+        );
         let _tier = SandboxTierEnvGuard::enter("headless");
         let uid = "mount-point-overlay-user";
 

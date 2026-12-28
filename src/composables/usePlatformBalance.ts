@@ -1,6 +1,5 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { getCloudPlatformMe } from '../lib/cloudAgents'
-import { isTauriRuntime } from '../lib/runtime'
 import { usePlatformAuthStore } from '../stores/platformAuth'
 
 export const LOW_PLATFORM_BALANCE_YUAN = 10
@@ -11,16 +10,12 @@ export function isLowPlatformBalance(balance: string | null | undefined): boolea
   return Number.isFinite(value) && value >= 0 && value < LOW_PLATFORM_BALANCE_YUAN
 }
 
-export function shouldShowPlatformBalance(
-  isDesktopRuntime: boolean,
-  isStandalone: boolean,
-  loggedIn: boolean
-): boolean {
-  return isDesktopRuntime && !isStandalone && loggedIn
+export function shouldShowPlatformBalance(isStandalone: boolean, loggedIn: boolean): boolean {
+  return !isStandalone && loggedIn
 }
 
 /**
- * Desktop-only account balance for small persistent UI surfaces.
+ * Platform account balance for small persistent UI surfaces (desktop and web).
  * Fetch failures deliberately stay silent so the rest of the app remains usable.
  */
 export function usePlatformBalance() {
@@ -30,11 +25,7 @@ export function usePlatformBalance() {
   let requestId = 0
 
   const visible = computed(() =>
-    shouldShowPlatformBalance(
-      isTauriRuntime(),
-      platformAuth.isStandalone,
-      platformAuth.session.logged_in
-    )
+    shouldShowPlatformBalance(platformAuth.isStandalone, platformAuth.session.logged_in)
   )
   const lowBalance = computed(() => isLowPlatformBalance(balance.value))
   const exhausted = computed(() => visible.value && platformAuth.tokenQuotaExhausted)

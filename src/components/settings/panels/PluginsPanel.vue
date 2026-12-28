@@ -22,6 +22,7 @@ import { showScrollbarWhileScrolling } from '../../../lib/autoHideScrollbar'
 import { useSkillsStore } from '../../../stores/skills'
 import { usePluginsStore } from '../../../stores/plugins'
 import { useOrgRecommendationsStore } from '../../../stores/orgRecommendations'
+import { usePlatformAuthStore } from '../../../stores/platformAuth'
 import { useChatStore } from '../../../stores/chat'
 import {
   orgPluginAvatarPath,
@@ -54,6 +55,7 @@ const external = ref<ExternalPluginsProbeResult | null>(null)
 const probingExternal = ref(false)
 const skillsStore = useSkillsStore()
 const orgRecommendations = useOrgRecommendationsStore()
+const platformAuth = usePlatformAuthStore()
 const chat = useChatStore()
 const zipInput = ref<HTMLInputElement | null>(null)
 /** 当前展开详情的插件 id（空 = 全部收起）。 */
@@ -592,8 +594,8 @@ async function loadPanel(silent = false) {
   try {
     await pluginsStore.load({ refreshCatalog: true })
   } finally {
-    // 目录刷新后再读推荐位（读本地缓存，不联网）。
-    void orgRecommendations.load(true)
+    // 目录刷新后再读推荐位（读本地缓存，不联网）。standalone 没有控制面：不请求推荐位。
+    if (!platformAuth.isStandalone) void orgRecommendations.load(true)
     if (!silent) loading.value = false
   }
 }

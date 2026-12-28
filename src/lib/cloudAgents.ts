@@ -1,4 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
+import { isTauriRuntime } from './runtime'
+import { getPlatformMe as getWebPlatformMe } from './web'
 
 /**
  * 控制面的 `/auth/me` 视图。云主机商城已下线，这里只剩账户余额/额度信息，
@@ -11,5 +13,8 @@ export interface PlatformMe {
 }
 
 export async function getCloudPlatformMe(): Promise<PlatformMe> {
-  return await invoke<PlatformMe>('get_cloud_platform_me')
+  if (isTauriRuntime()) {
+    return await invoke<PlatformMe>('get_cloud_platform_me')
+  }
+  return await getWebPlatformMe()
 }

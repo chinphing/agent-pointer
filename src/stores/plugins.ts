@@ -7,6 +7,7 @@ import {
   refreshOrgCatalog
 } from '../lib/api'
 import type { OrgPluginView, PluginView } from '../types/plugin'
+import { usePlatformAuthStore } from './platformAuth'
 
 /**
  * 专家插件目录（本地已装 + 企业提供）。
@@ -32,9 +33,11 @@ export const usePluginsStore = defineStore('plugins', () => {
   let loadPromise: Promise<void> | null = null
 
   async function fetchLists() {
+    // standalone 没有控制面：不请求企业目录，企业专家列表恒为空。
+    const standalone = usePlatformAuthStore().isStandalone
     const [localResult, orgResult] = await Promise.allSettled([
       listPlugins(),
-      listOrgPlugins()
+      standalone ? Promise.resolve<OrgPluginView[]>([]) : listOrgPlugins()
     ] as const)
     let ok = false
     if (localResult.status === 'fulfilled') {
@@ -61,7 +64,7 @@ export const usePluginsStore = defineStore('plugins', () => {
     loading.value = true
     loadPromise = (async () => {
       try {
-        if (options?.refreshCatalog) {
+        if (options?.refreshCatalog && !usePlatformAuthStore().isStandalone) {
           await refreshOrgCatalog().catch(() => {})
         }
         const ok = await fetchLists()
@@ -86,6 +89,8 @@ export const usePluginsStore = defineStore('plugins', () => {
    */
   async function install(slug: string): Promise<PluginView | undefined> {
     if (installing.value) return undefined
+    // standalone 没有企业下发链路，直接跳过安装请求。
+    if (usePlatformAuthStore().isStandalone) return undefined
     const org = orgPlugins.value.find(plugin => plugin.slug === slug)
     const before = new Set(plugins.value.map(plugin => plugin.pluginId))
     installing.value = slug

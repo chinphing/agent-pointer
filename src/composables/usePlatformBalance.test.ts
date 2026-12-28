@@ -6,11 +6,11 @@ import {
 } from './usePlatformBalance'
 
 describe('platform balance display rules', () => {
-  it('shows only for a logged-in desktop platform account', () => {
-    expect(shouldShowPlatformBalance(true, false, true)).toBe(true)
-    expect(shouldShowPlatformBalance(false, false, true)).toBe(false)
-    expect(shouldShowPlatformBalance(true, true, true)).toBe(false)
-    expect(shouldShowPlatformBalance(true, false, false)).toBe(false)
+  it('shows for a logged-in platform account on desktop and web, hidden on standalone', () => {
+    expect(shouldShowPlatformBalance(false, true)).toBe(true)
+    expect(shouldShowPlatformBalance(true, true)).toBe(false)
+    expect(shouldShowPlatformBalance(false, false)).toBe(false)
+    expect(shouldShowPlatformBalance(true, false)).toBe(false)
   })
 
   it('marks finite non-negative balances below the shared threshold as low', () => {

@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { getOrgRecommendations } from '../lib/api'
+import { usePlatformAuthStore } from './platformAuth'
 
 /**
  * 管理端配置的技能 / 专家推荐位（有序 slug 列表）。
@@ -16,6 +17,13 @@ export const useOrgRecommendationsStore = defineStore('orgRecommendations', () =
   let pending: Promise<void> | null = null
 
   async function load(force = false): Promise<void> {
+    // standalone 没有控制面：不请求推荐位接口，旧缓存也不展示。
+    if (usePlatformAuthStore().isStandalone) {
+      skills.value = []
+      experts.value = []
+      loaded.value = true
+      return
+    }
     if (loaded.value && !force) return
     if (pending) return pending
     pending = (async () => {

@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { effectScope, type Ref } from 'vue'
 import { measureRenderedRowSlack } from './virtualRowSlack'
 import { MESSAGE_VIRTUAL_ROW_ESTIMATE } from './messageVirtualization'
+import { formatStackFrames } from './jsonParseProbe'
 import {
   createLayoutSampleGate,
   PERF_ACTIVITY_COMPOSER_DRAFT_FLUSH,
@@ -1131,9 +1132,17 @@ describe('renderPerf JSON.parse meter', () => {
     expect(stats.calls).toBeGreaterThanOrEqual(1)
     expect(stats.slowTotal).toBeGreaterThanOrEqual(1)
     // The whole point: the HUD row carries a readable call site, not just a
-    // duration — and this parse is made from this very test file.
-    const ownCall = stats.slow.find(sample => /renderPerf\.test\.ts:\d+/.test(sample.frames[0] ?? ''))
+    // duration — and this parse is made from this very test file. Only the file
+    // part is compared against a frame captured here: the stack's shape depends
+    // on how the tests run (`src/...` under vite-node, a bundled asset when the
+    // suite runs against a build), so no file name is hard-coded.
+    const frameFile = (frame: string): string => frame.replace(/:\d+$/, '')
+    const ownFile = frameFile(formatStackFrames(new Error().stack)[0] ?? '')
+    expect(ownFile).not.toBe('')
+    expect(ownFile).toMatch(/\.[^./]+$/)
+    const ownCall = stats.slow.find(sample => frameFile(sample.frames[0] ?? '') === ownFile)
     expect(ownCall).toBeDefined()
+    expect(ownCall?.frames[0]).toMatch(/:\d+$/)
     expect(ownCall?.chars).toBe(7)
     expect(ownCall?.frames.join(' ')).not.toContain('jsonParseProbe')
   })

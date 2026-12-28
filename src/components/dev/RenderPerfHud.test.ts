@@ -19,6 +19,7 @@ import {
 import type { MemoryGaugeReading } from '../../lib/memoryProbe'
 import { CLIPBOARD_FEEDBACK_MS } from '../../lib/clipboardText'
 import { MESSAGE_VIRTUAL_ROW_ESTIMATE } from '../../lib/messageVirtualization'
+import { formatStackFrames } from '../../lib/jsonParseProbe'
 import {
   EMPTY_RESIDENCY_CHAT,
   RESIDENCY_CACHES,
@@ -447,7 +448,16 @@ describe('RenderPerfHud JSON.parse meter rows', () => {
     const text = hudText()
     expect(text).toMatch(/parse calls \d+  total [\d.]+ms  max [\d.]+ms  chars [\d.km]+  slow \d+/)
     // The row that answers "which JS path parsed this": this very test file.
-    expect(text).toMatch(/parse #\d+ [\d.]+ms 7 ch\s+\S*RenderPerfHud\.test\.ts:\d+/)
+    // Only the file part is compared against a frame captured here — the
+    // stack's shape depends on how the tests run (`src/...` under vite-node, a
+    // bundled asset against a build), so no file name is hard-coded.
+    const frameFile = (frame: string): string => frame.replace(/:\d+$/, '')
+    const ownFile = frameFile(formatStackFrames(new Error().stack)[0] ?? '')
+    expect(ownFile).not.toBe('')
+    expect(ownFile).toMatch(/\.[^./]+$/)
+    const site = /parse #\d+ [\d.]+ms 7 ch\s+(\S+:\d+)/.exec(text)
+    expect(site).not.toBeNull()
+    expect(frameFile(site?.[1] ?? '')).toBe(ownFile)
     // The meter's own wrapper is never the interesting frame.
     expect(text).not.toContain('jsonParseProbe')
   })

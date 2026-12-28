@@ -19,6 +19,50 @@ pub const SCHEDULE_KIND_CRON: &str = "cron";
 /// One-shot delay / absolute time; soft-completes after fire (row kept, disabled).
 pub const SCHEDULE_KIND_ONCE: &str = "once";
 
+/// Overlap policy: when the previous run is still active at the next firing,
+/// drop this slot and advance `next_run_at_ms` normally.
+pub const OVERLAP_POLICY_SKIP: &str = "skip";
+/// Overlap policy: when the previous run is still active, keep `next_run_at_ms`
+/// due and retry on a later tick — the run catches up once after the current
+/// run finishes (multiple missed slots merge into one).
+pub const OVERLAP_POLICY_COALESCE: &str = "coalesce";
+/// Accepted `overlap_policy` values (default first).
+pub const OVERLAP_POLICIES: [&str; 2] = [OVERLAP_POLICY_SKIP, OVERLAP_POLICY_COALESCE];
+
+/// Normalize a stored `overlap_policy` value. NULL / blank / unknown reads as
+/// `skip` (legacy rows written before the column existed behave as before).
+pub fn normalize_overlap_policy(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some(OVERLAP_POLICY_COALESCE) => OVERLAP_POLICY_COALESCE,
+        _ => OVERLAP_POLICY_SKIP,
+    }
+}
+
+/// Strict parse for write paths: `None` / blank = not provided; anything else
+/// must be a known policy. Callers map the error to a 400 / tool error.
+pub fn parse_overlap_policy(raw: Option<&str>) -> Result<Option<&'static str>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            OVERLAP_POLICY_SKIP => Ok(Some(OVERLAP_POLICY_SKIP)),
+            OVERLAP_POLICY_COALESCE => Ok(Some(OVERLAP_POLICY_COALESCE)),
+            _ => anyhow::bail!(
+                "invalid overlapPolicy '{v}': expected one of {}",
+                OVERLAP_POLICIES.join(", ")
+            ),
+        },
+    }
+}
+
+/// Effective overlap policy for a job. One-shot jobs always coalesce: a
+/// skipped slot would lose the only firing they ever get.
+pub fn effective_overlap_policy(rec: &CronJobRecord) -> &'static str {
+    if rec.schedule_kind.trim() == SCHEDULE_KIND_ONCE {
+        return OVERLAP_POLICY_COALESCE;
+    }
+    normalize_overlap_policy(Some(rec.overlap_policy.as_str()))
+}
+
 /// A row in the `cron_jobs` table.
 #[derive(Debug, Clone)]
 pub struct CronJobRecord {
@@ -75,6 +119,11 @@ pub struct CronJobRecord {
     /// runtime-relevant fields are stored (`contentBase64` / `localAbsPath`
     /// are cleared before writing).
     pub attachments: Vec<MediaAttachment>,
+    /// Overlap policy when the previous run is still active at the next
+    /// firing: `skip` (default) drops the slot, `coalesce` retries after the
+    /// current run ends. Normalized on read; legacy NULL rows read as `skip`.
+    /// One-shot jobs always behave as `coalesce` (see [`effective_overlap_policy`]).
+    pub overlap_policy: String,
 }
 
 /// Input for creating a new cron job.
@@ -120,6 +169,10 @@ pub struct NewCronJob<'a> {
     /// Task attachments. `contentBase64` / `localAbsPath` are cleared before
     /// the JSON is written to the row.
     pub attachments: &'a [MediaAttachment],
+    /// Overlap policy (`skip` / `coalesce`). `None` / blank = `skip`; one-shot
+    /// jobs are stored as `coalesce`. Callers validate with
+    /// [`parse_overlap_policy`] before insert.
+    pub overlap_policy: Option<&'a str>,
 }
 
 /// Dedicated conversation id that owns a cron job's uploaded attachments:
@@ -339,12 +392,19 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
         .filter(|s| !s.is_empty());
     let skill_ids_json = serialize_skill_ids_json(job.skill_ids);
     let attachments_json = serialize_attachments_json(job.attachments);
+    // One-shot jobs always coalesce (a skipped slot would lose the only fire).
+    let overlap_policy = if kind == SCHEDULE_KIND_ONCE {
+        OVERLAP_POLICY_COALESCE
+    } else {
+        normalize_overlap_policy(job.overlap_policy)
+    };
     let affected = conn.execute(
         "INSERT OR IGNORE INTO cron_jobs
            (id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, prompt_text,
             lead_agent_id, enabled, next_run_at_ms, created_at_ms, deliver, owner_user_id,
-            performance_mode, origin_conversation_id, expert_id, skill_ids, attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            performance_mode, origin_conversation_id, expert_id, skill_ids, attachments,
+            overlap_policy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             job.id,
             job.label,
@@ -364,6 +424,7 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
             expert_id,
             skill_ids_json,
             attachments_json,
+            overlap_policy,
         ],
     )?;
     if affected == 0 {
@@ -388,7 +449,7 @@ pub fn list_due(conn: &Connection, now_ms: i64) -> Result<Vec<CronJobRecord>> {
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
                 next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
                 performance_mode, origin_conversation_id,
-                expert_id, skill_ids, attachments
+                expert_id, skill_ids, attachments, overlap_policy
            FROM cron_jobs
           WHERE enabled = 1
             AND (next_run_at_ms IS NULL OR next_run_at_ms <= ?1)",
@@ -406,7 +467,7 @@ pub fn list_all(conn: &Connection) -> Result<Vec<CronJobRecord>> {
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
                 next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
                 performance_mode, origin_conversation_id,
-                expert_id, skill_ids, attachments
+                expert_id, skill_ids, attachments, overlap_policy
            FROM cron_jobs
           ORDER BY created_at_ms ASC",
     )?;
@@ -423,7 +484,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<CronJobRecord>> {
                     prompt_text, lead_agent_id, enabled, last_run_at_ms,
                     next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
                     performance_mode, origin_conversation_id,
-                    expert_id, skill_ids, attachments
+                    expert_id, skill_ids, attachments, overlap_policy
                FROM cron_jobs WHERE id = ?1",
             params![id],
             row_to_record,
@@ -551,6 +612,10 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobRecord> {
             let raw: Option<String> = r.get(20)?;
             parse_attachments_json(raw.as_deref())
         },
+        overlap_policy: {
+            let raw: Option<String> = r.get(21)?;
+            normalize_overlap_policy(raw.as_deref()).to_string()
+        },
     })
 }
 
@@ -596,6 +661,9 @@ pub struct CronJobView {
     pub skill_ids: Vec<String>,
     /// Task attachments injected into each run's user message.
     pub attachments: Vec<MediaAttachment>,
+    /// Effective overlap policy (`skip` / `coalesce`, serialized as
+    /// `overlapPolicy`). One-shot jobs always report `coalesce`.
+    pub overlap_policy: String,
 }
 
 impl CronJobView {
@@ -640,6 +708,7 @@ impl CronJobView {
             expert_id: r.expert_id.clone(),
             skill_ids: r.skill_ids.clone(),
             attachments: r.attachments.clone(),
+            overlap_policy: effective_overlap_policy(r).to_string(),
         }
     }
 }
@@ -733,7 +802,7 @@ pub fn find_by_session_id(conn: &Connection, session_id: &str) -> Result<Option<
                     prompt_text, lead_agent_id, enabled, last_run_at_ms,
                     next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
                     performance_mode, origin_conversation_id,
-                    expert_id, skill_ids, attachments
+                    expert_id, skill_ids, attachments, overlap_policy
                FROM cron_jobs
               WHERE current_session_id = ?1 OR conversation_id = ?1
               LIMIT 1",
@@ -916,6 +985,35 @@ pub fn update_performance_mode(conn: &Connection, id: &str, mode: Option<&str>) 
     Ok(affected > 0)
 }
 
+/// Update the job's overlap policy (`skip` / `coalesce`). `None` / blank
+/// resets to the default `skip`; one-shot jobs are always stored as
+/// `coalesce` so the row reads back what the scheduler does.
+pub fn update_overlap_policy(conn: &Connection, id: &str, policy: Option<&str>) -> Result<bool> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(schedule_kind, 'cron') FROM cron_jobs WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+    let policy = if kind.trim() == SCHEDULE_KIND_ONCE {
+        OVERLAP_POLICY_COALESCE
+    } else {
+        normalize_overlap_policy(policy)
+    };
+    let affected = conn.execute(
+        "UPDATE cron_jobs SET overlap_policy = ?2 WHERE id = ?1",
+        params![id, policy],
+    )?;
+    if affected > 0 {
+        log::info!("cron_jobs: id={} overlap_policy updated to {}", id, policy);
+    }
+    Ok(affected > 0)
+}
+
 /// Persist the last IM delivery error (or clear it with `None` on success).
 pub fn set_last_delivery_error(conn: &Connection, id: &str, err: Option<&str>) -> Result<()> {
     conn.execute(
@@ -965,7 +1063,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
            origin_conversation_id TEXT,
            expert_id TEXT,
            skill_ids TEXT,
-           attachments TEXT
+           attachments TEXT,
+           overlap_policy TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_cron_jobs_by_conv
            ON cron_jobs(conversation_id);",
@@ -976,6 +1075,19 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
     migrate_expert_id(conn)?;
     migrate_skill_ids(conn)?;
     migrate_attachments(conn)?;
+    migrate_overlap_policy(conn)?;
+    Ok(())
+}
+
+/// Add the `overlap_policy` column to databases created before it existed.
+/// Existing rows stay NULL and read back as `skip`, so legacy schedules keep
+/// their previous behaviour (fire on every due tick).
+fn migrate_overlap_policy(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "cron_jobs", "overlap_policy")? {
+        return Ok(());
+    }
+    super::add_column_if_missing(conn, "cron_jobs", "overlap_policy", "TEXT")?;
+    log::info!("conversation_store: added cron_jobs.overlap_policy");
     Ok(())
 }
 
@@ -1145,6 +1257,7 @@ mod tests {
             deliver: None,
             owner_user_id: Some("admin"),
             performance_mode: None,
+            overlap_policy: None,
         };
         assert!(insert(&conn, &job).unwrap());
         // next_run is in the future relative to a far-future now, so list_due
@@ -1178,6 +1291,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1210,6 +1324,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1246,6 +1361,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap());
@@ -1342,6 +1458,7 @@ mod tests {
             expert_id: None,
             skill_ids: vec![],
             attachments: vec![],
+            overlap_policy: OVERLAP_POLICY_SKIP.into(),
         };
         let view = CronJobView::from_record(&r);
         assert_eq!(
@@ -1435,6 +1552,7 @@ mod tests {
                     deliver: None,
                     owner_user_id: owner,
                     performance_mode: None,
+                    overlap_policy: None,
                 },
             )
             .unwrap();
@@ -1488,6 +1606,7 @@ mod tests {
                     deliver: None,
                     owner_user_id: owner,
                     performance_mode: None,
+                    overlap_policy: None,
                 },
             )
             .unwrap();
@@ -1570,6 +1689,7 @@ mod tests {
                     deliver: None,
                     owner_user_id: None,
                     performance_mode: mode,
+                    overlap_policy: None,
                 },
             )
             .unwrap();
@@ -1622,6 +1742,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1660,6 +1781,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1728,6 +1850,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1777,6 +1900,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1847,6 +1971,7 @@ mod tests {
                 deliver: Some("origin,feishu"),
                 owner_user_id: Some("admin"),
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -1998,6 +2123,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: Some("alice"),
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap());
@@ -2078,6 +2204,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             },
         )
         .unwrap();
@@ -2203,5 +2330,131 @@ mod tests {
         let legacy = get(&conn, "legacy").unwrap().unwrap();
         assert_eq!(legacy.expert_id.as_deref(), Some("expert-x"));
         assert_eq!(legacy.skill_ids, vec!["s1".to_string()]);
+    }
+
+    // ---- overlap policy (skip / coalesce) ----
+
+    fn insert_overlap(conn: &Connection, id: &str, kind: &str, policy: Option<&str>) {
+        let once = kind == SCHEDULE_KIND_ONCE;
+        assert!(insert(
+            conn,
+            &NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
+                id,
+                label: id,
+                cron_expr: if once { "@once" } else { "0 * * * * *" },
+                schedule_kind: kind,
+                schedule_raw: None,
+                next_run_at_ms: if once {
+                    Some(Utc::now().timestamp_millis() + 60_000)
+                } else {
+                    None
+                },
+                conversation_id: "",
+                origin_conversation_id: None,
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: Some("admin"),
+                performance_mode: None,
+                overlap_policy: policy,
+            }
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn insert_defaults_overlap_policy_to_skip_and_once_to_coalesce() {
+        let conn = mem();
+        insert_overlap(&conn, "j-default", SCHEDULE_KIND_CRON, None);
+        insert_overlap(&conn, "j-skip", SCHEDULE_KIND_CRON, Some("skip"));
+        insert_overlap(&conn, "j-coal", SCHEDULE_KIND_CRON, Some(" COALESCE "));
+        insert_overlap(&conn, "j-once", SCHEDULE_KIND_ONCE, Some("skip"));
+        assert_eq!(
+            get(&conn, "j-default").unwrap().unwrap().overlap_policy,
+            "skip"
+        );
+        assert_eq!(get(&conn, "j-skip").unwrap().unwrap().overlap_policy, "skip");
+        assert_eq!(
+            get(&conn, "j-coal").unwrap().unwrap().overlap_policy,
+            "coalesce"
+        );
+        let once = get(&conn, "j-once").unwrap().unwrap();
+        assert_eq!(
+            once.overlap_policy, "coalesce",
+            "one-shot jobs are stored as coalesce"
+        );
+        assert_eq!(effective_overlap_policy(&once), OVERLAP_POLICY_COALESCE);
+        // The view carries the effective policy as camelCase.
+        let once_view = serde_json::to_value(CronJobView::from_record(&once)).unwrap();
+        assert_eq!(once_view["overlapPolicy"], "coalesce");
+        let cron_view = serde_json::to_value(CronJobView::from_record(
+            &get(&conn, "j-default").unwrap().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(cron_view["overlapPolicy"], "skip");
+    }
+
+    #[test]
+    fn update_overlap_policy_sets_resets_and_forces_once() {
+        let conn = mem();
+        insert_overlap(&conn, "j-cron", SCHEDULE_KIND_CRON, None);
+        assert!(update_overlap_policy(&conn, "j-cron", Some("coalesce")).unwrap());
+        assert_eq!(
+            get(&conn, "j-cron").unwrap().unwrap().overlap_policy,
+            "coalesce"
+        );
+        assert!(update_overlap_policy(&conn, "j-cron", None).unwrap());
+        assert_eq!(get(&conn, "j-cron").unwrap().unwrap().overlap_policy, "skip");
+        assert!(update_overlap_policy(&conn, "j-cron", Some(" bogus ")).unwrap());
+        assert_eq!(get(&conn, "j-cron").unwrap().unwrap().overlap_policy, "skip");
+        insert_overlap(&conn, "j-once", SCHEDULE_KIND_ONCE, None);
+        assert!(update_overlap_policy(&conn, "j-once", Some("skip")).unwrap());
+        assert_eq!(
+            get(&conn, "j-once").unwrap().unwrap().overlap_policy,
+            "coalesce"
+        );
+        assert!(!update_overlap_policy(&conn, "missing", Some("skip")).unwrap());
+    }
+
+    #[test]
+    fn parse_overlap_policy_rejects_unknown_values() {
+        assert_eq!(parse_overlap_policy(None).unwrap(), None);
+        assert_eq!(parse_overlap_policy(Some("  ")).unwrap(), None);
+        assert_eq!(parse_overlap_policy(Some("skip")).unwrap(), Some("skip"));
+        assert_eq!(
+            parse_overlap_policy(Some("Coalesce")).unwrap(),
+            Some("coalesce")
+        );
+        let err = parse_overlap_policy(Some("drop")).unwrap_err().to_string();
+        assert!(err.contains("invalid overlapPolicy"), "got {err}");
+        assert!(err.contains("skip, coalesce"), "got {err}");
+    }
+
+    #[test]
+    fn migration_adds_overlap_policy_column_and_legacy_rows_read_skip() {
+        let conn = legacy_schema_conn();
+        assert!(
+            !table_has_column(&conn, "cron_jobs", "overlap_policy").unwrap(),
+            "fixture must not have the column yet"
+        );
+        ensure_schema(&conn).unwrap();
+        assert!(table_has_column(&conn, "cron_jobs", "overlap_policy").unwrap());
+        let legacy = get(&conn, "legacy").unwrap().unwrap();
+        assert_eq!(legacy.overlap_policy, "skip");
+        assert_eq!(effective_overlap_policy(&legacy), OVERLAP_POLICY_SKIP);
+        // Idempotent on later startups.
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        assert_eq!(get(&conn, "legacy").unwrap().unwrap().overlap_policy, "skip");
+        // Legacy rows can gain the policy afterwards.
+        assert!(update_overlap_policy(&conn, "legacy", Some("coalesce")).unwrap());
+        assert_eq!(
+            get(&conn, "legacy").unwrap().unwrap().overlap_policy,
+            "coalesce"
+        );
     }
 }

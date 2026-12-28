@@ -46,6 +46,12 @@ export interface CronJob {
   expertId?: string | null
   /** Task-level skill ids. */
   skillIds?: string[]
+  /**
+   * What happens when the previous run is still active at the next firing:
+   * `skip` drops this firing (default), `coalesce` runs once after it ends.
+   * One-shot jobs are always `coalesce`.
+   */
+  overlapPolicy?: 'skip' | 'coalesce' | string | null
   /** Task attachments uploaded into the job's own `cronjob-{id}` conversation. */
   attachments?: MediaAttachment[]
 }
@@ -72,6 +78,8 @@ export interface CreateCronJobInput {
   expertId?: string | null
   /** Optional task-level skill ids; empty array clears them. */
   skillIds?: string[]
+  /** Overlap policy (`skip` default / `coalesce`); one-shot schedules always coalesce. */
+  overlapPolicy?: 'skip' | 'coalesce' | string | null
   /** Optional task attachments (each needs a `storageRelPath`); empty array clears. */
   attachments?: MediaAttachment[]
 }
@@ -96,6 +104,8 @@ export interface UpdateCronJobInput {
   expertId?: string | null
   /** Optional task-level skill ids; pass `[]` to clear. */
   skillIds?: string[]
+  /** Overlap policy (`skip` / `coalesce`); blank resets to `skip`. */
+  overlapPolicy?: 'skip' | 'coalesce' | string | null
   /** Optional task attachments; pass `[]` to clear (files are never deleted). */
   attachments?: MediaAttachment[]
 }

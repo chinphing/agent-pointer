@@ -509,6 +509,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: None,
                 performance_mode: None,
+                overlap_policy: None,
             })
             .expect("insert job"));
     }

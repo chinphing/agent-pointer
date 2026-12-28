@@ -67,7 +67,7 @@ fn file_and_terminal_tools_work_through_the_registry() {
     // 2. file_read
     let out = parse(&reg.invoke(&ctx, "file_read", json!({"path": "smoke/a.txt"})).expect("file_read"));
     assert_eq!(out["content"], json!("hello"), "{out}");
-    assert_eq!(out["totalLines"], json!(1), "{out}");
+    assert_eq!(out["readLines"], json!(1), "{out}");
 
     // 3. file_edit
     let out = parse(

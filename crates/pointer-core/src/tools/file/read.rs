@@ -119,7 +119,10 @@ fn file_read_one_json(
     let mut selected: Vec<String> = Vec::new();
     let mut selected_bytes: usize = 0;
     let mut truncated = false;
-    let mut total_lines: usize = 0;
+    // 只有「读完一行才发现越界」的两处 break 才说明还有后续内容；
+    // 单行被截断（line_was_capped）不置位。
+    let mut more_follows = false;
+    let mut scanned_lines: usize = 0;
     let start_idx = offset.saturating_sub(1);
     let end_idx = start_idx.saturating_add(limit.max(1));
 
@@ -139,8 +142,8 @@ fn file_read_one_json(
             // 窗口外的超长行不影响返回内容，不应污染 truncated 标志。
             line = truncate_bytes(&line, line_max_bytes);
         }
-        let line_no = total_lines;
-        total_lines += 1;
+        let line_no = scanned_lines;
+        scanned_lines += 1;
 
         if line_no < start_idx {
             continue;
@@ -148,6 +151,7 @@ fn file_read_one_json(
         // Past the window: stop scanning so huge files are not fully read.
         if line_no >= end_idx {
             truncated = true;
+            more_follows = true;
             break;
         }
         if line_was_capped {
@@ -163,6 +167,7 @@ fn file_read_one_json(
         };
         if selected_bytes + add > max_bytes {
             truncated = true;
+            more_follows = true;
             break;
         }
         selected_bytes += add;
@@ -173,10 +178,12 @@ fn file_read_one_json(
     }
 
     let content = selected.join("\n");
+    // 本次实际返回给模型的行数（不是文件总行数）；offset + readLines 即下一页起点。
+    let read_lines = selected.len();
     if truncated {
         info!(
-            "file_read truncated path={} total_lines={} returned_bytes={} max_bytes={}",
-            full_display, total_lines, selected_bytes, max_bytes
+            "file_read truncated path={} read_lines={} more_follows={} returned_bytes={} max_bytes={}",
+            full_display, read_lines, more_follows, selected_bytes, max_bytes
         );
     }
     let mut obj = serde_json::json!({
@@ -184,14 +191,25 @@ fn file_read_one_json(
         "relPath": path_display_rel(ctx, &full),
         "offset": offset,
         "limit": limit,
-        "totalLines": total_lines,
+        "readLines": read_lines,
         "content": content,
         "truncated": truncated,
     });
     if truncated {
-        obj["warning"] = serde_json::json!(
-            "output hit a line or size cap; continue with a higher offset or grep — limit/maxBytes cannot be raised above the runtime ceiling"
-        );
+        let warning = if more_follows {
+            let first = offset;
+            let last = offset + read_lines.saturating_sub(1);
+            let next_offset = offset + read_lines;
+            format!(
+                "truncated: returned lines {first}-{last} ({read_lines} lines); more follows. Next call: file_read({{\"path\": {}, \"offset\": {next_offset}}}) — or use file_grep to locate first. limit/maxBytes cannot be raised above the ceiling.",
+                serde_json::Value::String(path_str.to_string())
+            )
+        } else {
+            format!(
+                "truncated: a returned line exceeded the {line_max_bytes}-byte per-line cap and was cut; the cap cannot be raised."
+            )
+        };
+        obj["warning"] = serde_json::json!(warning);
     }
     obj
 }

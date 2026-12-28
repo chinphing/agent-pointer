@@ -105,7 +105,19 @@ describe('UserMessageBubble cron fixed prompt', () => {
     const chip = host.querySelector('.cron-fixed-prompt-chip') as HTMLElement
     expect(chip).not.toBeNull()
     expect(chip.tagName).toBe('SPAN')
-    expect(chip.textContent).toContain('固定提示词')
+    expect(chip.textContent).toContain('定时任务')
+    expect(chip.textContent).not.toContain('固定提示词')
+    // 时钟图标直接放进 chip，不再套一层带底色的方块
+    const icon = chip.querySelector('svg')
+    expect(icon).not.toBeNull()
+    expect(icon!.getAttribute('class')).toContain('h-3.5 w-3.5')
+    expect(icon!.getAttribute('class')).toContain('text-muted')
+    expect(chip.querySelector('.bg-muted')).toBeNull()
+    expect(chip.querySelector('.rounded-\\[4px\\]')).toBeNull()
+    // 结构：图标 + 文案两个直接子节点
+    expect(chip.children.length).toBe(2)
+    expect(chip.children[0].tagName.toLowerCase()).toBe('svg')
+    expect(chip.children[1].tagName.toLowerCase()).toBe('span')
     expect(chip.getAttribute('aria-expanded')).toBeNull()
     expect(host.querySelector('.cron-fixed-prompt-chip button')).toBeNull()
     expect(host.querySelector('.cron-fixed-prompt-body')).toBeNull()

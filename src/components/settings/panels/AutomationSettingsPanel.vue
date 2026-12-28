@@ -21,7 +21,7 @@ import {
 import { isTauriRuntime } from '../../../lib/runtime'
 import { writeClipboardText } from '../../../lib/clipboardText'
 import { composerAgentLabelById } from '../../../lib/agentUi'
-import { describeCronJob, resolveCronViewSessionId } from '../../../lib/cronSchedule'
+import { describeCronJob, parseCron, resolveCronViewSessionId } from '../../../lib/cronSchedule'
 import { resolveWebhookViewSessionId } from '../../../lib/webhookIngress'
 import { WEBHOOK_URL_TEMPLATE, generateWebhookToken, webhookIngressCurl, webhookIngressUrl } from '../../../lib/webhookIngress'
 import { normalizeSummonSelection } from '../../../lib/summonCatalog'
@@ -81,9 +81,9 @@ const revealingWebhookTokenSrc = ref<string | null>(null)
 // Shared catalog (also loaded by useSummonCatalogs) — one listAgents call app-wide.
 const agents = useAgentsCatalog()
 
-// Create-form state. Origin binding defaults to the active chat conversation
-// when available; otherwise the job uses its dedicated isolated `cron:{id}`
-// session (OpenClaw model), created lazily on first fire.
+// Create-form state. Origin binding is opt-in (unchecked by default); when
+// enabled it defaults to the active chat conversation. Otherwise the job uses
+// its dedicated isolated `cron:{id}` session, created lazily on first fire.
 const showForm = ref(false)
 const form = ref({
   id: '',
@@ -98,6 +98,8 @@ const form = ref({
   deliverChannels: [] as string[],
   /** '' = follow the agent default tier. */
   performanceMode: '',
+  /** What to do when the previous run is still active (`skip` default). */
+  overlapPolicy: 'skip' as OverlapPolicy,
   /** Task-level expert plugin id ('' = none). */
   expertId: '' as string | null,
   /** Task-level skill ids. */
@@ -120,6 +122,7 @@ const editForm = ref({
   pushIm: false,
   deliverChannels: [] as string[],
   performanceMode: '',
+  overlapPolicy: 'skip' as OverlapPolicy,
   expertId: '' as string | null,
   skillIds: [] as string[],
   attachments: [] as ComposerAttachment[]
@@ -331,6 +334,47 @@ async function updatePerformanceMode(job: CronJob, raw: string) {
   }
 }
 
+type OverlapPolicy = 'skip' | 'coalesce'
+
+/** Stored policy → canonical value; NULL / legacy rows read as `skip`. */
+function overlapPolicyValue(policy?: string | null): OverlapPolicy {
+  return (policy ?? '').trim().toLowerCase() === 'coalesce' ? 'coalesce' : 'skip'
+}
+
+/** One-shot schedules (relative `30m` / absolute ISO) always coalesce. */
+function isOneShotSchedule(expr: string): boolean {
+  const mode = parseCron(expr.trim()).mode
+  return mode === 'onceIn' || mode === 'onceAt'
+}
+
+const editingJob = computed<CronJob | null>(
+  () => jobs.value.find(j => j.id === editingJobId.value) ?? null
+)
+
+/** One-shot schedules can't skip: the dropdown is disabled and pinned to coalesce. */
+const createOverlapLocked = computed(() => isOneShotSchedule(form.value.cronExpr))
+const editOverlapLocked = computed(
+  () => editingJob.value?.scheduleKind === 'once' || isOneShotSchedule(editForm.value.cronExpr)
+)
+
+/** Effective create-form policy: a one-shot schedule is locked to `coalesce`. */
+const createOverlapPolicy = computed<OverlapPolicy>(() =>
+  createOverlapLocked.value ? 'coalesce' : overlapPolicyValue(form.value.overlapPolicy)
+)
+
+/** Effective edit-form policy: a stored one-shot job is locked to `coalesce`. */
+const editOverlapPolicy = computed<OverlapPolicy>(() =>
+  editOverlapLocked.value ? 'coalesce' : overlapPolicyValue(editForm.value.overlapPolicy)
+)
+
+const OVERLAP_POLICY_HINT = computed(() => t('settings.automation.overlapPolicyHint'))
+const OVERLAP_POLICY_ONCE = computed(() => t('settings.automation.overlapPolicyOnceForced'))
+/** "When the previous run is still active" dropdown options. */
+const OVERLAP_POLICY_CHOICES = computed(() => [
+  { value: 'skip', label: t('settings.automation.overlapPolicySkip') },
+  { value: 'coalesce', label: t('settings.automation.overlapPolicyCoalesce') }
+])
+
 /** Bound channels first; used by create/edit multi-select. */
 const boundDeliveryTargets = computed(() =>
   deliveryTargets.value.filter(t => t.bound)
@@ -449,11 +493,12 @@ function openCreateForm() {
     promptText: '',
     agentId: DEFAULT_LEAD_AGENT_ID,
     enabled: true,
-    continueOrigin: !!originId,
+    continueOrigin: false,
     originConversationId: originId,
     pushIm: false,
     deliverChannels: [],
     performanceMode: '',
+    overlapPolicy: 'skip',
     expertId: '',
     skillIds: [],
     attachments: []
@@ -502,6 +547,7 @@ async function submitCreate() {
       deliver: composeDeliver(!!originId, form.value.pushIm, form.value.deliverChannels),
       originConversationId: originId || null,
       performanceMode: performanceModeValue(form.value.performanceMode) || null,
+      overlapPolicy: createOverlapPolicy.value,
       expertId: summons.expertId || '',
       skillIds: summons.skillIds,
       attachments: toMediaAttachments(form.value.attachments)
@@ -566,6 +612,7 @@ function openEditJob(job: CronJob) {
     pushIm: channels.length > 0,
     deliverChannels: channels.length ? channels : defaultDeliverChannels(),
     performanceMode: performanceModeValue(job.performanceMode),
+    overlapPolicy: overlapPolicyValue(job.overlapPolicy),
     expertId: job.expertId?.trim() || '',
     skillIds: [...(job.skillIds ?? [])],
     attachments: hydrateAttachments(job.attachments ?? [])
@@ -627,6 +674,7 @@ async function submitEdit(job: CronJob) {
     deliver: composeDeliver(!!originId, editForm.value.pushIm, editForm.value.deliverChannels) ?? '',
     originConversationId: originId || '',
     performanceMode: performanceModeValue(editForm.value.performanceMode),
+    overlapPolicy: editOverlapPolicy.value,
     // Always sent so clearing expert / skills / attachments persists (`''` / `[]`).
     expertId: summons.expertId || '',
     skillIds: summons.skillIds,
@@ -1062,8 +1110,27 @@ onBeforeUnmount(() => {
             <p v-else class="text-[11px] text-muted">
               {{ t('settings.automation.onceScheduleLocked') }}
             </p>
-            <div class="space-y-2">
-              <div class="flex items-center gap-2 text-[12px] min-w-0">
+            <div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-[12px] min-w-0 divide-x divide-border">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-[11px] text-muted shrink-0 whitespace-nowrap">{{ t('settings.automation.overlapPolicy') }}</span>
+                <select
+                  class="input-base overlap-policy-select"
+                  data-testid="edit-overlap-policy"
+                  :value="editOverlapPolicy"
+                  :disabled="editOverlapLocked"
+                  :title="editOverlapLocked ? OVERLAP_POLICY_ONCE : OVERLAP_POLICY_HINT"
+                  @change="editForm.overlapPolicy = ($event.target as HTMLSelectElement).value as OverlapPolicy"
+                >
+                  <option v-for="opt in OVERLAP_POLICY_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                </select>
+                <span
+                  class="inline-flex shrink-0 items-center text-muted hover:text-foreground transition-colors cursor-help"
+                  :title="editOverlapLocked ? OVERLAP_POLICY_ONCE : OVERLAP_POLICY_HINT"
+                >
+                  <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+                </span>
+              </div>
+              <div class="flex items-center gap-2 pl-3 min-w-0">
                 <label
                   class="flex shrink-0 items-center gap-2"
                   :class="editOriginAvailable(job) ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
@@ -1145,7 +1212,7 @@ onBeforeUnmount(() => {
                   class="min-w-0 truncate text-muted"
                 >{{ t('settings.automation.originTarget', { title: t('settings.automation.originUnavailableShort') }) }}</span>
               </div>
-              <div class="flex items-center gap-2 text-[12px] min-w-0">
+              <div class="flex items-center gap-2 pl-3 min-w-0">
                 <label class="flex shrink-0 items-center gap-2 text-foreground cursor-pointer">
                   <input v-model="editForm.pushIm" type="checkbox" class="rounded border-border" />
                   <span>{{ t('settings.automation.pushIm') }}</span>
@@ -1185,31 +1252,33 @@ onBeforeUnmount(() => {
                 </template>
               </div>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 border-t border-border pt-2 text-[11px] text-muted">
-              <div class="truncate">{{ t('settings.automation.jobId') }}: <span class="text-foreground">{{ job.id }}</span></div>
-              <div>{{ t('settings.automation.createdAt') }}: <span class="text-foreground">{{ fmtMs(job.createdAtMs) }}</span></div>
-              <div>{{ t('settings.automation.nextRun', { when: fmtMs(job.nextRunAtMs) }) }}</div>
-              <div>{{ t('settings.automation.lastRun', { when: fmtMs(job.lastRunAtMs) }) }}</div>
-              <div v-if="job.currentSessionId" class="truncate sm:col-span-2">{{ t('settings.automation.currentSession') }}: <span class="text-foreground">{{ job.currentSessionId }}</span></div>
-            </div>
             <p v-if="job.lastDeliveryError" class="text-[11px] text-warning">
               {{ t('settings.automation.deliveryFail', { error: job.lastDeliveryError }) }}
             </p>
             <p v-if="editError" class="text-xs text-danger">{{ editError }}</p>
-            <div class="flex items-center justify-end gap-2">
-              <button
-                class="h-7 px-3 rounded-md bg-hover hover:bg-hover text-xs text-foreground cursor-pointer"
-                @click="cancelEditJob"
-              >
-                {{ t('settings.automation.cancel') }}
-              </button>
-              <button
-                class="h-7 px-3 rounded-md bg-accent text-accent-foreground text-xs font-medium hover:opacity-95 cursor-pointer disabled:opacity-50"
-                :disabled="savingEdit"
-                @click="submitEdit(job)"
-              >
-                {{ savingEdit ? t('settings.automation.saving') : t('common.save') }}
-              </button>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-border pt-2 min-w-0">
+              <div class="flex flex-1 min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted">
+                <span class="whitespace-nowrap">{{ t('settings.automation.jobId') }}: <span class="text-foreground">{{ job.id }}</span></span>
+                <span class="whitespace-nowrap">{{ t('settings.automation.createdAt') }}: <span class="text-foreground">{{ fmtMs(job.createdAtMs) }}</span></span>
+                <span v-if="job.nextRunAtMs" class="whitespace-nowrap">{{ t('settings.automation.nextRun', { when: fmtMs(job.nextRunAtMs) }) }}</span>
+                <span v-if="job.lastRunAtMs" class="whitespace-nowrap">{{ t('settings.automation.lastRun', { when: fmtMs(job.lastRunAtMs) }) }}</span>
+                <span v-if="job.currentSessionId" class="min-w-0 max-w-full truncate" :title="job.currentSessionId">{{ t('settings.automation.currentSession') }}: <span class="text-foreground">{{ job.currentSessionId }}</span></span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0 ml-auto">
+                <button
+                  class="h-7 px-3 rounded-md bg-hover hover:bg-hover text-xs text-foreground cursor-pointer"
+                  @click="cancelEditJob"
+                >
+                  {{ t('settings.automation.cancel') }}
+                </button>
+                <button
+                  class="h-7 px-3 rounded-md bg-accent text-accent-foreground text-xs font-medium hover:opacity-95 cursor-pointer disabled:opacity-50"
+                  :disabled="savingEdit"
+                  @click="submitEdit(job)"
+                >
+                  {{ savingEdit ? t('settings.automation.saving') : t('common.save') }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1231,8 +1300,27 @@ onBeforeUnmount(() => {
           :conversation-id="`cronjob-${form.id}`"
         />
         <CronSchedulePicker v-model="form.cronExpr" />
-        <div class="space-y-2">
-          <div class="flex items-center gap-2 text-[12px] min-w-0">
+        <div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-[12px] min-w-0 divide-x divide-border">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-[11px] text-muted shrink-0 whitespace-nowrap">{{ t('settings.automation.overlapPolicy') }}</span>
+            <select
+              class="input-base overlap-policy-select"
+              data-testid="create-overlap-policy"
+              :value="createOverlapPolicy"
+              :disabled="createOverlapLocked"
+              :title="createOverlapLocked ? OVERLAP_POLICY_ONCE : OVERLAP_POLICY_HINT"
+              @change="form.overlapPolicy = ($event.target as HTMLSelectElement).value as OverlapPolicy"
+            >
+              <option v-for="opt in OVERLAP_POLICY_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <span
+              class="inline-flex shrink-0 items-center text-muted hover:text-foreground transition-colors cursor-help"
+              :title="createOverlapLocked ? OVERLAP_POLICY_ONCE : OVERLAP_POLICY_HINT"
+            >
+              <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+            </span>
+          </div>
+          <div class="flex items-center gap-2 pl-3 min-w-0">
             <label
               class="flex shrink-0 items-center gap-2"
               :class="originBindAvailable ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
@@ -1313,7 +1401,7 @@ onBeforeUnmount(() => {
               class="min-w-0 truncate text-muted"
             >{{ t('settings.automation.originTarget', { title: t('settings.automation.originUnavailableShort') }) }}</span>
           </div>
-          <div class="flex items-center gap-2 text-[12px] min-w-0">
+          <div class="flex items-center gap-2 pl-3 min-w-0">
             <label class="flex shrink-0 items-center gap-2 text-foreground cursor-pointer">
               <input v-model="form.pushIm" type="checkbox" class="rounded border-border" />
               <span>{{ t('settings.automation.pushIm') }}</span>
@@ -1660,6 +1748,11 @@ onBeforeUnmount(() => {
 }
 .input-base:focus {
   border-color: hsl(var(--accent));
+}
+.overlap-policy-select {
+  width: auto;
+  max-width: 100%;
+  flex: none;
 }
 textarea.input-base {
   height: auto;

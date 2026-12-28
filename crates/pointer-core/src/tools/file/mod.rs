@@ -363,11 +363,36 @@ mod tests {
         assert_eq!(v["offset"], 1);
         assert_eq!(v["limit"], default_limit as u64);
         assert_eq!(v["truncated"], true);
+        assert_eq!(v["readLines"], default_limit as u64);
+        let warning = v["warning"].as_str().unwrap();
+        assert!(warning.contains("more follows"), "{warning}");
         assert!(
-            v["warning"].as_str().unwrap().contains("line or size cap"),
-            "{}",
-            v["warning"]
+            warning.contains(&format!("\"offset\": {}", default_limit + 1)),
+            "{warning}"
         );
+    }
+
+    #[test]
+    fn file_read_warning_points_at_next_offset() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        let _session = bind_user_tree(root);
+        fs::write(root.join("x.txt"), "p1\np2\np3\np4\n").unwrap();
+        let out = execute_file_read(
+            &test_ctx(),
+            &json!({ "path": "x.txt", "offset": 2, "limit": 2 }),
+            root,
+        )
+        .expect("read");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["content"].as_str().unwrap(), "p2\np3");
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["readLines"], 2);
+        assert!(v.get("totalLines").is_none(), "{v}");
+        let warning = v["warning"].as_str().unwrap();
+        assert!(warning.contains("returned lines 2-3 (2 lines)"), "{warning}");
+        assert!(warning.contains("\"offset\": 4"), "{warning}");
+        assert!(warning.contains("\"path\": \"x.txt\""), "{warning}");
     }
 
     #[test]
@@ -453,7 +478,9 @@ mod tests {
             "line cap exceeded: {}",
             content.len()
         );
-        assert!(v["warning"].as_str().unwrap().contains("line or size cap"));
+        let warning = v["warning"].as_str().unwrap();
+        assert!(warning.contains("per-line cap"), "{warning}");
+        assert!(!warning.contains("more follows"), "{warning}");
     }
 
     #[test]

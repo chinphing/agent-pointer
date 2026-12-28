@@ -33,6 +33,73 @@ use crate::stream_broadcast;
 /// under a minute while staying cheap (one index scan per tick).
 const TICK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// What the tick loop does for one due job, given whether the previous run of
+/// its execution session is still active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlapDecision {
+    /// Session idle: dispatch this slot.
+    Dispatch,
+    /// Session busy + `skip`: drop this slot and advance `next_run_at_ms`.
+    Skip,
+    /// Session busy + `coalesce`: keep `next_run_at_ms` due, retry on a later
+    /// tick; the missed slots merge into one catch-up run.
+    Defer,
+}
+
+/// Overlap gate. Runs **before** the injected user message is broadcast and
+/// before `dispatcher.dispatch`, so a busy session never receives a queued
+/// prompt for a slot that will not run.
+pub(crate) fn overlap_decision(job: &CronJobRecord, session_busy: bool) -> OverlapDecision {
+    if !session_busy {
+        return OverlapDecision::Dispatch;
+    }
+    match crate::conversation_store::cron_jobs::effective_overlap_policy(job) {
+        crate::conversation_store::cron_jobs::OVERLAP_POLICY_COALESCE => OverlapDecision::Defer,
+        _ => OverlapDecision::Skip,
+    }
+}
+
+/// Handle one due job: apply the overlap gate, dispatch when allowed, then
+/// advance `next_run_at_ms` — except for a deferred slot, which stays due so a
+/// later tick can catch it up. A failing dispatch still advances (original
+/// semantics: never re-fire the same slot).
+async fn process_due_job<F, Fut>(
+    store: &ConversationStore,
+    job: &CronJobRecord,
+    session_busy: bool,
+    dispatch: F,
+) -> OverlapDecision
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let decision = overlap_decision(job, session_busy);
+    match decision {
+        OverlapDecision::Defer => {
+            log::info!(
+                "scheduler: deferred job id={} slot={:?}: previous run still active (overlap_policy=coalesce)",
+                job.id,
+                job.next_run_at_ms
+            );
+            return decision;
+        }
+        OverlapDecision::Skip => {
+            log::info!(
+                "scheduler: skipped job id={} slot={:?}: previous run still active (overlap_policy=skip)",
+                job.id,
+                job.next_run_at_ms
+            );
+        }
+        OverlapDecision::Dispatch => dispatch().await,
+    }
+    // Pass `Local::now()` so the cron expression is interpreted in the user's
+    // local timezone when recomputing the next firing.
+    if let Err(e) = store.cron_jobs_mark_ran(&job.id, chrono::Local::now()) {
+        log::warn!("scheduler: mark_ran failed id={}: {e:#}", job.id);
+    }
+    decision
+}
+
 /// Cron scheduler. Owns the ticker task handle so the host can stop it on
 /// shutdown.
 pub struct Scheduler {
@@ -107,22 +174,38 @@ impl Scheduler {
         }
         log::info!("scheduler: {} due job(s) at now_ms={now_ms}", due.len());
         for job in due {
-            self.dispatch_job(&job).await;
-            // Advance next_run regardless of dispatch outcome so a failing
-            // dispatch does not re-fire on the next tick for the same slot.
-            // Pass `Local::now()` so the cron expression is interpreted in the
-            // user's local timezone when recomputing the next firing.
-            if let Err(e) = self
-                .state
-                .session_index
-                .cron_jobs_mark_ran(&job.id, chrono::Local::now())
-            {
-                log::warn!("scheduler: mark_ran failed id={}: {e:#}", job.id);
-            }
+            // Resolve the execution session first: the overlap gate needs it to
+            // tell whether the previous run of this slot's session is still
+            // active.
+            let now_local = chrono::Local::now();
+            let (expected_session_id, origin_bound) =
+                resolve_cron_execution_session(&self.state.session_index, &job, &now_local);
+            let session_busy = self
+                .dispatcher
+                .queue()
+                .session_has_activity(&expected_session_id);
+            process_due_job(
+                &self.state.session_index,
+                &job,
+                session_busy,
+                || async {
+                    self.dispatch_job(&job, &expected_session_id, origin_bound)
+                        .await;
+                },
+            )
+            .await;
         }
     }
 
-    async fn dispatch_job(&self, job: &CronJobRecord) {
+    async fn dispatch_job(
+        &self,
+        job: &CronJobRecord,
+        expected_session_id: &str,
+        origin_bound: bool,
+    ) {
+        // Owned copy so the rest of the body keeps using `&expected_session_id`
+        // / `expected_session_id.clone()` unchanged.
+        let expected_session_id = expected_session_id.to_string();
         let scheduled_ms = job
             .next_run_at_ms
             .unwrap_or_else(|| Utc::now().timestamp_millis());
@@ -142,12 +225,6 @@ impl Scheduler {
         // prior id's transcript stays on disk (openclaw retention model). The
         // active id is persisted on the cron_jobs row so a process restart
         // resumes the same session within the day.
-        let now_local = chrono::Local::now();
-        let (expected_session_id, origin_bound) = resolve_cron_execution_session(
-            &self.state.session_index,
-            job,
-            &now_local,
-        );
         if origin_bound {
             log::info!(
                 "scheduler: dispatching job id={} in origin conversation={}",
@@ -524,6 +601,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: owner,
                 performance_mode: None,
+                overlap_policy: None,
             })
             .unwrap());
     }
@@ -577,6 +655,7 @@ mod tests {
                 deliver,
                 owner_user_id: owner,
                 performance_mode: None,
+                overlap_policy: None,
             })
             .unwrap());
     }
@@ -790,6 +869,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: Some("admin"),
                 performance_mode: Some("expert"),
+                overlap_policy: None,
             })
             .unwrap());
         insert_job(&store, "job-default", Some("admin"));
@@ -851,6 +931,7 @@ mod tests {
                 deliver: None,
                 owner_user_id: Some("admin"),
                 performance_mode: None,
+                overlap_policy: None,
             })
             .unwrap());
 
@@ -875,5 +956,160 @@ mod tests {
         assert!(summons.expert_id.is_none());
         assert!(summons.skill_ids.is_empty());
         assert!(job_message_attachments(&plain).is_none());
+    }
+
+    // ---- overlap policy: skip / coalesce / one-shot ----
+
+    fn insert_overlap_job(
+        store: &ConversationStore,
+        id: &str,
+        kind: &str,
+        policy: Option<&str>,
+    ) -> CronJobRecord {
+        let once = kind == cron_jobs::SCHEDULE_KIND_ONCE;
+        assert!(store
+            .cron_jobs_insert(&NewCronJob {
+                expert_id: None,
+                skill_ids: &[],
+                attachments: &[],
+                id,
+                label: id,
+                cron_expr: if once { "@once" } else { "0 * * * * *" },
+                schedule_kind: kind,
+                schedule_raw: None,
+                next_run_at_ms: if once {
+                    Some(Utc::now().timestamp_millis() + 60_000)
+                } else {
+                    None
+                },
+                conversation_id: "",
+                origin_conversation_id: None,
+                prompt_text: "report",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: Some("admin"),
+                performance_mode: None,
+                overlap_policy: policy,
+            })
+            .unwrap());
+        store.cron_jobs_get(id).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn skip_policy_drops_busy_slot_and_marks_ran() {
+        let (_dir, store) = test_store();
+        let job = insert_overlap_job(&store, "job-skip", SCHEDULE_KIND_CRON, Some("skip"));
+        let calls = std::cell::Cell::new(0u32);
+
+        let decision = process_due_job(&store, &job, true, || async {
+            calls.set(calls.get() + 1)
+        })
+        .await;
+        assert_eq!(decision, OverlapDecision::Skip);
+        assert_eq!(calls.get(), 0, "a busy slot must not dispatch");
+        let after = store.cron_jobs_get("job-skip").unwrap().unwrap();
+        assert!(
+            after.last_run_at_ms.is_some(),
+            "skip still marks the slot as ran"
+        );
+        assert_eq!(
+            after.next_run_at_ms,
+            job.next_run_at_ms,
+            "skip leaves the job scheduled on its next cron slot"
+        );
+
+        // Idle session → the next slot dispatches normally.
+        let next_job = store.cron_jobs_get("job-skip").unwrap().unwrap();
+        let decision = process_due_job(&store, &next_job, false, || async {
+            calls.set(calls.get() + 1)
+        })
+        .await;
+        assert_eq!(decision, OverlapDecision::Dispatch);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesce_policy_defers_busy_slots_then_catches_up_once() {
+        let (_dir, store) = test_store();
+        let job = insert_overlap_job(
+            &store,
+            "job-coal",
+            SCHEDULE_KIND_CRON,
+            Some("coalesce"),
+        );
+        let slot = job.next_run_at_ms;
+        let calls = std::cell::Cell::new(0u32);
+
+        // Three missed slots while the previous run is still active.
+        for _ in 0..3 {
+            let decision = process_due_job(&store, &job, true, || async {
+                calls.set(calls.get() + 1)
+            })
+            .await;
+            assert_eq!(decision, OverlapDecision::Defer);
+        }
+        assert_eq!(calls.get(), 0, "deferred slots must not dispatch");
+        let deferred = store.cron_jobs_get("job-coal").unwrap().unwrap();
+        assert_eq!(
+            deferred.next_run_at_ms, slot,
+            "a deferred slot keeps its original next_run_at_ms"
+        );
+        assert_eq!(deferred.last_run_at_ms, None, "deferred slot is not marked ran");
+
+        // Session idle again: one catch-up run for the original slot, then advance.
+        let decision = process_due_job(&store, &job, false, || async {
+            calls.set(calls.get() + 1)
+        })
+        .await;
+        assert_eq!(decision, OverlapDecision::Dispatch);
+        assert_eq!(calls.get(), 1, "missed slots merge into one catch-up run");
+        let after = store.cron_jobs_get("job-coal").unwrap().unwrap();
+        assert!(after.last_run_at_ms.is_some());
+        assert!(
+            after.next_run_at_ms.is_some(),
+            "the catch-up run leaves the job scheduled on its next cron slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn once_job_always_coalesces_even_when_skip_is_requested() {
+        let (_dir, store) = test_store();
+        let job = insert_overlap_job(
+            &store,
+            "job-once",
+            cron_jobs::SCHEDULE_KIND_ONCE,
+            Some("skip"),
+        );
+        assert_eq!(job.overlap_policy, "coalesce");
+        assert_eq!(
+            cron_jobs::effective_overlap_policy(&job),
+            cron_jobs::OVERLAP_POLICY_COALESCE
+        );
+        let calls = std::cell::Cell::new(0u32);
+
+        let decision = process_due_job(&store, &job, true, || async {
+            calls.set(calls.get() + 1)
+        })
+        .await;
+        assert_eq!(
+            decision,
+            OverlapDecision::Defer,
+            "a one-shot job defers instead of dropping its only fire"
+        );
+        assert_eq!(calls.get(), 0);
+        let deferred = store.cron_jobs_get("job-once").unwrap().unwrap();
+        assert!(deferred.enabled, "a deferred one-shot stays enabled");
+        assert_eq!(deferred.next_run_at_ms, job.next_run_at_ms);
+
+        let decision = process_due_job(&store, &job, false, || async {
+            calls.set(calls.get() + 1)
+        })
+        .await;
+        assert_eq!(decision, OverlapDecision::Dispatch);
+        assert_eq!(calls.get(), 1);
+        let done = store.cron_jobs_get("job-once").unwrap().unwrap();
+        assert!(!done.enabled, "a dispatched one-shot soft-completes");
+        assert_eq!(done.next_run_at_ms, None);
     }
 }

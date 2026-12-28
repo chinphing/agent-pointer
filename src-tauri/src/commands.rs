@@ -2180,6 +2180,9 @@ pub struct CreateCronJobArgs {
     /// Optional task-level skill ids (normalized: trimmed / non-empty / deduped).
     #[serde(default)]
     pub skill_ids: Option<Vec<String>>,
+    /// Optional overlap policy (`skip` / `coalesce`). Omitted = `skip`.
+    #[serde(default)]
+    pub overlap_policy: Option<String>,
     /// Optional task attachments. Each entry must carry a `storageRelPath`
     /// uploaded into the job's own `cronjob-{id}` attachment conversation.
     #[serde(default)]
@@ -2287,6 +2290,10 @@ pub fn create_cron_job(
         &channel_cfg,
     )?;
     let performance_mode = parse_cron_performance_mode(args.performance_mode.as_deref())?;
+    let overlap_policy = pointer_core::conversation_store::cron_jobs::parse_overlap_policy(
+        args.overlap_policy.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     let expert_id = args
         .expert_id
         .as_deref()
@@ -2322,6 +2329,7 @@ pub fn create_cron_job(
         // Desktop-created jobs may pin a tier (Automation settings UI); blank
         // keeps following the agent default chain.
         performance_mode,
+        overlap_policy,
     };
     let inserted = state
         .session_index
@@ -2378,6 +2386,10 @@ pub struct UpdateCronJobArgs {
     /// leave them unchanged.
     #[serde(default)]
     pub skill_ids: Option<Vec<String>>,
+    /// Optional overlap policy (`skip` / `coalesce`). Omit to leave unchanged;
+    /// blank resets to the default `skip`.
+    #[serde(default)]
+    pub overlap_policy: Option<String>,
     /// Optional task attachments. Pass `[]` to clear (files / `attachments`
     /// rows are never deleted), or omit the field to leave them unchanged.
     #[serde(default)]
@@ -2510,6 +2522,18 @@ pub fn update_cron_job(
         let ok = state
             .session_index
             .cron_jobs_update_performance_mode(&job_id, mode)
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            return Err(format!("cron job not found: {job_id}"));
+        }
+    }
+    if let Some(ref policy) = args.overlap_policy {
+        // Blank resets to the default `skip`; an unknown value is rejected.
+        let policy = pointer_core::conversation_store::cron_jobs::parse_overlap_policy(Some(policy))
+            .map_err(|e| e.to_string())?;
+        let ok = state
+            .session_index
+            .cron_jobs_update_overlap_policy(&job_id, policy)
             .map_err(|e| e.to_string())?;
         if !ok {
             return Err(format!("cron job not found: {job_id}"));

@@ -46,6 +46,8 @@ import type {
   WebhookConfig
 } from '../types/automation'
 
+import type { PlatformMe } from './cloudAgents'
+
 import { WEB_API_BASE } from './runtime'
 import { summarizeErrorResponse } from './httpError'
 import { withRetries } from './retry'
@@ -1557,6 +1559,11 @@ export async function localPasswordLogin(
 
 export async function getPlatformSession(): Promise<PlatformSessionView> {
   return await request<PlatformSessionView>('/api/platform/session')
+}
+
+/** 当前平台账户信息（余额条）：服务端用浏览器会话凭据代调控制面 `/auth/me`。 */
+export async function getPlatformMe(): Promise<PlatformMe> {
+  return await request<PlatformMe>('/api/platform/me')
 }
 
 export async function openPlatformLogin(): Promise<void> {

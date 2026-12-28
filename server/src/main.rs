@@ -1001,6 +1001,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/version", get(api_version))
         .route("/api/ready", get(api_ready))
         .route("/api/platform/session", get(get_platform_session))
+        .route("/api/platform/me", get(get_platform_me))
         .route("/api/token-usage", get(list_token_usage))
         .route("/api/auth/mode", get(auth_routes::auth_mode))
         .route("/api/auth/providers", get(auth_routes::list_providers))
@@ -6943,6 +6944,22 @@ async fn get_platform_session(State(state): State<ServerState>) -> Json<Platform
     Json(state.core.active_platform_auth().session_view())
 }
 
+/// 当前平台账户信息（余额条）。Web 请求作用域内 `active_platform_auth()`
+/// 取到的是该浏览器会话的凭据；standalone 没有控制面，直接拒绝。
+async fn get_platform_me(
+    State(state): State<ServerState>,
+) -> Result<Json<pointer_core::platform_agents::PlatformMe>, ApiError> {
+    require_platform_access(&state)?;
+    if pointer_core::deployment_mode::is_standalone() {
+        return Err(ApiError(anyhow::anyhow!("平台余额仅在平台模式可用")));
+    }
+    let auth = state.core.active_platform_auth();
+    let me = pointer_core::platform_agents::fetch_platform_me(auth.as_ref())
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(me))
+}
+
 #[derive(Deserialize)]
 struct TokenUsageListQuery {
     #[serde(default)]
@@ -7789,6 +7806,37 @@ mod standalone_platform_entry_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod platform_me_route_tests {
+    /// Web 余额条走 `GET /api/platform/me`：必须先登录、standalone 短路，再取
+    /// 请求作用域的平台凭据去请求控制面。
+    #[test]
+    fn platform_me_route_guards_login_and_standalone_before_fetching() {
+        let source = include_str!("main.rs");
+        assert!(
+            source.contains(".route(\"/api/platform/me\", get(get_platform_me))"),
+            "/api/platform/me 路由必须注册"
+        );
+        let start = source
+            .find("async fn get_platform_me(")
+            .expect("get_platform_me 不在 main.rs 里了");
+        let body = &source[start..];
+        let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+        let body = &body[..end];
+        let guard = body
+            .find("require_platform_access(&state)?")
+            .expect("get_platform_me 缺少 require_platform_access(&state)?");
+        let standalone = body
+            .find("if pointer_core::deployment_mode::is_standalone()")
+            .expect("get_platform_me 缺少 standalone 短路");
+        let fetch = body
+            .find("fetch_platform_me")
+            .expect("get_platform_me 未调用 fetch_platform_me");
+        assert!(guard < standalone, "登录校验必须在 standalone 判定之前");
+        assert!(standalone < fetch, "standalone 短路必须在请求控制面之前");
     }
 }
 

@@ -2711,6 +2711,43 @@ pub async fn unbind_connector(
     .map_err(|e| format!("连接器解绑任务失败: {e}"))?
 }
 
+/// 连接器 token：保存 token-schema 字段并自动启用。
+#[tauri::command]
+pub async fn save_connector_token(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+    values: std::collections::HashMap<String, String>,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        core.connector_save_token(&uid, &connector_id, &values)
+            .map_err(|e| format!("{e:#}"))?;
+        core.connector_view(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("连接器 token 保存任务失败: {e}"))?
+}
+
+/// 连接器 token：清除本机凭据并禁用。
+#[tauri::command]
+pub async fn clear_connector_token(
+    state: State<'_, Arc<AppState>>,
+    connector_id: String,
+) -> Result<pointer_core::connectors::registry::ConnectorView, String> {
+    let uid = crate::platform_auth_gate::require_platform_user_id(state.inner()).await?;
+    let core = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        core.connector_unbind(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))?;
+        core.connector_view(&uid, &connector_id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("连接器 token 清除任务失败: {e}"))?
+}
+
 async fn set_connector_enabled(
     state: State<'_, Arc<AppState>>,
     connector_id: String,

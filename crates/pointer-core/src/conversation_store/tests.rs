@@ -333,7 +333,9 @@ mod tests {
             .display()
             .to_string();
         assert!(
-            host_default.replace('\\', "/").ends_with("/.pointer/workspaces/default"),
+            host_default
+                .replace('\\', "/")
+                .ends_with("/.pointer/workspaces/default"),
             "前置：宿主默认路径形状不对：{host_default}"
         );
 
@@ -406,10 +408,7 @@ mod tests {
         store.reconcile_default_projects().unwrap();
 
         let a = store.load_meta("conv-dt-a").unwrap().expect("admin conv");
-        let f = store
-            .load_meta("conv-dt-f")
-            .unwrap()
-            .expect("fanwei1 conv");
+        let f = store.load_meta("conv-dt-f").unwrap().expect("fanwei1 conv");
         assert!(!a.workspace_root.trim().is_empty());
         assert!(!f.workspace_root.trim().is_empty());
         assert_is_user_default_workspace(&a.workspace_root, admin);
@@ -417,7 +416,10 @@ mod tests {
 
         let project_a = a.project_id.expect("admin project");
         let project_f = f.project_id.expect("fanwei1 project");
-        assert_ne!(project_a, project_f, "each user gets its own default project");
+        assert_ne!(
+            project_a, project_f,
+            "each user gets its own default project"
+        );
         let loaded_a = store
             .load_project(&project_a, &ListScope::User(admin.into()))
             .unwrap()
@@ -842,6 +844,125 @@ mod tests {
             .unwrap();
         let cross_p: Value = serde_json::from_str(&cross_read).unwrap();
         assert_eq!(cross_p["success"], false);
+    }
+
+    #[test]
+    fn history_reads_bucketed_attachment_by_ref_without_resolving_a_path() {
+        use crate::media::{manager::AttachmentManager, scope::MediaScope};
+        use std::{sync::Arc, time::Duration};
+
+        let data = crate::test_support::isolate_app_data_dir();
+        let store = Arc::new(ConversationStore::open_in_dir(data.dir()).unwrap());
+        let conv_id = "history-bucketed";
+        let scope = MediaScope::for_owner("", conv_id).unwrap();
+        let manager = AttachmentManager::with_store(store.clone());
+        let record = manager
+            .create_bytes(
+                &scope,
+                scope.host_env().unwrap().as_ref(),
+                b"stored contents",
+                "report.txt",
+                "upload",
+            )
+            .unwrap();
+        let mut conv = sample_conv(conv_id, "History with a file", "needleword");
+        conv.messages[0].attachments = Some(vec![manager.to_media_attachment(&record)]);
+        store.sync_conversations(&[conv]).unwrap();
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let read = store.dispatch_read_tool_for_test(&json!({"conversation_id": conv_id}));
+            let search = store.dispatch_tool_for_test(&json!({"query": "needleword"}));
+            let cross_read = store.dispatch_read_tool_for_test(
+                &json!({"conversation_id": conv_id, "_session_user_id": "someone-else"}),
+            );
+            let cross_search = store.dispatch_tool_for_test(
+                &json!({"query": "needleword", "_session_user_id": "someone-else"}),
+            );
+            send.send([read, search, cross_read, cross_search]).unwrap();
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("history tools did not return");
+        worker.join().unwrap();
+        let [read, search, cross_read, cross_search] =
+            result.map(|response| serde_json::from_str::<Value>(&response.unwrap()).unwrap());
+        assert_eq!(cross_read["success"], false);
+        assert_eq!(cross_search["count"], 0);
+        for messages in [&read["messages"], &search["results"][0]["messages"]] {
+            let attachment = &messages[0]["attachments"][0];
+            assert_eq!(attachment["attachmentId"], record.id);
+            assert_eq!(attachment["fileName"], "report.txt");
+            assert!(attachment.get("localPath").is_none());
+            let reference = attachment["ref"].as_str().expect("stable media ref");
+            assert_eq!(
+                reference,
+                format!("pointer-media://{}", record.storage_rel_path)
+            );
+            assert!(manager
+                .find_by_media_ref("different-conversation", reference)
+                .unwrap()
+                .is_none());
+            let found = manager
+                .find_by_media_ref(conv_id, reference)
+                .unwrap()
+                .unwrap();
+            let path = manager.resolve_path(&found.id).unwrap().unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"stored contents");
+        }
+    }
+
+    #[test]
+    fn reentrant_conversation_connection_fails_before_waiting_and_rolls_back() {
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let key = "test_reentrant_connection";
+            let read_error = store
+                .db
+                .with_conn(|_| store.attachments_get("0123456789ab"))
+                .unwrap_err();
+            let write_error = store
+                .db
+                .with_conn(|_| store.attachments_delete("0123456789ab"))
+                .unwrap_err();
+            let transaction_error = store
+                .db
+                .execute_write(|conn| {
+                    conn.execute(
+                        "INSERT INTO store_meta (key, value) VALUES (?1, 'pending')",
+                        [key],
+                    )?;
+                    store.attachments_get("0123456789ab")
+                })
+                .unwrap_err();
+            let rolled_back = store
+                .db
+                .with_conn(|conn| {
+                    Ok(conn
+                        .query_row("SELECT value FROM store_meta WHERE key = ?1", [key], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?
+                        .is_none())
+                })
+                .unwrap();
+            assert!(store.attachments_get("0123456789ab").unwrap().is_none());
+            assert!(!store.attachments_delete("0123456789ab").unwrap());
+            send.send(([read_error, write_error, transaction_error], rolled_back))
+                .unwrap();
+        });
+        let (errors, rolled_back) = receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reentry blocked the connection");
+        worker.join().unwrap();
+        assert!(rolled_back);
+        for error in errors {
+            assert!(error.to_string().contains("reentrant access"), "{error:#}");
+        }
     }
 
     #[test]
@@ -1693,7 +1814,7 @@ mod tests {
         // Simulate stale FTS UNINDEXED metadata: the indexed row still belongs to
         // user-hit, but its redundant message_id points at the preceding assistant.
         {
-            let conn = store.db.conn.lock();
+            store.db.with_conn(|conn| {
             let (rowid, content, conversation_id, message_id, role): (
                 i64,
                 String,
@@ -1728,6 +1849,8 @@ mod tests {
                 params![rowid, content, conversation_id, role],
             )
             .unwrap();
+            Ok(())
+            }).unwrap();
         }
 
         let hits = store
@@ -2971,8 +3094,12 @@ mod tests {
         conv.messages.push(push);
 
         // Synthetic screen inject.
-        conv.messages
-            .push(msg("u-syn", Role::User, "[CUR_SCREEN] shot", 1_700_000_004_000));
+        conv.messages.push(msg(
+            "u-syn",
+            Role::User,
+            "[CUR_SCREEN] shot",
+            1_700_000_004_000,
+        ));
         // Legacy / unstamped row: unknown provenance stays NULL.
         conv.messages.push(msg(
             "u-legacy",
@@ -3306,23 +3433,35 @@ mod tests {
     // ---- `conversations.message_count`: trigger-maintained column ----------
 
     fn stored_count(store: &ConversationStore, conversation_id: &str) -> i64 {
-        let conn = store.db.conn.lock();
-        conn.query_row(
-            "SELECT message_count FROM conversations WHERE id = ?1",
-            params![conversation_id],
-            |row| row.get(0),
-        )
-        .unwrap()
+        store
+            .db
+            .with_conn(|conn| {
+                Ok({
+                    conn.query_row(
+                        "SELECT message_count FROM conversations WHERE id = ?1",
+                        params![conversation_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+                })
+            })
+            .unwrap()
     }
 
     fn real_count(store: &ConversationStore, conversation_id: &str) -> i64 {
-        let conn = store.db.conn.lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
-            params![conversation_id],
-            |row| row.get(0),
-        )
-        .unwrap()
+        store
+            .db
+            .with_conn(|conn| {
+                Ok({
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
+                        params![conversation_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+                })
+            })
+            .unwrap()
     }
 
     /// The whole point of the change: the column and `COUNT(*)` never disagree.
@@ -3340,12 +3479,17 @@ mod tests {
     }
 
     fn delete_message(store: &ConversationStore, conversation_id: &str, message_id: &str) {
-        let conn = store.db.conn.lock();
-        conn.execute(
-            "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
-            params![conversation_id, message_id],
-        )
-        .unwrap();
+        store
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
+                    params![conversation_id, message_id],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -3366,24 +3510,25 @@ mod tests {
         // ② upserting an existing id (ON CONFLICT DO UPDATE) must not count again.
         let mut edited = extra.clone();
         edited.content = "third (edited)".into();
-        store
-            .upsert_message_no_refresh("c-count", &edited)
-            .unwrap();
+        store.upsert_message_no_refresh("c-count", &edited).unwrap();
         assert_count_invariant(&store, "c-count", 3);
-        store
-            .append_missing_messages("c-count", &[edited])
-            .unwrap();
+        store.append_missing_messages("c-count", &[edited]).unwrap();
         assert_count_invariant(&store, "c-count", 3);
 
         // In-place updates (position / flags) never move the row count.
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
-                "UPDATE messages SET position = position + 10, context_included = 0
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE messages SET position = position + 10, context_included = 0
                   WHERE conversation_id = ?1",
-                params!["c-count"],
-            )
-            .unwrap();
+                        params!["c-count"],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
         assert_count_invariant(&store, "c-count", 3);
 
@@ -3393,12 +3538,17 @@ mod tests {
 
         // ④ deleting the whole transcript lands back on zero, never negative.
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
-                "DELETE FROM messages WHERE conversation_id = ?1",
-                params!["c-count"],
-            )
-            .unwrap();
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "DELETE FROM messages WHERE conversation_id = ?1",
+                        params!["c-count"],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
         assert_count_invariant(&store, "c-count", 0);
     }
@@ -3412,22 +3562,16 @@ mod tests {
         let conv = sample_conv("c-del", "T", "hello");
         store.save_all(&[conv]).unwrap();
         let extra = msg("e1", Role::Assistant, "", 5);
-        store
-            .append_missing_messages("c-del", &[extra])
-            .unwrap();
+        store.append_missing_messages("c-del", &[extra]).unwrap();
         assert_count_invariant(&store, "c-del", 3);
 
-        let deleted = store
-            .delete_messages("c-del", &["e1".to_string()])
-            .unwrap();
+        let deleted = store.delete_messages("c-del", &["e1".to_string()]).unwrap();
         assert_eq!(deleted, 1);
         assert_count_invariant(&store, "c-del", 2);
 
         // Idempotent: deleting a row that is already gone reports zero.
         assert_eq!(
-            store
-                .delete_messages("c-del", &["e1".to_string()])
-                .unwrap(),
+            store.delete_messages("c-del", &["e1".to_string()]).unwrap(),
             0
         );
         assert_count_invariant(&store, "c-del", 2);
@@ -3457,15 +3601,28 @@ mod tests {
         let scoped = msg("scoped-1", Role::Assistant, "sub agent work", 5);
         let payload = scoped.to_store_payload_json().unwrap();
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
-                "INSERT INTO messages (
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO messages (
                    conversation_id, message_id, role, content, payload, created_at_ms, position,
                    is_system_generated, context_included, is_scoped
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 1)",
-                params!["c-scope", "scoped-1", "assistant", "sub agent work", payload, 5i64, 99i64],
-            )
-            .unwrap();
+                        params![
+                            "c-scope",
+                            "scoped-1",
+                            "assistant",
+                            "sub agent work",
+                            payload,
+                            5i64,
+                            99i64
+                        ],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
         assert_count_invariant(&store, "c-scope", 3);
         assert_eq!(store.verify_message_count("c-scope").unwrap(), 3);
@@ -3506,8 +3663,13 @@ mod tests {
 
         // Simulate a database upgraded from the old build: column stale.
         {
-            let conn = store.db.conn.lock();
-            conn.execute("UPDATE conversations SET message_count = 0", [])
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute("UPDATE conversations SET message_count = 0", [])
+                        .unwrap();
+                    Ok(())
+                })
                 .unwrap();
         }
         assert_eq!(stored_count(&store, "c-bf"), 0);
@@ -3523,12 +3685,17 @@ mod tests {
 
         // The single-conversation repair channel still works after the flag.
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
-                "UPDATE conversations SET message_count = 99 WHERE id = 'c-bf'",
-                [],
-            )
-            .unwrap();
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE conversations SET message_count = 99 WHERE id = 'c-bf'",
+                        [],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
         assert_eq!(store.repair_message_count("c-bf").unwrap(), 2);
         assert_count_invariant(&store, "c-bf", 2);
@@ -3545,8 +3712,15 @@ mod tests {
 
         // Out-of-band surgery: the triggers disappear, so a new row drifts.
         {
-            let conn = store.db.conn.lock();
-            conn.execute_batch("DROP TRIGGER messages_count_ai; DROP TRIGGER messages_count_ad;")
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "DROP TRIGGER messages_count_ai; DROP TRIGGER messages_count_ad;",
+                    )
+                    .unwrap();
+                    Ok(())
+                })
                 .unwrap();
         }
         store
@@ -3566,15 +3740,21 @@ mod tests {
         drop(store);
         let reopened = ConversationStore::open(path).unwrap();
         let triggers: i64 = {
-            let conn = reopened.db.conn.lock();
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master
+            reopened
+                .db
+                .with_conn(|conn| {
+                    Ok({
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'trigger'
                     AND name IN ('messages_count_ai', 'messages_count_ad')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap()
+                    })
+                })
+                .unwrap()
         };
         assert_eq!(triggers, 2, "reopen must reinstall the count triggers");
         reopened
@@ -3656,34 +3836,40 @@ mod tests {
     fn messages_au_is_narrowed_to_fts_columns() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
-        let conn = store.db.conn.lock();
-
-        let sql = squeeze_ws(&messages_au_sql(&conn));
-        assert!(
-            sql.contains("AFTER UPDATE OF content, conversation_id, message_id, role ON messages"),
-            "messages_au must stay narrowed to FTS columns: {sql}"
-        );
-        assert!(
+        store
+            .db
+            .with_conn(|conn| {
+                let sql = squeeze_ws(&messages_au_sql(conn));
+                assert!(
+                    sql.contains(
+                        "AFTER UPDATE OF content, conversation_id, message_id, role ON messages"
+                    ),
+                    "messages_au must stay narrowed to FTS columns: {sql}"
+                );
+                assert!(
             sql.contains(
                 "'delete', old.id, old.content, old.conversation_id, old.message_id, old.role"
             ),
             "old index row must still be deleted: {sql}"
         );
-        assert!(
+                assert!(
             sql.contains(
                 "VALUES (new.id, new.content, new.conversation_id, new.message_id, new.role)"
             ),
             "new index row must still be inserted: {sql}"
         );
 
-        let rev: String = conn
-            .query_row(
-                "SELECT value FROM store_meta WHERE key = ?1",
-                params![crate::conversation_store::MESSAGES_AU_TRIGGER_META],
-                |row| row.get(0),
-            )
+                let rev: String = conn
+                    .query_row(
+                        "SELECT value FROM store_meta WHERE key = ?1",
+                        params![crate::conversation_store::MESSAGES_AU_TRIGGER_META],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(rev, crate::conversation_store::MESSAGES_AU_TRIGGER_REV);
+                Ok(())
+            })
             .unwrap();
-        assert_eq!(rev, crate::conversation_store::MESSAGES_AU_TRIGGER_REV);
     }
 
     /// Evidence 2: writes the app performs constantly (`is_milestone`,
@@ -3696,36 +3882,41 @@ mod tests {
             .save_all(&[sample_conv("c-au", "T", "alpha legacygamma")])
             .unwrap();
 
-        let conn = store.db.conn.lock();
-        let digest = fts_index_digest(&conn);
-        let changes = conn.total_changes();
-        conn.execute(
-            "UPDATE messages SET is_milestone = 1 WHERE message_id = 'msg_u1'",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE messages SET context_included = 0 WHERE message_id = 'msg_a1'",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE messages SET origin = 'system' WHERE message_id = 'msg_a1'",
-            [],
-        )
-        .unwrap();
+        store
+            .db
+            .with_conn(|conn| {
+                let digest = fts_index_digest(conn);
+                let changes = conn.total_changes();
+                conn.execute(
+                    "UPDATE messages SET is_milestone = 1 WHERE message_id = 'msg_u1'",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE messages SET context_included = 0 WHERE message_id = 'msg_a1'",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE messages SET origin = 'system' WHERE message_id = 'msg_a1'",
+                    [],
+                )
+                .unwrap();
 
-        assert_eq!(
-            fts_index_digest(&conn),
-            digest,
-            "non-FTS column writes must not rewrite the FTS index"
-        );
-        assert_eq!(
-            conn.total_changes() - changes,
-            3,
-            "only the three messages rows may change; the triggers must not fire"
-        );
-        assert_eq!(fts_hits(&conn, "legacygamma"), 1);
+                assert_eq!(
+                    fts_index_digest(conn),
+                    digest,
+                    "non-FTS column writes must not rewrite the FTS index"
+                );
+                assert_eq!(
+                    conn.total_changes() - changes,
+                    3,
+                    "only the three messages rows may change; the triggers must not fire"
+                );
+                assert_eq!(fts_hits(conn, "legacygamma"), 1);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Evidence 3: a `content` write still re-indexes — new text found, stale
@@ -3738,26 +3929,31 @@ mod tests {
             .save_all(&[sample_conv("c-au2", "T", "alpha legacygamma")])
             .unwrap();
 
-        let conn = store.db.conn.lock();
-        let digest = fts_index_digest(&conn);
-        conn.execute(
-            "UPDATE messages SET content = 'zebra replacement' WHERE message_id = 'msg_u1'",
-            [],
-        )
-        .unwrap();
+        store
+            .db
+            .with_conn(|conn| {
+                let digest = fts_index_digest(conn);
+                conn.execute(
+                    "UPDATE messages SET content = 'zebra replacement' WHERE message_id = 'msg_u1'",
+                    [],
+                )
+                .unwrap();
 
-        assert_ne!(
-            fts_index_digest(&conn),
-            digest,
-            "a content write must re-index"
-        );
-        assert_eq!(fts_hits(&conn, "zebra"), 1);
-        assert_eq!(
-            fts_hits(&conn, "legacygamma"),
-            0,
-            "stale content must be gone from the index"
-        );
-        assert_eq!(indexed_rowids(&conn, "msg_a1"), 1);
+                assert_ne!(
+                    fts_index_digest(conn),
+                    digest,
+                    "a content write must re-index"
+                );
+                assert_eq!(fts_hits(conn, "zebra"), 1);
+                assert_eq!(
+                    fts_hits(conn, "legacygamma"),
+                    0,
+                    "stale content must be gone from the index"
+                );
+                assert_eq!(indexed_rowids(conn, "msg_a1"), 1);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Locked-in expectation: `UPDATE OF` keys off the `SET` column list, not on
@@ -3771,24 +3967,29 @@ mod tests {
             .save_all(&[sample_conv("c-au3", "T", "alpha legacygamma")])
             .unwrap();
 
-        let conn = store.db.conn.lock();
-        let digest = fts_index_digest(&conn);
-        conn.execute(
-            "UPDATE messages SET content = content WHERE message_id = 'msg_u1'",
-            [],
-        )
-        .unwrap();
+        store
+            .db
+            .with_conn(|conn| {
+                let digest = fts_index_digest(conn);
+                conn.execute(
+                    "UPDATE messages SET content = content WHERE message_id = 'msg_u1'",
+                    [],
+                )
+                .unwrap();
 
-        assert_ne!(
-            fts_index_digest(&conn),
-            digest,
-            "same-value content write must still re-index"
-        );
-        assert_eq!(
-            fts_hits(&conn, "legacygamma"),
-            1,
-            "delete + insert must leave exactly one index row"
-        );
+                assert_ne!(
+                    fts_index_digest(conn),
+                    digest,
+                    "same-value content write must still re-index"
+                );
+                assert_eq!(
+                    fts_hits(conn, "legacygamma"),
+                    1,
+                    "delete + insert must leave exactly one index row"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Evidence 4: a database created before the narrowing — wide trigger, and a
@@ -3803,9 +4004,7 @@ mod tests {
             .save_all(&[sample_conv("c-up", "T", "alpha legacygamma")])
             .unwrap();
 
-        let digest_before;
-        {
-            let conn = store.db.conn.lock();
+        let digest_before = store.db.with_conn(|conn| {
             conn.execute_batch(
                 "DROP TRIGGER messages_au;
                  CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
@@ -3824,39 +4023,46 @@ mod tests {
                 params![crate::conversation_store::MESSAGES_AU_TRIGGER_META, crate::conversation_store::MESSAGES_AU_TRIGGER_REV],
             )
             .unwrap();
-            digest_before = fts_index_digest(&conn);
-        }
+            Ok(fts_index_digest(conn))
+        }).unwrap();
         drop(store);
 
         let reopened = ConversationStore::open(path).unwrap();
-        let conn = reopened.db.conn.lock();
-        let sql = squeeze_ws(&messages_au_sql(&conn));
-        assert!(
-            sql.contains("AFTER UPDATE OF content, conversation_id, message_id, role ON messages"),
-            "reopen must replace the wide trigger: {sql}"
-        );
-        assert_eq!(
-            fts_index_digest(&conn),
-            digest_before,
-            "upgrading the trigger definition must not rebuild the index"
-        );
+        reopened
+            .db
+            .with_conn(|conn| {
+                let sql = squeeze_ws(&messages_au_sql(conn));
+                assert!(
+                    sql.contains(
+                        "AFTER UPDATE OF content, conversation_id, message_id, role ON messages"
+                    ),
+                    "reopen must replace the wide trigger: {sql}"
+                );
+                assert_eq!(
+                    fts_index_digest(conn),
+                    digest_before,
+                    "upgrading the trigger definition must not rebuild the index"
+                );
 
-        // The upgraded trigger is live: non-FTS writes skip the index, content
-        // writes still re-index.
-        let digest = fts_index_digest(&conn);
-        conn.execute(
-            "UPDATE messages SET is_milestone = 1 WHERE message_id = 'msg_u1'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(fts_index_digest(&conn), digest);
-        conn.execute(
+                // The upgraded trigger is live: non-FTS writes skip the index, content
+                // writes still re-index.
+                let digest = fts_index_digest(conn);
+                conn.execute(
+                    "UPDATE messages SET is_milestone = 1 WHERE message_id = 'msg_u1'",
+                    [],
+                )
+                .unwrap();
+                assert_eq!(fts_index_digest(conn), digest);
+                conn.execute(
             "UPDATE messages SET content = 'zebra after upgrade' WHERE message_id = 'msg_u1'",
             [],
         )
         .unwrap();
-        assert_eq!(fts_hits(&conn, "zebra"), 1);
-        assert_eq!(fts_hits(&conn, "legacygamma"), 0);
+                assert_eq!(fts_hits(conn, "zebra"), 1);
+                assert_eq!(fts_hits(conn, "legacygamma"), 0);
+                Ok(())
+            })
+            .unwrap();
     }
 
     // ---- hot per-conversation read paths: 导航大纲 / lead working set --------
@@ -3902,9 +4108,7 @@ mod tests {
         let rows = stmt
             .query_map(params![conversation_id], |row| row.get::<_, String>(3))
             .unwrap();
-        rows.map(|row| row.unwrap())
-            .collect::<Vec<_>>()
-            .join(" | ")
+        rows.map(|row| row.unwrap()).collect::<Vec<_>>().join(" | ")
     }
 
     /// Production-shaped fixture: `total` rows in one conversation with the same
@@ -3912,87 +4116,93 @@ mod tests {
     /// transcript has, plus the preview edge cases (bubble text, blank bubble
     /// text, blank content, content at and past the prefix width).
     fn seed_big_transcript(store: &ConversationStore, conversation_id: &str, total: usize) {
-        let conn = store.db.conn.lock();
-        // FTS sync triggers would index every fixture row; not under test.
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS messages_ai;
+        store
+            .db
+            .with_conn(|conn| {
+                // FTS sync triggers would index every fixture row; not under test.
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS messages_ai;
              DROP TRIGGER IF EXISTS messages_ad;
              DROP TRIGGER IF EXISTS messages_au;",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO conversations (id, title, created_at_ms, updated_at_ms)
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO conversations (id, title, created_at_ms, updated_at_ms)
              VALUES (?1, 'big', 1, 1)",
-            params![conversation_id],
-        )
-        .unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        {
-            let mut insert = conn
-                .prepare(
-                    "INSERT INTO messages (
+                    params![conversation_id],
+                )
+                .unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                {
+                    let mut insert = conn
+                        .prepare(
+                            "INSERT INTO messages (
                        conversation_id, message_id, role, content, payload, created_at_ms,
                        position, is_system_generated, context_included, agent_instance_id,
                        is_scoped, is_milestone
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )
-                .unwrap();
-            for i in 0..total {
-                let slot = i % 50;
-                let (role, role_str, sysgen, scoped, ctx, instance, milestone) = match slot {
-                    0 => (Role::User, "user", 0, 0, 1, None, i64::from(i % 7 == 0)),
-                    1 => (Role::User, "user", 0, 1, 1, Some("sub"), 0),
-                    2 => (Role::User, "user", 1, 0, 1, None, 0),
-                    3 => (Role::Assistant, "assistant", 0, 0, 1, None, 0),
-                    _ => (Role::Assistant, "assistant", 0, 1, 0, Some("sub"), 0),
-                };
-                let content = if slot == 0 {
-                    match i % 5 {
-                        0 => format!("第{i}条：正文带空白\n\n第二段 {}", "填充".repeat(80)),
-                        1 => "   ".to_string(),
-                        2 => "x".repeat(LEGACY_OUTLINE_PREFIX_CHARS),
-                        3 => format!("气泡消息 {i}"),
-                        _ => format!("普通内容 {i}"),
+                        )
+                        .unwrap();
+                    for i in 0..total {
+                        let slot = i % 50;
+                        let (role, role_str, sysgen, scoped, ctx, instance, milestone) = match slot
+                        {
+                            0 => (Role::User, "user", 0, 0, 1, None, i64::from(i % 7 == 0)),
+                            1 => (Role::User, "user", 0, 1, 1, Some("sub"), 0),
+                            2 => (Role::User, "user", 1, 0, 1, None, 0),
+                            3 => (Role::Assistant, "assistant", 0, 0, 1, None, 0),
+                            _ => (Role::Assistant, "assistant", 0, 1, 0, Some("sub"), 0),
+                        };
+                        let content = if slot == 0 {
+                            match i % 5 {
+                                0 => format!("第{i}条：正文带空白\n\n第二段 {}", "填充".repeat(80)),
+                                1 => "   ".to_string(),
+                                2 => "x".repeat(LEGACY_OUTLINE_PREFIX_CHARS),
+                                3 => format!("气泡消息 {i}"),
+                                _ => format!("普通内容 {i}"),
+                            }
+                        } else {
+                            format!("正文 {i}")
+                        };
+                        let mut message = msg(&format!("m{i}"), role, &content, i as i64);
+                        message.ui_bindings = if slot == 0 {
+                            match i % 5 {
+                                3 => Some(MessageUiBindings {
+                                    bubble_text: Some(format!("气泡 {i}")),
+                                    ..Default::default()
+                                }),
+                                4 => Some(MessageUiBindings {
+                                    bubble_text: Some("   ".into()),
+                                    ..Default::default()
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let payload = message.to_store_payload_json().unwrap();
+                        insert
+                            .execute(params![
+                                conversation_id,
+                                format!("m{i}"),
+                                role_str,
+                                content,
+                                payload,
+                                i as i64,
+                                i as i64,
+                                sysgen,
+                                ctx,
+                                instance,
+                                scoped,
+                                milestone,
+                            ])
+                            .unwrap();
                     }
-                } else {
-                    format!("正文 {i}")
-                };
-                let mut message = msg(&format!("m{i}"), role, &content, i as i64);
-                message.ui_bindings = if slot == 0 {
-                    match i % 5 {
-                        3 => Some(MessageUiBindings {
-                            bubble_text: Some(format!("气泡 {i}")),
-                            ..Default::default()
-                        }),
-                        4 => Some(MessageUiBindings {
-                            bubble_text: Some("   ".into()),
-                            ..Default::default()
-                        }),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let payload = message.to_store_payload_json().unwrap();
-                insert
-                    .execute(params![
-                        conversation_id,
-                        format!("m{i}"),
-                        role_str,
-                        content,
-                        payload,
-                        i as i64,
-                        i as i64,
-                        sysgen,
-                        ctx,
-                        instance,
-                        scoped,
-                        milestone,
-                    ])
-                    .unwrap();
-            }
-        }
-        conn.execute_batch("COMMIT").unwrap();
+                }
+                conn.execute_batch("COMMIT").unwrap();
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Regression for the conversation-switch freeze: at 150k messages the
@@ -4010,26 +4220,32 @@ mod tests {
 
         // ---- 导航大纲: byte-identical to the legacy expression -----------------
         let expected: Vec<(String, String, bool)> = {
-            let conn = store.db.conn.lock();
-            let mut stmt = conn.prepare(&legacy_outline_sql()).unwrap();
-            let rows = stmt
-                .query_map(params!["big"], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
+            store
+                .db
+                .with_conn(|conn| {
+                    Ok({
+                        let mut stmt = conn.prepare(&legacy_outline_sql()).unwrap();
+                        let rows = stmt
+                            .query_map(params!["big"], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                ))
+                            })
+                            .unwrap();
+                        rows.map(|row| {
+                            let (message_id, raw, milestone) = row.unwrap();
+                            (
+                                message_id,
+                                persist::conversation_nav_preview(&raw),
+                                milestone != 0,
+                            )
+                        })
+                        .collect()
+                    })
                 })
-                .unwrap();
-            rows.map(|row| {
-                let (message_id, raw, milestone) = row.unwrap();
-                (
-                    message_id,
-                    persist::conversation_nav_preview(&raw),
-                    milestone != 0,
-                )
-            })
-            .collect()
+                .unwrap()
         };
         assert!(
             expected.len() > 2_500,
@@ -4049,12 +4265,18 @@ mod tests {
 
         // ---- lead working set: same rows, same order --------------------------
         let expected_working: Vec<String> = {
-            let conn = store.db.conn.lock();
-            let mut stmt = conn.prepare(legacy_working_set_sql()).unwrap();
-            let rows = stmt
-                .query_map(params!["big"], |row| row.get::<_, String>(0))
-                .unwrap();
-            rows.map(|row| row.unwrap()).collect()
+            store
+                .db
+                .with_conn(|conn| {
+                    Ok({
+                        let mut stmt = conn.prepare(legacy_working_set_sql()).unwrap();
+                        let rows = stmt
+                            .query_map(params!["big"], |row| row.get::<_, String>(0))
+                            .unwrap();
+                        rows.map(|row| row.unwrap()).collect()
+                    })
+                })
+                .unwrap()
         };
         let (working, db_count) = store.load_lead_working_messages("big").unwrap();
         assert_eq!(
@@ -4064,25 +4286,30 @@ mod tests {
         assert_eq!(db_count as usize, TOTAL, "count comes from the column");
 
         // ---- plans: bounded index ranges, never a table scan ------------------
-        let conn = store.db.conn.lock();
-        let outline_plan = explain(&conn, &persist::outline_query_sql(), "big");
-        assert!(
-            outline_plan.contains("idx_messages_conv_outline"),
-            "outline must use its covering index: {outline_plan}"
-        );
-        assert!(
-            !outline_plan.contains("SCAN messages"),
-            "outline must not scan the transcript: {outline_plan}"
-        );
-        let working_plan = explain(&conn, legacy_working_set_sql(), "big");
-        assert!(
-            working_plan.contains("idx_messages_conv_working_pos"),
-            "working set must use its index: {working_plan}"
-        );
-        assert!(
-            !working_plan.contains("SCAN messages"),
-            "working set must not scan the transcript: {working_plan}"
-        );
+        store
+            .db
+            .with_conn(|conn| {
+                let outline_plan = explain(conn, &persist::outline_query_sql(), "big");
+                assert!(
+                    outline_plan.contains("idx_messages_conv_outline"),
+                    "outline must use its covering index: {outline_plan}"
+                );
+                assert!(
+                    !outline_plan.contains("SCAN messages"),
+                    "outline must not scan the transcript: {outline_plan}"
+                );
+                let working_plan = explain(conn, legacy_working_set_sql(), "big");
+                assert!(
+                    working_plan.contains("idx_messages_conv_working_pos"),
+                    "working set must use its index: {working_plan}"
+                );
+                assert!(
+                    !working_plan.contains("SCAN messages"),
+                    "working set must not scan the transcript: {working_plan}"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -4090,26 +4317,37 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let index_count = |store: &ConversationStore| -> i64 {
-            let conn = store.db.conn.lock();
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master
+            store
+                .db
+                .with_conn(|conn| {
+                    Ok({
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM sqlite_master
                   WHERE type = 'index'
                     AND name IN ('idx_messages_conv_outline', 'idx_messages_conv_working_pos')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap()
+                    })
+                })
+                .unwrap()
         };
         assert_eq!(index_count(&store), 2);
 
         // A store written by an older build lacks both indexes.
         {
-            let conn = store.db.conn.lock();
-            conn.execute_batch(
-                "DROP INDEX idx_messages_conv_outline;
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "DROP INDEX idx_messages_conv_outline;
                  DROP INDEX idx_messages_conv_working_pos;",
-            )
-            .unwrap();
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
         assert_eq!(index_count(&store), 0);
         drop(store);
@@ -4125,13 +4363,19 @@ mod tests {
     // ---- turn_elapsed_ms: DB-backed turn duration -------------------------
 
     fn turn_elapsed_column_count(store: &ConversationStore) -> i64 {
-        let conn = store.db.conn.lock();
-        conn.query_row(
+        store
+            .db
+            .with_conn(|conn| {
+                Ok({
+                    conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'turn_elapsed_ms'",
             [],
             |row| row.get(0),
         )
         .unwrap()
+                })
+            })
+            .unwrap()
     }
 
     #[test]
@@ -4144,13 +4388,18 @@ mod tests {
         // Re-open: the always-run guard must see the column and skip ALTER.
         let reopened = ConversationStore::open_in_dir(dir.path()).unwrap();
         assert_eq!(turn_elapsed_column_count(&reopened), 1);
-        let conn = reopened.db.conn.lock();
-        let version: i64 = conn
-            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-                row.get(0)
+        reopened
+            .db
+            .with_conn(|conn| {
+                let version: i64 = conn
+                    .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(version, 28, "turn_elapsed_ms ships with schema v28");
+                Ok(())
             })
             .unwrap();
-        assert_eq!(version, 28, "turn_elapsed_ms ships with schema v28");
     }
 
     #[test]
@@ -4158,24 +4407,34 @@ mod tests {
         let dir = TempDir::new().unwrap();
         {
             let store = ConversationStore::open_in_dir(dir.path()).unwrap();
-            let conn = store.db.conn.lock();
-            // Simulate a database written by the previous build: no column,
-            // schema_version pinned one below. Both migration paths must fix it.
-            conn.execute_batch(
-                "ALTER TABLE messages DROP COLUMN turn_elapsed_ms;
+            store
+                .db
+                .with_conn(|conn| {
+                    // Simulate a database written by the previous build: no column,
+                    // schema_version pinned one below. Both migration paths must fix it.
+                    conn.execute_batch(
+                        "ALTER TABLE messages DROP COLUMN turn_elapsed_ms;
                  UPDATE schema_version SET version = 27;",
-            )
-            .unwrap();
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
         let reopened = ConversationStore::open_in_dir(dir.path()).unwrap();
         assert_eq!(turn_elapsed_column_count(&reopened), 1);
-        let conn = reopened.db.conn.lock();
-        let version: i64 = conn
-            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-                row.get(0)
+        reopened
+            .db
+            .with_conn(|conn| {
+                let version: i64 = conn
+                    .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(version, 28);
+                Ok(())
             })
             .unwrap();
-        assert_eq!(version, 28);
     }
 
     #[test]
@@ -4243,37 +4502,46 @@ mod tests {
             .append_missing_messages("conv-payload", &conv.messages)
             .unwrap();
 
-        let conn = store.db.conn.lock();
-        let (elapsed, payload): (Option<i64>, String) = conn
-            .query_row(
-                "SELECT turn_elapsed_ms, payload FROM messages
+        store
+            .db
+            .with_conn(|conn| {
+                let (elapsed, payload): (Option<i64>, String) = conn
+                    .query_row(
+                        "SELECT turn_elapsed_ms, payload FROM messages
                  WHERE conversation_id = 'conv-payload' AND message_id = 'msg_u1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(elapsed, Some(12_345));
-        assert!(
-            !payload.contains("turnElapsedMs"),
-            "the span is column-only: {payload}"
-        );
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(elapsed, Some(12_345));
+                assert!(
+                    !payload.contains("turnElapsedMs"),
+                    "the span is column-only: {payload}"
+                );
 
-        // Even a row that already carries the field must serialize without it.
-        let mut carried = crate::conversation_store::persist::msg(
-            "msg-carried",
-            Role::User,
-            "with span",
-            1,
-        );
-        carried.turn_elapsed_ms = Some(9_000);
-        let json = carried.to_store_payload_json().unwrap();
-        assert!(!json.contains("turnElapsedMs"), "{json}");
-        assert!(json.contains("msg-carried"));
+                // Even a row that already carries the field must serialize without it.
+                let mut carried = crate::conversation_store::persist::msg(
+                    "msg-carried",
+                    Role::User,
+                    "with span",
+                    1,
+                );
+                carried.turn_elapsed_ms = Some(9_000);
+                let json = carried.to_store_payload_json().unwrap();
+                assert!(!json.contains("turnElapsedMs"), "{json}");
+                assert!(json.contains("msg-carried"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     // ---- turn_elapsed_ms: one-shot legacy blob backfill -------------------
 
-    fn legacy_entry(conversation_id: &str, message_id: &str, elapsed_ms: i64) -> TurnElapsedBackfillEntry {
+    fn legacy_entry(
+        conversation_id: &str,
+        message_id: &str,
+        elapsed_ms: i64,
+    ) -> TurnElapsedBackfillEntry {
         TurnElapsedBackfillEntry {
             conversation_id: conversation_id.to_string(),
             message_id: message_id.to_string(),
@@ -4281,7 +4549,11 @@ mod tests {
         }
     }
 
-    fn stored_span(store: &ConversationStore, conversation_id: &str, message_id: &str) -> Option<i64> {
+    fn stored_span(
+        store: &ConversationStore,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Option<i64> {
         store
             .load_messages(conversation_id)
             .unwrap()
@@ -4291,14 +4563,20 @@ mod tests {
     }
 
     fn backfill_flag(store: &ConversationStore) -> Option<String> {
-        let conn = store.db.conn.lock();
-        conn.query_row(
-            "SELECT value FROM store_meta WHERE key = 'turn_elapsed_backfill_v1'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap()
+        store
+            .db
+            .with_conn(|conn| {
+                Ok({
+                    conn.query_row(
+                        "SELECT value FROM store_meta WHERE key = 'turn_elapsed_backfill_v1'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap()
+                })
+            })
+            .unwrap()
     }
 
     #[test]
@@ -4416,12 +4694,17 @@ mod tests {
             .save_all(&[sample_conv("conv-flagged", "Flagged", "question")])
             .unwrap();
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
                 "INSERT INTO store_meta(key, value) VALUES ('turn_elapsed_backfill_v1', '1')",
                 [],
             )
             .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
 
         let report = store
@@ -4455,10 +4738,7 @@ mod tests {
             display_summary: None,
             resolved_arguments: None,
         }]);
-        conv.messages = vec![
-            msg("msg_u1", Role::User, "hi", 1_700_000_000_000),
-            asst,
-        ];
+        conv.messages = vec![msg("msg_u1", Role::User, "hi", 1_700_000_000_000), asst];
         conv
     }
 
@@ -4504,15 +4784,20 @@ mod tests {
             )
             .unwrap();
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
-                "UPDATE runs
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE runs
                  SET status = 'cancelled',
                      error = 'interrupted by server restart'
                  WHERE run_id = 'run-old'",
-                [],
-            )
-            .unwrap();
+                        [],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
 
         assert_eq!(store.runs_reconcile_interrupted().unwrap(), 0);
@@ -4542,30 +4827,31 @@ mod tests {
             )
             .unwrap();
         {
-            let conn = store.db.conn.lock();
-            conn.execute(
-                "UPDATE runs
+            store
+                .db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE runs
                  SET status = 'cancelled',
                      error = 'interrupted by server restart'
                  WHERE run_id = 'run-leftover'",
-                [],
-            )
-            .unwrap();
+                        [],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
         }
 
         assert_eq!(
-            store
-                .repair_historical_interrupted_messages_once()
-                .unwrap(),
+            store.repair_historical_interrupted_messages_once().unwrap(),
             1
         );
         let loaded = store.load_messages("c-leftover").unwrap();
         let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
         assert_eq!(asst.status, "done");
         assert_eq!(
-            store
-                .repair_historical_interrupted_messages_once()
-                .unwrap(),
+            store.repair_historical_interrupted_messages_once().unwrap(),
             0,
             "the store_meta flag must short-circuit a replay"
         );
@@ -4657,7 +4943,10 @@ mod tests {
         store.sync_conversations(&[conv]).unwrap();
 
         // 默认无专家。
-        assert_eq!(store.session_summons_expert_id("conv-summon").unwrap(), None);
+        assert_eq!(
+            store.session_summons_expert_id("conv-summon").unwrap(),
+            None
+        );
 
         store
             .patch_session_summons_expert_id("conv-summon", Some("com.example.expert"))
@@ -4678,7 +4967,10 @@ mod tests {
         reopened
             .patch_session_summons_expert_id("conv-summon", Some("   "))
             .unwrap();
-        assert_eq!(reopened.session_summons_expert_id("conv-summon").unwrap(), None);
+        assert_eq!(
+            reopened.session_summons_expert_id("conv-summon").unwrap(),
+            None
+        );
 
         // 清除后重开仍为 None。
         reopened

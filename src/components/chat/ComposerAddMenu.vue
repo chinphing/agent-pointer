@@ -17,11 +17,14 @@ import {
 } from '../../lib/summonCatalog'
 import {
   connectorAvatarSrc,
+  connectorMarketAvatarSrc,
   expertAvatarSrc,
   orgPluginAvatarSrc,
   skillAvatarSrc,
   skillOrgAvatarSrc
 } from '../../lib/summonAvatars'
+import { connectorMarketAvatarPath } from '../../lib/api'
+import { isTauriRuntime } from '../../lib/runtime'
 import {
   buildConnectorEntries,
   connectorNeedsAuth,
@@ -100,6 +103,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const isDesktop = isTauriRuntime()
 
 const menuRef = ref<HTMLDivElement | null>(null)
 const leftPanelRef = ref<HTMLDivElement | null>(null)
@@ -118,9 +122,46 @@ const anchorStyle = ref<{ left: string; top?: string; bottom?: string } | null>(
 const resolvedDirection = ref<MenuDirection>('down')
 const leftPanelHeight = ref<number | null>(null)
 const brokenAvatars = ref<Set<string>>(new Set())
+/** 市场未安装连接器的头像本地缓存路径（桌面端按需解析；slug → 本地路径）。 */
+const marketAvatars = ref<Record<string, string>>({})
+/** 正在解析头像的 slug（避免重复请求）。 */
+const marketAvatarPending = new Set<string>()
 const showAllOverride = ref(false)
 let shellObserver: ResizeObserver | null = null
 let leftPanelObserver: ResizeObserver | null = null
+
+/** 桌面端解析市场头像：核心层带 Bearer 拉取并缓存，返回本地路径；失败不记负缓存。 */
+async function resolveMarketAvatar(slug: string) {
+  if (!isDesktop || marketAvatars.value[slug]) return
+  if (marketAvatarPending.has(slug)) return
+  marketAvatarPending.add(slug)
+  try {
+    const path = await connectorMarketAvatarPath(slug)
+    if (path) marketAvatars.value = { ...marketAvatars.value, [slug]: path }
+  } catch {
+    // 失败回退首字占位；下次打开菜单再试。
+  } finally {
+    marketAvatarPending.delete(slug)
+  }
+}
+
+/** 连接器行头像：市场未安装项走市场头像路由，已安装项沿用连接器头像路由。 */
+function connectorAvatarFor(c: ConnectorView): string | null {
+  if (isMarketOnlyConnector(c)) {
+    return connectorMarketAvatarSrc(c.connectorId, marketAvatars.value[c.connectorId])
+  }
+  return connectorAvatarSrc(c.connectorId, c.avatar)
+}
+
+watch(
+  () => props.connectors,
+  connectors => {
+    for (const c of connectors) {
+      if (isMarketOnlyConnector(c)) void resolveMarketAvatar(c.connectorId)
+    }
+  },
+  { immediate: true }
+)
 
 function entryAvatarSrc(entry: SummonEntry): string | null {
   if (brokenAvatars.value.has(entry.id)) return null
@@ -682,7 +723,6 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             :key="`connector-${entry.id}`"
             type="button"
             class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
-            :class="isConnectorConnected(entry.connector) ? 'composer-dropdown-item-active' : ''"
             role="menuitemcheckbox"
             :aria-checked="entry.connector.enabled"
             :disabled="isConnectorBusy(entry.connector)"
@@ -693,7 +733,7 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
               :name="entry.name"
               :seed="entry.connector.connectorId"
               size="xs"
-              :src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"
+              :src="connectorAvatarFor(entry.connector)"
             />
             <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
             <span class="shrink-0 whitespace-nowrap text-[10.5px] text-muted">

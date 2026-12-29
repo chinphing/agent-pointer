@@ -7,6 +7,8 @@ import { useChatStore } from '../../stores/chat'
 import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { useSettingsStore } from '../../stores/settings'
 import PlatformLoginActions from '../auth/PlatformLoginActions.vue'
+import ConnectorDetailSummary from '../settings/panels/ConnectorDetailSummary.vue'
+import ConnectorTokenForm from '../settings/panels/ConnectorTokenForm.vue'
 import { resolveAgentUi, resolveLeadAgentUi, composerAgentLabel } from '../../lib/agentUi'
 import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
 import { hasAnyProviderKey } from '../../lib/providerKeys'
@@ -27,6 +29,7 @@ import {
   listConnectorMarket,
   listConnectors,
   installConnectorFromMarket,
+  saveConnectorToken,
   saveChatAttachment,
   setComputerConversationMonitor,
   setConversationSummons,
@@ -34,9 +37,10 @@ import {
   cancelComputerMonitorPick
 } from '../../lib/api'
 import type { ConnectorMarketItem, ConnectorView } from '../../types/connector'
-import { mergeConnectorsWithMarket } from '../../lib/connectorAddMenu'
+import { mergeConnectorsWithMarket, isTokenConnector } from '../../lib/connectorAddMenu'
 import { createConnectorAuthRunner, type ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
 import { openExternalUrl } from '../../lib/openExternalUrl'
+import { connectorAvatarSrc } from '../../lib/summonAvatars'
 import { getLocalFileSize } from '../../lib/tauri'
 import { detectDesktopOs } from '../../lib/desktopOs'
 import {
@@ -425,6 +429,11 @@ const connectorAuthRunner = createConnectorAuthRunner({
     else delete connectorAuthPhase[id]
   }
 })
+/** 加号菜单里点击 token 连接器时，直接在输入框上方弹凭证表单，不跳设置页。 */
+const tokenModalConnector = ref<ConnectorView | null>(null)
+const tokenModalValues = reactive<Record<string, string>>({})
+const tokenModalSaving = ref(false)
+const tokenModalError = ref('')
 const summonSkillIds = ref<string[]>([])
 const summonExpertId = ref<string | null>(null)
 const summonsDirty = ref(false)
@@ -818,10 +827,75 @@ function onAddMenuOpenConnectors() {
   openSettings?.('connectors')
 }
 
+function resetComposerTokenForm(c: ConnectorView | null) {
+  for (const key of Object.keys(tokenModalValues)) delete tokenModalValues[key]
+  tokenModalError.value = ''
+  const configured = new Set(c?.tokenConfigured ?? [])
+  for (const f of c?.tokenSchema?.fields ?? []) {
+    const key = f.key.trim()
+    if (!key) continue
+    tokenModalValues[key] = configured.has(key) ? '' : (f.defaultValue ?? '')
+  }
+}
+
+function onTokenModalFieldUpdate(key: string, value: string) {
+  tokenModalValues[key] = value
+}
+
+function composerConnectorAvatar(c: ConnectorView): string | null {
+  return connectorAvatarSrc(c.connectorId, c.avatar)
+}
+
+function openComposerTokenModal(c: ConnectorView) {
+  showAddMenu.value = false
+  tokenModalConnector.value = c
+  resetComposerTokenForm(c)
+}
+
+function closeComposerTokenModal() {
+  if (tokenModalSaving.value) return
+  tokenModalConnector.value = null
+  resetComposerTokenForm(null)
+}
+
+async function saveComposerToken() {
+  const c = tokenModalConnector.value
+  if (!c || tokenModalSaving.value) return
+  const payload: Record<string, string> = {}
+  for (const f of c.tokenSchema?.fields ?? []) {
+    const key = f.key.trim()
+    if (!key) continue
+    const value = (tokenModalValues[key] ?? '').trim()
+    if (value) payload[key] = value
+  }
+  tokenModalSaving.value = true
+  tokenModalError.value = ''
+  try {
+    const updated = await saveConnectorToken(c.connectorId, payload)
+    upsertLocalConnector(updated)
+    tokenModalConnector.value = null
+    resetComposerTokenForm(null)
+    chat.showUiToast(
+      t('settings.connectors.tokenSaved', { name: updated.name || c.name }),
+      'success'
+    )
+  } catch (e) {
+    tokenModalError.value = t('settings.connectors.tokenSaveFailed', {
+      error: e instanceof Error ? e.message : String(e)
+    })
+  } finally {
+    tokenModalSaving.value = false
+  }
+}
+
 /** 菜单里点击需授权连接器：直接发起授权并打开授权页，不跳设置页。 */
 function onAddMenuAuthorizeConnector(id: string) {
   const target = connectors.value.find(c => c.connectorId === id)
   if (!target) return
+  if (isTokenConnector(target)) {
+    openComposerTokenModal(target)
+    return
+  }
   void connectorAuthRunner.start(target)
 }
 
@@ -845,7 +919,13 @@ async function onAddMenuInstallConnector(id: string) {
     delete connectorAuthPhase[id]
     connectorBusyId.value = null
   }
-  if (installed && !installed.enabled) void connectorAuthRunner.start(installed)
+  if (installed && !installed.enabled) {
+    if (isTokenConnector(installed)) {
+      openComposerTokenModal(installed)
+    } else {
+      void connectorAuthRunner.start(installed)
+    }
+  }
 }
 
 onUnmounted(() => {
@@ -2648,6 +2728,41 @@ onUnmounted(() => {
         <span v-if="!hasAnyKey" class="text-[10px] text-muted">{{ t('chat.noKeyConfigured') }}</span>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="tokenModalConnector"
+        class="pointer-events-auto fixed inset-0 z-[10005] flex items-center justify-center bg-foreground/26 p-4"
+        role="presentation"
+        @click.self="closeComposerTokenModal"
+      >
+        <div
+          class="max-h-[88vh] w-[640px] max-w-full overflow-y-auto rounded-2xl border border-border bg-card p-8 shadow-xl"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="tokenModalConnector.name"
+        >
+          <ConnectorDetailSummary
+            :connector="tokenModalConnector"
+            :src="composerConnectorAvatar(tokenModalConnector)"
+            :connecting="tokenModalSaving"
+            :closeable="!tokenModalSaving"
+            @close="closeComposerTokenModal"
+          />
+          <ConnectorTokenForm
+            class="mt-6"
+            :connector="tokenModalConnector"
+            :show-intro="false"
+            :values="tokenModalValues"
+            :saving="tokenModalSaving"
+            :error="tokenModalError"
+            @update-field="onTokenModalFieldUpdate"
+            @save="saveComposerToken"
+            @cancel="closeComposerTokenModal"
+          />
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 

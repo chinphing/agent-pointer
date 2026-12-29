@@ -13,7 +13,7 @@ import type {
   ConnectorCliStatusView,
   ConnectorView
 } from '../types/connector'
-import { isCliConnector, isOAuthConnector } from './connectorAddMenu'
+import { isCliConnector, isOAuthConnector, isTokenConnector } from './connectorAddMenu'
 
 export const CONNECTOR_AUTH_POLL_MS = 2000
 /** OAuth 后台等 loopback 回调的最长时间（与后端 180s 超时对齐）。 */
@@ -290,6 +290,8 @@ export function createConnectorAuthRunner(deps: ConnectorAuthDeps): ConnectorAut
     if (disposed) return
     const id = c.connectorId
     if (pending.has(id)) return
+    // token 连接器需要表单输入，不能在加号菜单里无交互地完成。
+    if (isTokenConnector(c)) return
     if (isCliConnector(c)) {
       await runCli(c)
       return

@@ -23,6 +23,8 @@ pub const BUNDLED_SKILL_IDS: &[&str] = &[
     "find-skills",
     "dev-env-setup",
     "skill-manager",
+    "plugin-manager",
+    "connector-manager",
     "pointer-manager",
     "agent-browser",
 ];

@@ -355,6 +355,11 @@ export interface RuntimeApi {
   disableConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
   unbindConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
   authorizeConnector(connectorId: string): Promise<import('../types/connector').ConnectorAuthorizeStart>
+  saveConnectorToken(
+    connectorId: string,
+    values: Record<string, string>
+  ): Promise<import('../types/connector').ConnectorView>
+  clearConnectorToken(connectorId: string): Promise<import('../types/connector').ConnectorView>
   connectorCliStatus(connectorId: string): Promise<import('../types/connector').ConnectorCliStatusView>
   connectorCliInstall(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
   connectorCliAuth(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
@@ -550,6 +555,8 @@ export const enableConnector = api.enableConnector
 export const disableConnector = api.disableConnector
 export const unbindConnector = api.unbindConnector
 export const authorizeConnector = api.authorizeConnector
+export const saveConnectorToken = api.saveConnectorToken
+export const clearConnectorToken = api.clearConnectorToken
 export const connectorCliStatus = api.connectorCliStatus
 export const connectorCliInstall = api.connectorCliInstall
 export const connectorCliAuth = api.connectorCliAuth

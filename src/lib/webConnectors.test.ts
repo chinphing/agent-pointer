@@ -8,6 +8,8 @@ import {
   disableConnector,
   unbindConnector,
   authorizeConnector,
+  saveConnectorToken,
+  clearConnectorToken,
   connectorCliStatus,
   connectorCliInstall,
   connectorCliAuth,
@@ -220,6 +222,19 @@ describe('web connector API', () => {
     const { url, init } = lastCall()
     expect(url.pathname).toBe('/api/org/refresh')
     expect(init?.method).toBe('POST')
+  })
+
+  it('posts token fields and deletes token credentials', async () => {
+    await saveConnectorToken('itjuzi-mcp', { ITJUZI_MCP_API_KEY: 'secret' })
+    let call = lastCall()
+    expect(call.url.pathname).toBe('/api/connectors/itjuzi-mcp/token')
+    expect(call.init?.method).toBe('POST')
+    expect(JSON.parse(String(call.init?.body))).toEqual({ ITJUZI_MCP_API_KEY: 'secret' })
+
+    await clearConnectorToken('itjuzi-mcp')
+    call = lastCall()
+    expect(call.url.pathname).toBe('/api/connectors/itjuzi-mcp/token')
+    expect(call.init?.method).toBe('DELETE')
   })
 
   it('passes through CLI status streaming fields', async () => {

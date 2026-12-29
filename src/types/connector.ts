@@ -5,20 +5,51 @@
 
 export type ConnectorStatus = 'disabled' | 'needs-auth' | 'authorized' | 'enabled'
 
+export interface ConnectorTokenSchemaField {
+  key: string
+  label: string
+  label_en?: string | null
+  type?: string | null
+  required?: boolean
+  placeholder?: string | null
+  placeholder_en?: string | null
+  description?: string | null
+  description_en?: string | null
+  defaultValue?: string | null
+  helpText?: string | null
+  helpText_en?: string | null
+  helpUrl?: string | null
+}
+
+export interface ConnectorTokenSchema {
+  title: string
+  title_en?: string | null
+  description?: string | null
+  description_en?: string | null
+  docUrl?: string | null
+  docLabel?: string | null
+  docLabel_en?: string | null
+  fields: ConnectorTokenSchemaField[]
+}
+
 export interface ConnectorView {
   connectorId: string
   /** 市场元数据里的中文展示名；缺失时回退为包 id。 */
   name: string
   /** 市场元数据里的中文描述；缺失时为空串。 */
   description: string
-  /** `mcp-oauth` / `mcp-server-side` / `mcp-stdio-cli` / `cli-only`。 */
+  /** `mcp-oauth` / `mcp-token` / `mcp-server-side` / `mcp-stdio-cli` / `cli-only`。 */
   kind: string
-  /** `oauth` / `server-side` / `cli`。 */
+  /** `oauth` / `token` / `server-side` / `cli`。 */
   authMode: string
   enabled: boolean
   status: ConnectorStatus
   skills: string[]
   tools: string[]
+  /** token 连接器的凭证表单定义。 */
+  tokenSchema?: ConnectorTokenSchema | null
+  /** 已保存到本机凭证库的 token 字段 key（不返回明文）。 */
+  tokenConfigured?: string[]
   /** 头像文件绝对路径（包内 `avatars/*` / `assets/avatar.png`）；无头像为 null。 */
   avatar?: string | null
 }

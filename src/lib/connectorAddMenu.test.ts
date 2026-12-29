@@ -5,6 +5,7 @@ import {
   connectorToggleAction,
   isConnectorConnected,
   isMarketOnlyConnector,
+  isTokenConnector,
   mergeConnectorsWithMarket
 } from './connectorAddMenu'
 import { filterSummonItems } from './summonCatalog'
@@ -65,6 +66,22 @@ describe('connector add-menu helpers', () => {
     expect(
       connectorNeedsAuth(connector({ authMode: 'server-side', kind: 'builtin', status: 'disabled' }))
     ).toBe(false)
+  })
+
+  it('treats token connectors as needing credentials until authorized', () => {
+    expect(isTokenConnector(connector({ authMode: 'token', kind: 'mcp-token' }))).toBe(true)
+    expect(
+      connectorNeedsAuth(connector({ authMode: 'token', kind: 'mcp-token', status: 'disabled' }))
+    ).toBe(true)
+    expect(
+      connectorNeedsAuth(connector({ authMode: 'token', kind: 'mcp-token', status: 'authorized' }))
+    ).toBe(false)
+    expect(
+      connectorToggleAction(connector({ authMode: 'token', kind: 'mcp-token', status: 'disabled' }))
+    ).toBe('authorize')
+    expect(
+      connectorToggleAction(connector({ authMode: 'token', kind: 'mcp-token', status: 'authorized' }))
+    ).toBe('enable')
   })
 
   it('maps a click to disable / enable / authorize', () => {

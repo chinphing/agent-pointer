@@ -88,6 +88,7 @@ npm run web:dev
 | [cloud-host-integration.md](cloud-host-integration.md) | 云实例自部署、环境变量、认证链路 |
 | [desktop-oauth-web-integration.md](desktop-oauth-web-integration.md) | 桌面 OAuth 回调与官网 `?desktop_oauth=success` |
 | [mcp.md](mcp.md) | MCP 客户端接入：stdio / HTTP 双传输、配置载体、生命周期、管理 API |
+| [connector-integration.md](connector-integration.md) | 连接器包结构与四类认证路径；外部系统 MCP OAuth 对接端点、JSON、限制与联调清单 |
 | [webhook-api.md](webhook-api.md) | 通用 Webhook API（触发 Agent、鉴权、附件、同步/异步） |
 
 用户侧 IM 操作摘要见 [`../user/im-channels.md`](../user/im-channels.md)。

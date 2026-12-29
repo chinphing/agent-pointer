@@ -3264,6 +3264,8 @@ mod builtin_agent_tests {
             "find-skills",
             "dev-env-setup",
             "skill-manager",
+            "plugin-manager",
+            "connector-manager",
             "pointer-manager",
             "agent-browser",
         ] {
@@ -3303,8 +3305,10 @@ mod builtin_agent_tests {
             ids,
             vec![
                 "agent-browser".to_string(),
+                "connector-manager".to_string(),
                 "dev-env-setup".to_string(),
                 "find-skills".to_string(),
+                "plugin-manager".to_string(),
                 "skill-manager".to_string(),
             ]
         );
@@ -3364,6 +3368,22 @@ mod builtin_agent_tests {
                 .def
                 .default_skill_ids
                 .iter()
+                .any(|id| id == "plugin-manager"),
+            "coder defaultSkillIds should include plugin-manager"
+        );
+        assert!(
+            agent
+                .def
+                .default_skill_ids
+                .iter()
+                .any(|id| id == "connector-manager"),
+            "coder defaultSkillIds should include connector-manager"
+        );
+        assert!(
+            agent
+                .def
+                .default_skill_ids
+                .iter()
                 .any(|id| id == "agent-browser"),
             "coder defaultSkillIds should include agent-browser"
         );
@@ -3411,8 +3431,10 @@ mod builtin_agent_tests {
             ids,
             vec![
                 "agent-browser".to_string(),
+                "connector-manager".to_string(),
                 "dev-env-setup".to_string(),
                 "find-skills".to_string(),
+                "plugin-manager".to_string(),
                 "skill-manager".to_string(),
             ]
         );
@@ -3423,8 +3445,10 @@ mod builtin_agent_tests {
             &AgentSkillState::new(),
             &[],
         );
-        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.len(), 6);
         assert!(ids.iter().any(|id| id == "skill-manager"));
+        assert!(ids.iter().any(|id| id == "plugin-manager"));
+        assert!(ids.iter().any(|id| id == "connector-manager"));
     }
 
     /// `step_summary` has one definition, in `core.md`. A Scenario module that

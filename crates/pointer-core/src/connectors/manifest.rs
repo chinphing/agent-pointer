@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 pub const MCP_CONFIG_FILE: &str = "mcp.json";
 /// CLI 配置文件。
 pub const CLI_CONFIG_FILE: &str = "cli.json";
+/// token 凭证表单定义（WorkBuddy 连接器包约定）。
+pub const TOKEN_SCHEMA_FILE: &str = "token-schema.json";
 /// 连接器技能目录。
 pub const SKILLS_DIR_NAME: &str = "skills";
 /// 安装元数据文件名（与 `mcp.json` / `cli.json` 同目录；市场安装与本地导入都会写）。
@@ -61,7 +63,7 @@ pub fn load_connector_meta(io: &dyn Environment, dir: &Path) -> Option<Connector
     }
 }
 
-/// 连接器接入形态（设计文档 §1 的 4 类）。
+/// 连接器接入形态（设计文档 §1 的 4 类 + token-schema 表单认证）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConnectorKind {
@@ -69,6 +71,8 @@ pub enum ConnectorKind {
     McpOAuth,
     /// MCP server-side / header：服务端鉴权或静态请求头。
     McpServerSide,
+    /// MCP token：通过 `token-schema.json` 表单填写凭证，再解析 `${KEY}`。
+    McpToken,
     /// stdio MCP + CLI preAuth（`mcp.json.preAuth = "cli"`）。
     McpStdioCli,
     /// 纯 CLI 连接器（`cli.json`）。
@@ -80,10 +84,74 @@ impl ConnectorKind {
         match self {
             ConnectorKind::McpOAuth => "mcp-oauth",
             ConnectorKind::McpServerSide => "mcp-server-side",
+            ConnectorKind::McpToken => "mcp-token",
             ConnectorKind::McpStdioCli => "mcp-stdio-cli",
             ConnectorKind::CliOnly => "cli-only",
         }
     }
+}
+
+/// WorkBuddy 连接器包的 token 凭证表单定义（`token-schema.json`）。
+///
+/// 字段值由宿主 UI 收集，保存到本机凭据存储；`fields[].key` 对应
+/// `mcp.json` 中 `headers` / `env` / `url` 的 `${KEY}` 占位符。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenSchema {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "title_en")]
+    pub title_en: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "description_en")]
+    pub description_en: Option<String>,
+    #[serde(default)]
+    pub doc_url: Option<String>,
+    #[serde(default)]
+    pub doc_label: Option<String>,
+    #[serde(default, alias = "docLabel_en")]
+    pub doc_label_en: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<TokenSchemaField>,
+}
+
+impl TokenSchema {
+    pub fn has_fields(&self) -> bool {
+        self.fields.iter().any(|f| !f.key.trim().is_empty())
+    }
+}
+
+/// `token-schema.json` 的单个字段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenSchemaField {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, alias = "label_en")]
+    pub label_en: Option<String>,
+    #[serde(default, rename = "type")]
+    pub field_type: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default, alias = "placeholder_en")]
+    pub placeholder_en: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, alias = "description_en")]
+    pub description_en: Option<String>,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub help_text: Option<String>,
+    #[serde(default, alias = "helpText_en")]
+    pub help_text_en: Option<String>,
+    #[serde(default)]
+    pub help_url: Option<String>,
 }
 
 /// 市场元数据（`.codebuddy-connector/connectors.json` 里的单条，只取分类需要的字段）。
@@ -196,6 +264,14 @@ pub struct ConnectorMcpServer {
     pub runtime: Option<RuntimeSpec>,
     #[serde(default, rename = "npmRegistries")]
     pub npm_registries: Vec<String>,
+    /// WorkBuddy 扩展元数据（展示名、图标、`auth.type=token` 与内嵌 `tokenSchema`）。
+    /// 原样保留，避免合并配置时丢失。
+    #[serde(
+        default,
+        rename = "x-workbuddy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub x_workbuddy: Option<serde_json::Value>,
 }
 
 impl ConnectorMcpServer {
@@ -217,6 +293,29 @@ impl ConnectorMcpServer {
             }
         }
         self.command.is_some() && self.url.is_none()
+    }
+
+    /// WorkBuddy 扩展声明的认证类型（如 `token`）。
+    pub fn workbuddy_auth_type(&self) -> Option<&str> {
+        self.x_workbuddy
+            .as_ref()?
+            .get("auth")?
+            .get("type")?
+            .as_str()
+    }
+
+    /// 内嵌在 `x-workbuddy.auth.tokenSchema` 的凭证表单定义。
+    pub fn inline_token_schema(&self) -> Option<TokenSchema> {
+        let value = self.x_workbuddy.as_ref()?.get("auth")?.get("tokenSchema")?;
+        serde_json::from_value::<TokenSchema>(value.clone())
+            .ok()
+            .filter(TokenSchema::has_fields)
+    }
+
+    /// 是否声明为 token 认证。
+    pub fn has_workbuddy_token_auth(&self) -> bool {
+        self.workbuddy_auth_type()
+            .is_some_and(|t| t.eq_ignore_ascii_case("token"))
     }
 
     /// 按平台取 `commandByPlatform` 里的覆盖项（支持 `macos`→`darwin`、
@@ -380,6 +479,8 @@ pub struct ConnectorPackage {
     pub dir: PathBuf,
     pub mcp: Option<McpConfig>,
     pub cli: Option<CliConfig>,
+    /// `token-schema.json` 或内嵌 `x-workbuddy.auth.tokenSchema`（存在时）。
+    pub token_schema: Option<TokenSchema>,
     /// `skills/` 目录（存在时）。
     pub skills_dir: Option<PathBuf>,
     pub kind: ConnectorKind,
@@ -440,11 +541,48 @@ pub fn parse_cli_config(raw: &str) -> Result<CliConfig> {
     serde_json::from_str(raw).map_err(|e| anyhow!("cli.json 解析失败: {e}"))
 }
 
+/// 解析 `token-schema.json` 文本。
+pub fn parse_token_schema(raw: &str) -> Result<TokenSchema> {
+    let schema: TokenSchema =
+        serde_json::from_str(raw).map_err(|e| anyhow!("token-schema.json 解析失败: {e}"))?;
+    if schema.fields.iter().any(|f| f.key.trim().is_empty()) {
+        return Err(anyhow!("token-schema.json 存在空 key"));
+    }
+    Ok(schema)
+}
+
+/// 读取包内 `token-schema.json`；缺失或解析失败返回 `None`。
+pub fn load_token_schema(io: &dyn Environment, dir: &Path) -> Option<TokenSchema> {
+    let path = dir.join(TOKEN_SCHEMA_FILE);
+    if !io.exists(&path) {
+        return None;
+    }
+    let raw = io.read_to_string(&path).ok()?;
+    match parse_token_schema(&raw) {
+        Ok(schema) if schema.has_fields() => Some(schema),
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("connector token-schema: 解析 {} 失败: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// 从 `mcp.json` 的 `x-workbuddy.auth.tokenSchema` 提取内嵌表单定义。
+pub fn inline_token_schema(mcp: &McpConfig) -> Option<TokenSchema> {
+    let mut entries: Vec<_> = mcp.mcp_servers.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+        .into_iter()
+        .find_map(|(_, server)| server.inline_token_schema())
+}
+
 /// 按包内容 + 市场元数据分类（设计文档 §1）。
 pub fn classify(
     mcp: Option<&McpConfig>,
     cli: Option<&CliConfig>,
     meta: Option<&MarketplaceMeta>,
+    token_schema: Option<&TokenSchema>,
 ) -> ConnectorKind {
     let auth_mode = meta
         .and_then(|m| m.auth_mode.as_deref())
@@ -453,6 +591,11 @@ pub fn classify(
         let servers: Vec<&ConnectorMcpServer> = mcp.mcp_servers.values().collect();
         let has_stdio = servers.iter().any(|s| s.is_stdio());
         let has_http = servers.iter().any(|s| s.is_http());
+        let has_token_schema = token_schema.is_some_and(TokenSchema::has_fields);
+        let has_token_auth = servers.iter().any(|s| s.has_workbuddy_token_auth());
+        if has_token_schema || has_token_auth || auth_mode.as_deref() == Some("token") {
+            return ConnectorKind::McpToken;
+        }
         if has_stdio && !has_http {
             return ConnectorKind::McpStdioCli;
         }
@@ -537,6 +680,8 @@ pub fn load_package(
             "连接器 `{id}` 既没有 {MCP_CONFIG_FILE} 也没有 {CLI_CONFIG_FILE}"
         ));
     }
+    let token_schema = load_token_schema(io, dir)
+        .or_else(|| mcp.as_ref().and_then(inline_token_schema));
     let local_meta = load_connector_meta(io, dir);
     // 市场元数据缺失时用 connector.json 回退分类（auth_mode）与展示信息。
     let auth_mode = meta
@@ -546,7 +691,12 @@ pub fn load_package(
         auth_mode,
         ..Default::default()
     };
-    let kind = classify(mcp.as_ref(), cli.as_ref(), Some(&classify_meta));
+    let kind = classify(
+        mcp.as_ref(),
+        cli.as_ref(),
+        Some(&classify_meta),
+        token_schema.as_ref(),
+    );
     let skills_dir = [SKILLS_DIR_NAME, "skill"].into_iter().find_map(|name| {
         let p = dir.join(name);
         io.metadata(&p)
@@ -590,6 +740,7 @@ pub fn load_package(
         dir: dir.to_path_buf(),
         mcp,
         cli,
+        token_schema,
         skills_dir,
         kind,
         version: local_meta.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
@@ -634,7 +785,7 @@ mod tests {
         assert_eq!(server.url.as_deref(), Some("https://openapi.biji.com/mcp"));
         assert_eq!(server.timeout, Some(30000));
         assert_eq!(
-            classify(Some(&cfg), None, None),
+            classify(Some(&cfg), None, None, None),
             ConnectorKind::McpOAuth
         );
     }
@@ -650,7 +801,7 @@ mod tests {
         );
         assert_eq!(server.disabled_tools, vec!["lebao_drop".to_string()]);
         assert_eq!(
-            classify(Some(&cfg), None, None),
+            classify(Some(&cfg), None, None, None),
             ConnectorKind::McpServerSide
         );
     }
@@ -793,7 +944,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            classify(Some(&cfg), None, Some(&meta)),
+            classify(Some(&cfg), None, Some(&meta), None),
             ConnectorKind::McpServerSide
         );
     }
@@ -813,7 +964,7 @@ mod tests {
             Some("WorkBuddy")
         );
         assert_eq!(
-            classify(Some(&cfg), None, None),
+            classify(Some(&cfg), None, None, None),
             ConnectorKind::McpStdioCli
         );
     }
@@ -842,7 +993,7 @@ mod tests {
         assert_eq!(vc.min_version.as_deref(), Some("1.0.98"));
         assert_eq!(cli.auth.as_ref().unwrap().steps().len(), 1);
         assert_eq!(cli.auth_url_domain.as_deref(), Some("accounts.feishu.cn"));
-        assert_eq!(classify(None, Some(&cli), None), ConnectorKind::CliOnly);
+        assert_eq!(classify(None, Some(&cli), None, None), ConnectorKind::CliOnly);
     }
 
     #[test]
@@ -922,5 +1073,92 @@ mod tests {
         );
         assert_eq!(server.command_for_platform("freebsd"), None);
         assert_eq!(server.command.as_deref(), Some("python3"));
+    }
+
+    #[test]
+    fn parses_token_schema_and_classifies_as_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "pointer-connector-token-schema-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MCP_CONFIG_FILE),
+            r#"{
+              "mcpServers": {
+                "itjuzi-mcp": {
+                  "type": "streamableHttp",
+                  "url": "https://mcp.itjuzi.com/mcp",
+                  "headers": {"Authorization": "Bearer ${ITJUZI_MCP_API_KEY}"}
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(TOKEN_SCHEMA_FILE),
+            r#"{
+              "title": "IT桔子 MCP 连接配置",
+              "title_en": "ITJuzi MCP Connection Configuration",
+              "description": "请输入 API Key",
+              "docUrl": "https://example.test/doc",
+              "docLabel": "查看接入说明",
+              "fields": [{
+                "key": "ITJUZI_MCP_API_KEY",
+                "label": "API Key",
+                "label_en": "API Key",
+                "type": "password",
+                "required": true,
+                "placeholder": "请输入 API Key",
+                "description": "用于访问远程 MCP 服务"
+              }]
+            }"#,
+        )
+        .unwrap();
+        let io = crate::env::host_env();
+        let pkg = load_package(io.as_ref(), &dir, "itjuzi-mcp", None).unwrap();
+        let schema = pkg.token_schema.as_ref().expect("token schema");
+        assert_eq!(schema.title, "IT桔子 MCP 连接配置");
+        assert_eq!(schema.title_en.as_deref(), Some("ITJuzi MCP Connection Configuration"));
+        assert_eq!(schema.fields.len(), 1);
+        assert_eq!(schema.fields[0].key, "ITJUZI_MCP_API_KEY");
+        assert_eq!(schema.fields[0].field_type.as_deref(), Some("password"));
+        assert!(schema.fields[0].required);
+        assert_eq!(pkg.kind, ConnectorKind::McpToken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_workbuddy_token_schema_is_used_when_file_absent() {
+        let raw = r#"{
+          "mcpServers": {
+            "demo": {
+              "type": "streamableHttp",
+              "url": "https://example.test/mcp",
+              "headers": {"Authorization": "Bearer ${DEMO_TOKEN}"},
+              "x-workbuddy": {
+                "auth": {
+                  "type": "token",
+                  "tokenSchema": {
+                    "title": "Demo",
+                    "fields": [{"key": "DEMO_TOKEN", "label": "Token", "type": "password", "required": true}]
+                  }
+                }
+              }
+            }
+          }
+        }"#;
+        let cfg = parse_mcp_config(raw).unwrap();
+        let schema = inline_token_schema(&cfg).expect("inline schema");
+        assert_eq!(schema.fields[0].key, "DEMO_TOKEN");
+        assert_eq!(
+            classify(Some(&cfg), None, None, Some(&schema)),
+            ConnectorKind::McpToken
+        );
+        assert_eq!(
+            classify(Some(&cfg), None, None, None),
+            ConnectorKind::McpToken
+        );
     }
 }

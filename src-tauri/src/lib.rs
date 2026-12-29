@@ -637,6 +637,8 @@ pub fn run() {
             commands::enable_connector,
             commands::disable_connector,
             commands::unbind_connector,
+            commands::save_connector_token,
+            commands::clear_connector_token,
             commands::connector_market_catalog,
             commands::connector_market_install,
             commands::connector_market_avatar,

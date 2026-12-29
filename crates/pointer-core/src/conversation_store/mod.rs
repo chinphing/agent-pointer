@@ -122,33 +122,34 @@ impl ConversationStore {
         let _serialize = crate::test_support::sqlite_open_lock();
         cjk_fts::ensure_registered()?;
         let db = db::DbHandle::open(&path)?;
-        {
-            let conn = db.conn.lock();
-            init_schema(&conn)?;
-            ensure_fts_schema(&conn)?;
+        db.with_conn(|conn| {
+            init_schema(conn)?;
+            ensure_fts_schema(conn)?;
             // Runs after the FTS schema so a rebuild/creation above is already
             // in place; on an existing DB this only upgrades the trigger DDL.
-            ensure_messages_au_trigger(&conn)?;
-        }
+            ensure_messages_au_trigger(conn)
+        })?;
         let store = Self { db };
         let canonical = app_data()?.join(DB_FILE);
         if path == canonical {
-            let conn = store.db.conn.lock();
-            migrate::migrate_json_if_needed(&conn, &migrate::default_json_path()?)?;
-            migrate::migrate_channel_histories_if_needed(&conn)?;
+            let json_path = migrate::default_json_path()?;
+            store.db.with_conn(|conn| {
+                migrate::migrate_json_if_needed(conn, &json_path)?;
+                migrate::migrate_channel_histories_if_needed(conn)?;
+                Ok(())
+            })?;
         }
         log::info!("conversation_store: opened {}", path.display());
         Ok(store)
     }
 
     pub fn load_all(&self) -> Result<Vec<Conversation>> {
-        let conn = self.db.conn.lock();
-        persist::load_all_from_conn(&conn)
+        self.db.with_conn(|conn| persist::load_all_from_conn(conn))
     }
 
     pub fn load_messages(&self, conversation_id: &str) -> Result<Vec<ChatMessage>> {
-        let conn = self.db.conn.lock();
-        persist::load_messages(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| persist::load_messages(conn, conversation_id))
     }
 
     /// One transcript row. Prefer this over [`Self::load_messages`] when patching a single id.
@@ -157,8 +158,8 @@ impl ConversationStore {
         conversation_id: &str,
         message_id: &str,
     ) -> Result<Option<ChatMessage>> {
-        let conn = self.db.conn.lock();
-        persist::load_message_by_id(&conn, conversation_id, message_id)
+        self.db
+            .with_conn(|conn| persist::load_message_by_id(conn, conversation_id, message_id))
     }
 
     /// Tool result row for `toolCallId`, earliest position first.
@@ -167,8 +168,9 @@ impl ConversationStore {
         conversation_id: &str,
         tool_call_id: &str,
     ) -> Result<Option<ChatMessage>> {
-        let conn = self.db.conn.lock();
-        persist::load_tool_message_by_call_id(&conn, conversation_id, tool_call_id)
+        self.db.with_conn(|conn| {
+            persist::load_tool_message_by_call_id(conn, conversation_id, tool_call_id)
+        })
     }
 
     /// First tool row whose stored `content` contains `needle`.
@@ -177,8 +179,9 @@ impl ConversationStore {
         conversation_id: &str,
         needle: &str,
     ) -> Result<Option<ChatMessage>> {
-        let conn = self.db.conn.lock();
-        persist::load_first_tool_message_containing(&conn, conversation_id, needle)
+        self.db.with_conn(|conn| {
+            persist::load_first_tool_message_containing(conn, conversation_id, needle)
+        })
     }
 
     /// First assistant row that issued `tool_name` with `tool_call_id`.
@@ -188,13 +191,14 @@ impl ConversationStore {
         tool_call_id: &str,
         tool_name: &str,
     ) -> Result<Option<ChatMessage>> {
-        let conn = self.db.conn.lock();
-        persist::load_assistant_message_with_tool_call(
-            &conn,
-            conversation_id,
-            tool_call_id,
-            tool_name,
-        )
+        self.db.with_conn(|conn| {
+            persist::load_assistant_message_with_tool_call(
+                conn,
+                conversation_id,
+                tool_call_id,
+                tool_name,
+            )
+        })
     }
 
     /// Lead user turn ids after `turn_id` (no full payload deserialize).
@@ -203,8 +207,9 @@ impl ConversationStore {
         conversation_id: &str,
         turn_id: &str,
     ) -> Result<Vec<String>> {
-        let conn = self.db.conn.lock();
-        persist::load_subsequent_lead_turn_ids(&conn, conversation_id, turn_id)
+        self.db.with_conn(|conn| {
+            persist::load_subsequent_lead_turn_ids(conn, conversation_id, turn_id)
+        })
     }
 
     /// Latest real lead user message id. Skips scoped and synthetic user rows.
@@ -212,14 +217,14 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        persist::load_latest_real_lead_user_message_id(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| persist::load_latest_real_lead_user_message_id(conn, conversation_id))
     }
 
     /// Last non-empty assistant `content` (not `rawContent`).
     pub fn load_last_assistant_content(&self, conversation_id: &str) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        persist::load_last_assistant_content(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| persist::load_last_assistant_content(conn, conversation_id))
     }
 
     /// Last assistant body for outbound delivery: `rawContent`, then `content`.
@@ -227,8 +232,8 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        persist::load_last_assistant_outbound_text(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| persist::load_last_assistant_outbound_text(conn, conversation_id))
     }
 
     /// Newest user attachment whose payload contains `needle` or `alt_needle`.
@@ -239,8 +244,9 @@ impl ConversationStore {
         alt_needle: &str,
         matches: impl Fn(&crate::models::MediaAttachment) -> bool,
     ) -> Result<Option<crate::models::MediaAttachment>> {
-        let conn = self.db.conn.lock();
-        persist::find_user_attachment(&conn, conversation_id, needle, alt_needle, matches)
+        self.db.with_conn(|conn| {
+            persist::find_user_attachment(conn, conversation_id, needle, alt_needle, matches)
+        })
     }
 
     /// Recent user attachments, newest first, until `min_count`.
@@ -249,33 +255,34 @@ impl ConversationStore {
         conversation_id: &str,
         min_count: usize,
     ) -> Result<Vec<crate::models::MediaAttachment>> {
-        let conn = self.db.conn.lock();
-        persist::load_recent_user_attachments(&conn, conversation_id, min_count)
+        self.db.with_conn(|conn| {
+            persist::load_recent_user_attachments(conn, conversation_id, min_count)
+        })
     }
 
     pub fn attachments_get(&self, id: &str) -> Result<Option<attachments::AttachmentRecord>> {
-        let conn = self.db.conn.lock();
-        attachments::get(&conn, id)
+        self.db.with_conn(|conn| attachments::get(conn, id))
     }
 
     pub fn attachments_upsert(&self, record: &attachments::AttachmentRecord) -> Result<()> {
-        self.db.execute_write(|conn| attachments::upsert(conn, record))
+        self.db
+            .execute_write(|conn| attachments::upsert(conn, record))
     }
 
     pub fn attachments_list_by_conversation(
         &self,
         conversation_id: &str,
     ) -> Result<Vec<attachments::AttachmentRecord>> {
-        let conn = self.db.conn.lock();
-        attachments::list_by_conversation(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| attachments::list_by_conversation(conn, conversation_id))
     }
 
     pub fn attachments_list_by_owner_user(
         &self,
         owner_user_id: &str,
     ) -> Result<Vec<attachments::AttachmentRecord>> {
-        let conn = self.db.conn.lock();
-        attachments::list_by_owner_user(&conn, owner_user_id)
+        self.db
+            .with_conn(|conn| attachments::list_by_owner_user(conn, owner_user_id))
     }
 
     pub fn attachments_delete(&self, id: &str) -> Result<bool> {
@@ -295,8 +302,8 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
     ) -> Result<(Vec<ChatMessage>, u32)> {
-        let conn = self.db.conn.lock();
-        persist::load_lead_working_messages(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| persist::load_lead_working_messages(conn, conversation_id))
     }
 
     /// Turn-windowed messages for UI hydration (`limit_turns` / `before` / `around`).
@@ -305,8 +312,8 @@ impl ConversationStore {
         conversation_id: &str,
         opts: &LoadMessagesPageOpts,
     ) -> Result<MessagePage> {
-        let conn = self.db.conn.lock();
-        load_messages_page(&conn, conversation_id, opts)
+        self.db
+            .with_conn(|conn| load_messages_page(conn, conversation_id, opts))
     }
 
     /// Scoped sub-agent transcript rows for one trace (on-demand UI expand).
@@ -317,14 +324,15 @@ impl ConversationStore {
         trace_id: &str,
         agent_instance_id: Option<&str>,
     ) -> Result<Vec<ChatMessage>> {
-        let conn = self.db.conn.lock();
-        persist::load_scoped_sub_messages_for_trace(
-            &conn,
-            conversation_id,
-            anchor_message_id,
-            trace_id,
-            agent_instance_id,
-        )
+        self.db.with_conn(|conn| {
+            persist::load_scoped_sub_messages_for_trace(
+                conn,
+                conversation_id,
+                anchor_message_id,
+                trace_id,
+                agent_instance_id,
+            )
+        })
     }
 
     /// Replace `payload.agentTrace` on one message without rewriting the rest of the row.
@@ -334,8 +342,9 @@ impl ConversationStore {
         message_id: &str,
         agent_trace_json: &str,
     ) -> Result<usize> {
-        let conn = self.db.conn.lock();
-        persist::patch_agent_trace_json(&conn, conversation_id, message_id, agent_trace_json)
+        self.db.with_conn(|conn| {
+            persist::patch_agent_trace_json(conn, conversation_id, message_id, agent_trace_json)
+        })
     }
 
     /// Cursor-paginated meta-only list (no messages). Sort order is
@@ -346,14 +355,14 @@ impl ConversationStore {
         cursor: Option<persist::MetaCursor>,
         limit: i64,
     ) -> Result<Vec<ConversationMeta>> {
-        let conn = self.db.conn.lock();
-        persist::load_metas_from_conn(&conn, scope, cursor, limit)
+        self.db
+            .with_conn(|conn| persist::load_metas_from_conn(conn, scope, cursor, limit))
     }
 
     /// Load one conversation's meta by id (no messages). O(log n) via PK.
     pub fn load_meta(&self, id: &str) -> Result<Option<ConversationMeta>> {
-        let conn = self.db.conn.lock();
-        persist::load_meta_from_conn(&conn, id)
+        self.db
+            .with_conn(|conn| persist::load_meta_from_conn(conn, id))
     }
 
     pub fn load_projects(
@@ -362,18 +371,18 @@ impl ConversationStore {
         cursor: Option<ProjectCursor>,
         limit: i64,
     ) -> Result<ProjectPage> {
-        let conn = self.db.conn.lock();
-        persist::load_project_page_from_conn(&conn, scope, cursor, limit)
+        self.db
+            .with_conn(|conn| persist::load_project_page_from_conn(conn, scope, cursor, limit))
     }
 
     pub fn load_sidebar_projects(&self, scope: &ListScope) -> Result<Vec<Project>> {
-        let conn = self.db.conn.lock();
-        persist::load_sidebar_projects_from_conn(&conn, scope)
+        self.db
+            .with_conn(|conn| persist::load_sidebar_projects_from_conn(conn, scope))
     }
 
     pub fn load_project(&self, id: &str, scope: &ListScope) -> Result<Option<Project>> {
-        let conn = self.db.conn.lock();
-        persist::load_project_from_conn(&conn, id, scope)
+        self.db
+            .with_conn(|conn| persist::load_project_from_conn(conn, id, scope))
     }
 
     pub fn load_project_metas(
@@ -383,13 +392,14 @@ impl ConversationStore {
         cursor: Option<persist::MetaCursor>,
         limit: i64,
     ) -> Result<Vec<ConversationMeta>> {
-        let conn = self.db.conn.lock();
-        if persist::load_project_from_conn(&conn, project_id, scope)?.is_none() {
-            anyhow::bail!("project not found");
-        }
-        // Project conversations: admin sees all under the project; user scope
-        // still filters by session_user_id so mixed-owner legacy rows stay hidden.
-        persist::load_project_metas_from_conn(&conn, project_id, scope, cursor, limit)
+        self.db.with_conn(|conn| {
+            if persist::load_project_from_conn(conn, project_id, scope)?.is_none() {
+                anyhow::bail!("project not found");
+            }
+            // Project conversations: admin sees all under the project; user scope
+            // still filters by session_user_id so mixed-owner legacy rows stay hidden.
+            persist::load_project_metas_from_conn(conn, project_id, scope, cursor, limit)
+        })
     }
 
     pub fn create_project(
@@ -458,11 +468,10 @@ impl ConversationStore {
             })
         })?;
         if result.reused_existing {
-            let conn = self.db.conn.lock();
             let scope = ListScope::User(uid.clone());
-            if let Some(project) =
-                persist::load_project_from_conn(&conn, &result.project.id, &scope)?
-            {
+            if let Some(project) = self.db.with_conn(|conn| {
+                persist::load_project_from_conn(conn, &result.project.id, &scope)
+            })? {
                 result.project = project;
             }
             log::info!(
@@ -489,14 +498,15 @@ impl ConversationStore {
     ) -> Result<Project> {
         let uid = session_user::normalize_session_user_id(session_user_id).to_string();
         if is_archived == Some(true) {
-            let conn = self.db.conn.lock();
-            let is_default: Option<i64> = conn
-                .query_row(
-                    "SELECT is_default FROM projects WHERE id = ?1 AND session_user_id = ?2",
-                    params![id, uid],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let is_default: Option<i64> = self.db.with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT is_default FROM projects WHERE id = ?1 AND session_user_id = ?2",
+                        params![id, uid],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            })?;
             if is_default == Some(1) {
                 anyhow::bail!("default project cannot be archived");
             }
@@ -527,10 +537,11 @@ impl ConversationStore {
             }
             Ok(())
         })?;
-        let conn = self.db.conn.lock();
-        let scope = ListScope::User(uid);
-        persist::load_project_from_conn(&conn, id, &scope)?
-            .ok_or_else(|| anyhow::anyhow!("project not found"))
+        self.db.with_conn(|conn| {
+            let scope = ListScope::User(uid);
+            persist::load_project_from_conn(conn, id, &scope)?
+                .ok_or_else(|| anyhow::anyhow!("project not found"))
+        })
     }
 
     pub fn delete_project(&self, id: &str, session_user_id: &str) -> Result<()> {
@@ -583,37 +594,37 @@ impl ConversationStore {
     /// Read before deleting the project: after the rows are gone there is no way
     /// to find the managed worktrees they were pointing at.
     fn project_conversation_workspaces(&self, project_id: &str) -> Result<Vec<(String, String)>> {
-        let conn = self.db.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_root FROM conversations WHERE project_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![project_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.db.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, workspace_root FROM conversations WHERE project_id = ?1")?;
+            let rows = stmt.query_map(params![project_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Cheap list of all conversation ids (no message deserialization).
     pub fn list_all_ids(&self) -> Result<Vec<String>> {
-        let conn = self.db.conn.lock();
-        persist::list_all_ids_from_conn(&conn)
+        self.db
+            .with_conn(|conn| persist::list_all_ids_from_conn(conn))
     }
 
     /// Most-recently-updated `workspace_root` among conversations other than
     /// `exclude_id` with a non-empty workspace. `None` when no candidate.
     pub fn latest_other_workspace_root(&self, exclude_id: &str) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        persist::latest_other_workspace_root_from_conn(&conn, exclude_id)
+        self.db
+            .with_conn(|conn| persist::latest_other_workspace_root_from_conn(conn, exclude_id))
     }
 
     /// Last lead-agent LLM round `prompt_tokens` (API-reported, includes system/tools).
     pub fn get_last_lead_prompt_tokens(&self, conversation_id: &str) -> Result<Option<u32>> {
-        let conn = self.db.conn.lock();
-        persist::get_last_lead_prompt_tokens_from_conn(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| persist::get_last_lead_prompt_tokens_from_conn(conn, conversation_id))
     }
 
     pub fn set_last_lead_prompt_tokens(
@@ -627,8 +638,8 @@ impl ConversationStore {
     }
 
     pub fn session_user_id(&self, conversation_id: &str) -> Result<String> {
-        let conn = self.db.conn.lock();
-        session_user::session_user_id_in_conn(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| session_user::session_user_id_in_conn(conn, conversation_id))
     }
 
     pub fn set_session_user_id(&self, conversation_id: &str, user_id: &str) -> Result<()> {
@@ -647,14 +658,15 @@ impl ConversationStore {
         owner_segment: Option<&str>,
         peer_user_id: &str,
     ) -> Result<Option<(String, String)>> {
-        let conn = self.db.conn.lock();
-        session_user::find_im_desktop_for_channel_peer_in_conn(
-            &conn,
-            channel,
-            account_id,
-            owner_segment,
-            peer_user_id,
-        )
+        self.db.with_conn(|conn| {
+            session_user::find_im_desktop_for_channel_peer_in_conn(
+                conn,
+                channel,
+                account_id,
+                owner_segment,
+                peer_user_id,
+            )
+        })
     }
 
     pub fn ensure_session_user_id(&self, conversation_id: &str, candidate: &str) -> Result<String> {
@@ -863,7 +875,11 @@ impl ConversationStore {
     /// Drop transient rows (a failed turn's error card) from the transcript.
     ///
     /// Crate-private: external crates must use [`crate::conversation_session`].
-    pub(crate) fn delete_messages(&self, conversation_id: &str, message_ids: &[String]) -> Result<u32> {
+    pub(crate) fn delete_messages(
+        &self,
+        conversation_id: &str,
+        message_ids: &[String],
+    ) -> Result<u32> {
         let deleted = self.db.execute_write(|conn| {
             write::delete_messages_in_conn(conn, conversation_id, message_ids)
         })?;
@@ -911,19 +927,17 @@ impl ConversationStore {
         &self,
         src: &str,
     ) -> Result<Option<webhook_sources::WebhookSourceRecord>> {
-        let conn = self.db.conn.lock();
-        webhook_sources::get(&conn, src)
+        self.db.with_conn(|conn| webhook_sources::get(conn, src))
     }
 
     pub fn webhook_sources_ensure_row(&self, src: &str) -> Result<()> {
         let now_ms = chrono::Local::now().timestamp_millis();
-        let conn = self.db.conn.lock();
-        webhook_sources::ensure_row(&conn, src, now_ms)
+        self.db
+            .with_conn(|conn| webhook_sources::ensure_row(conn, src, now_ms))
     }
 
     pub fn webhook_sources_delete(&self, src: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        webhook_sources::delete(&conn, src)
+        self.db.with_conn(|conn| webhook_sources::delete(conn, src))
     }
 
     pub fn webhook_sources_set_auth_header_name(
@@ -931,13 +945,13 @@ impl ConversationStore {
         src: &str,
         auth_header_name: Option<&str>,
     ) -> Result<()> {
-        let conn = self.db.conn.lock();
-        webhook_sources::set_auth_header_name(&conn, src, auth_header_name)
+        self.db
+            .with_conn(|conn| webhook_sources::set_auth_header_name(conn, src, auth_header_name))
     }
 
     pub fn webhook_sources_auth_header_name(&self, src: &str) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        webhook_sources::auth_header_name(&conn, src)
+        self.db
+            .with_conn(|conn| webhook_sources::auth_header_name(conn, src))
     }
 
     pub fn webhook_sources_set_session_mode(
@@ -945,16 +959,16 @@ impl ConversationStore {
         src: &str,
         mode: webhook_sources::WebhookSessionMode,
     ) -> Result<()> {
-        let conn = self.db.conn.lock();
-        webhook_sources::set_session_mode(&conn, src, mode)
+        self.db
+            .with_conn(|conn| webhook_sources::set_session_mode(conn, src, mode))
     }
 
     pub fn webhook_sources_session_mode(
         &self,
         src: &str,
     ) -> Result<webhook_sources::WebhookSessionMode> {
-        let conn = self.db.conn.lock();
-        webhook_sources::session_mode(&conn, src)
+        self.db
+            .with_conn(|conn| webhook_sources::session_mode(conn, src))
     }
 
     pub(crate) fn upsert_message_no_refresh(
@@ -976,16 +990,16 @@ impl ConversationStore {
     }
 
     pub fn message_count(&self, conversation_id: &str) -> Result<u32> {
-        let conn = self.db.conn.lock();
-        write::stored_message_count_in_conn(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| write::stored_message_count_in_conn(conn, conversation_id))
     }
 
     /// `COUNT(*)` ground truth for one conversation.
     ///
     /// Verification channel only — the hot paths use [`Self::message_count`].
     pub fn verify_message_count(&self, conversation_id: &str) -> Result<u32> {
-        let conn = self.db.conn.lock();
-        write::message_count_in_conn(&conn, conversation_id)
+        self.db
+            .with_conn(|conn| write::message_count_in_conn(conn, conversation_id))
     }
 
     /// Recompute `conversations.message_count` from `COUNT(*)` for one
@@ -993,9 +1007,8 @@ impl ConversationStore {
     ///
     /// Repair channel for drift (dropped trigger, out-of-band writer). Idempotent.
     pub fn repair_message_count(&self, conversation_id: &str) -> Result<u32> {
-        self.db.execute_write(|conn| {
-            write::repair_message_count_in_conn(conn, conversation_id)
-        })
+        self.db
+            .execute_write(|conn| write::repair_message_count_in_conn(conn, conversation_id))
     }
 
     /// One-shot, idempotent repair of `conversations.message_count` for the whole
@@ -1012,14 +1025,16 @@ impl ConversationStore {
         const CHUNK: usize = 8;
         /// Pause between chunks so the single write connection stays responsive.
         const YIELD_MS: u64 = 20;
-        let ids: Vec<String> = {
-            let conn = self.db.conn.lock();
-            if write::message_count_backfill_done_in_conn(&conn)? {
-                return Ok(0);
+        let Some(ids) = self.db.with_conn(|conn| {
+            if write::message_count_backfill_done_in_conn(conn)? {
+                return Ok(None);
             }
             let mut stmt = conn.prepare("SELECT id FROM conversations")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<String>>>()?
+            Ok(Some(rows.collect::<rusqlite::Result<Vec<String>>>()?))
+        })?
+        else {
+            return Ok(0);
         };
         let total = ids.len();
         let mut repaired = 0u32;
@@ -1051,20 +1066,26 @@ impl ConversationStore {
         if cfg!(test) {
             return;
         }
-        let done = {
-            let conn = self.db.conn.lock();
-            write::message_count_backfill_done_in_conn(&conn).unwrap_or(true)
-        };
-        if done {
-            return;
+        match self
+            .db
+            .with_conn(write::message_count_backfill_done_in_conn)
+        {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(error) => {
+                log::warn!(
+                    "conversation_store: message count backfill flag read failed: {error:#}"
+                );
+                return;
+            }
         }
         let store = self.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("message-count-backfill".to_string())
             .spawn(move || match store.backfill_message_counts_once() {
-                Ok(n) => log::info!(
-                    "conversation_store: message_count backfill finished repaired={n}"
-                ),
+                Ok(n) => {
+                    log::info!("conversation_store: message_count backfill finished repaired={n}")
+                }
                 Err(e) => log::warn!("conversation_store: message_count backfill failed: {e:#}"),
             })
         {
@@ -1094,12 +1115,7 @@ impl ConversationStore {
         preview: &str,
     ) -> Result<()> {
         self.db.execute_write(|conn| {
-            write::sync_messages_ordered_with_meta_in_conn(
-                conn,
-                conversation_id,
-                messages,
-                preview,
-            )
+            write::sync_messages_ordered_with_meta_in_conn(conn, conversation_id, messages, preview)
         })?;
         crate::conversation_session::note_transcript_mutated(conversation_id);
         Ok(())
@@ -1179,52 +1195,56 @@ impl ConversationStore {
     }
 
     pub fn workspace_root(&self, conversation_id: &str) -> Result<String> {
-        let conn = self.db.conn.lock();
-        let root: Option<String> = conn
-            .query_row(
-                "SELECT workspace_root FROM conversations WHERE id = ?1",
-                rusqlite::params![conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(root.unwrap_or_default())
+        self.db.with_conn(|conn| {
+            let root: Option<String> = conn
+                .query_row(
+                    "SELECT workspace_root FROM conversations WHERE id = ?1",
+                    rusqlite::params![conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(root.unwrap_or_default())
+        })
     }
 
     /// Whether the conversation row still exists (used to keep live worktrees).
     pub fn conversation_exists(&self, conversation_id: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM conversations WHERE id = ?1",
-                rusqlite::params![conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+        self.db.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM conversations WHERE id = ?1",
+                    rusqlite::params![conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
     }
 
     pub fn workspace_user_set(&self, conversation_id: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        let flag: Option<i64> = conn
-            .query_row(
-                "SELECT workspace_user_set FROM conversations WHERE id = ?1",
-                rusqlite::params![conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(flag.unwrap_or(0) != 0)
+        self.db.with_conn(|conn| {
+            let flag: Option<i64> = conn
+                .query_row(
+                    "SELECT workspace_user_set FROM conversations WHERE id = ?1",
+                    rusqlite::params![conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(flag.unwrap_or(0) != 0)
+        })
     }
 
     pub fn workspace_inherit_disabled(&self, conversation_id: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        let flag: Option<i64> = conn
-            .query_row(
-                "SELECT workspace_inherit_disabled FROM conversations WHERE id = ?1",
-                rusqlite::params![conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(flag.unwrap_or(0) != 0)
+        self.db.with_conn(|conn| {
+            let flag: Option<i64> = conn
+                .query_row(
+                    "SELECT workspace_inherit_disabled FROM conversations WHERE id = ?1",
+                    rusqlite::params![conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(flag.unwrap_or(0) != 0)
+        })
     }
 
     /// 引用了 `prefix` 之下路径的全部工作区（projects + conversations 去重）。
@@ -1236,26 +1256,27 @@ impl ConversationStore {
         if prefix.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.db.conn.lock();
-        let like = format!("{prefix}%");
-        let mut out = std::collections::BTreeSet::new();
-        for sql in [
-            "SELECT DISTINCT workspace_root FROM projects
+        self.db.with_conn(|conn| {
+            let like = format!("{prefix}%");
+            let mut out = std::collections::BTreeSet::new();
+            for sql in [
+                "SELECT DISTINCT workspace_root FROM projects
              WHERE workspace_root IS NOT NULL AND trim(workspace_root) != ''
                AND (workspace_root = ?1 OR workspace_root LIKE ?2)",
-            "SELECT DISTINCT workspace_root FROM conversations
+                "SELECT DISTINCT workspace_root FROM conversations
              WHERE workspace_root IS NOT NULL AND trim(workspace_root) != ''
                AND (workspace_root = ?1 OR workspace_root LIKE ?2)",
-        ] {
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(rusqlite::params![prefix, like], |row| {
-                row.get::<_, String>(0)
-            })?;
-            for root in rows {
-                out.insert(root?);
+            ] {
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map(rusqlite::params![prefix, like], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                for root in rows {
+                    out.insert(root?);
+                }
             }
-        }
-        Ok(out.into_iter().collect())
+            Ok(out.into_iter().collect())
+        })
     }
 
     /// 把两张表里等于 `from` 的工作区改成 `to`，返回改动行数。
@@ -1278,11 +1299,7 @@ impl ConversationStore {
         })
     }
 
-    pub fn patch_session_agent(
-        &self,
-        conversation_id: &str,
-        lead_agent_id: &str,
-    ) -> Result<()> {
+    pub fn patch_session_agent(&self, conversation_id: &str, lead_agent_id: &str) -> Result<()> {
         self.db.execute_write(|conn| {
             write::patch_session_agent_in_conn(conn, conversation_id, lead_agent_id)
         })
@@ -1290,18 +1307,19 @@ impl ConversationStore {
 
     /// 读会话级召唤的专家插件 id（空串 / 空白归一为 `None`）。
     pub fn session_summons_expert_id(&self, conversation_id: &str) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        let expert_id: Option<String> = conn
-            .query_row(
-                "SELECT summon_expert_id FROM conversations WHERE id = ?1",
-                rusqlite::params![conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(expert_id
-            .map(|id| id.trim().to_string())
-            .filter(|id| !id.is_empty()))
+        self.db.with_conn(|conn| {
+            let expert_id: Option<String> = conn
+                .query_row(
+                    "SELECT summon_expert_id FROM conversations WHERE id = ?1",
+                    rusqlite::params![conversation_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(expert_id
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty()))
+        })
     }
 
     /// 写会话级召唤的专家插件 id（`None` → NULL = 未召唤专家）。
@@ -1398,27 +1416,24 @@ impl ConversationStore {
         // Read path shares the single write connection mutex: split the wait for
         // that mutex from the SQL itself so `phase_timing` can tell "slow query"
         // from "blocked behind an in-flight write".
-        let lock_t = std::time::Instant::now();
-        let conn = self.db.conn.lock();
-        let lock_wait_ms = lock_t.elapsed().as_millis();
-        let sql_t = std::time::Instant::now();
-        let result = (|| {
-            if !persist::conversation_in_scope(&conn, conversation_id, scope.filter_uid())? {
+        let (rows, timing) = self.db.with_conn_timed(|conn| {
+            if !persist::conversation_in_scope(conn, conversation_id, scope.filter_uid())? {
                 anyhow::bail!("conversation not found");
             }
-            persist::load_conversation_outline(&conn, conversation_id)
-        })();
-        let sql_ms = sql_t.elapsed().as_millis();
+            persist::load_conversation_outline(conn, conversation_id)
+        })?;
+        let lock_wait_ms = timing.wait.as_millis();
+        let sql_ms = timing.held.as_millis();
         crate::logging::log_phase_elapsed_extra(
             "outline_store",
             conversation_id,
             lock_wait_ms + sql_ms,
             &format!(
                 "lock_wait_ms={lock_wait_ms} sql_ms={sql_ms} rows={}",
-                result.as_ref().map(|v| v.len()).unwrap_or(0)
+                rows.len()
             ),
         );
-        result
+        Ok(rows)
     }
 
     /// Mark or clear a real lead user turn as a nav milestone.
@@ -1474,12 +1489,7 @@ impl ConversationStore {
         let conversation_id = conversation_id.to_string();
         let message_id = message_id.to_string();
         self.db.execute_write(move |conn| {
-            write::set_turn_elapsed_ms_in_conn(
-                conn,
-                &conversation_id,
-                &message_id,
-                elapsed_ms,
-            )
+            write::set_turn_elapsed_ms_in_conn(conn, &conversation_id, &message_id, elapsed_ms)
         })
     }
 
@@ -1551,8 +1561,8 @@ impl ConversationStore {
     }
 
     pub fn runs_find_by_idempotency_key(&self, key: &str) -> Result<Option<(String, String)>> {
-        let conn = self.db.conn.lock();
-        runs::find_by_idempotency_key(&conn, key)
+        self.db
+            .with_conn(|conn| runs::find_by_idempotency_key(conn, key))
     }
 
     pub fn runs_set_status(
@@ -1566,13 +1576,12 @@ impl ConversationStore {
     }
 
     pub fn runs_get(&self, run_id: &str) -> Result<Option<runs::RunRecord>> {
-        let conn = self.db.conn.lock();
-        runs::get(&conn, run_id)
+        self.db.with_conn(|conn| runs::get(conn, run_id))
     }
 
     pub fn runs_list_queued(&self, limit: usize) -> Result<Vec<runs::RunRecord>> {
-        let conn = self.db.conn.lock();
-        runs::list_by_status(&conn, "queued", limit)
+        self.db
+            .with_conn(|conn| runs::list_by_status(conn, "queued", limit))
     }
 
     pub fn runs_list_non_terminal_for_conversation(
@@ -1580,8 +1589,8 @@ impl ConversationStore {
         conversation_id: &str,
         limit: usize,
     ) -> Result<Vec<runs::RunRecord>> {
-        let conn = self.db.conn.lock();
-        runs::list_non_terminal_by_conversation(&conn, conversation_id, limit)
+        self.db
+            .with_conn(|conn| runs::list_non_terminal_by_conversation(conn, conversation_id, limit))
     }
 
     /// Cancel queued/running rows left over from a prior process (no live task),
@@ -1615,15 +1624,14 @@ impl ConversationStore {
     /// transaction so a multi-GB store never holds the startup lock. Returns
     /// how many message rows were rewritten (`0` when the flag is already set).
     pub fn repair_historical_interrupted_messages_once(&self) -> Result<u32> {
-        {
-            let conn = self.db.conn.lock();
-            if persist::interrupted_message_repair_done_in_conn(&conn)? {
-                return Ok(0);
+        let Some(conv_ids) = self.db.with_conn(|conn| {
+            if persist::interrupted_message_repair_done_in_conn(conn)? {
+                return Ok(None);
             }
-        }
-        let conv_ids = {
-            let conn = self.db.conn.lock();
-            persist::interrupted_conversation_ids(&conn)?
+            Ok(Some(persist::interrupted_conversation_ids(conn)?))
+        })?
+        else {
+            return Ok(0);
         };
         let mut fixed = 0u32;
         for conv_id in &conv_ids {
@@ -1649,10 +1657,9 @@ impl ConversationStore {
         if cfg!(test) {
             return;
         }
-        let done = {
-            let conn = self.db.conn.lock();
-            persist::interrupted_message_repair_done_in_conn(&conn)
-        };
+        let done = self
+            .db
+            .with_conn(persist::interrupted_message_repair_done_in_conn);
         match done {
             Ok(true) => return,
             Ok(false) => {}
@@ -1701,23 +1708,19 @@ impl ConversationStore {
     // ---- cron_jobs (Phase 5 scheduler) ----
 
     pub fn cron_jobs_insert(&self, job: &cron_jobs::NewCronJob<'_>) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::insert(&conn, job)
+        self.db.with_conn(|conn| cron_jobs::insert(conn, job))
     }
 
     pub fn cron_jobs_list_due(&self, now_ms: i64) -> Result<Vec<cron_jobs::CronJobRecord>> {
-        let conn = self.db.conn.lock();
-        cron_jobs::list_due(&conn, now_ms)
+        self.db.with_conn(|conn| cron_jobs::list_due(conn, now_ms))
     }
 
     pub fn cron_jobs_list_all(&self) -> Result<Vec<cron_jobs::CronJobRecord>> {
-        let conn = self.db.conn.lock();
-        cron_jobs::list_all(&conn)
+        self.db.with_conn(|conn| cron_jobs::list_all(conn))
     }
 
     pub fn cron_jobs_get(&self, id: &str) -> Result<Option<cron_jobs::CronJobRecord>> {
-        let conn = self.db.conn.lock();
-        cron_jobs::get(&conn, id)
+        self.db.with_conn(|conn| cron_jobs::get(conn, id))
     }
 
     pub fn cron_jobs_mark_ran<Z: chrono::TimeZone>(
@@ -1725,23 +1728,22 @@ impl ConversationStore {
         id: &str,
         ran_at: chrono::DateTime<Z>,
     ) -> Result<()> {
-        let conn = self.db.conn.lock();
-        cron_jobs::mark_ran(&conn, id, ran_at)
+        self.db
+            .with_conn(|conn| cron_jobs::mark_ran(conn, id, ran_at))
     }
 
     pub fn cron_jobs_set_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::set_enabled(&conn, id, enabled)
+        self.db
+            .with_conn(|conn| cron_jobs::set_enabled(conn, id, enabled))
     }
 
     pub fn cron_jobs_set_current_session_id(&self, id: &str, session_id: &str) -> Result<()> {
-        let conn = self.db.conn.lock();
-        cron_jobs::set_current_session_id(&conn, id, session_id)
+        self.db
+            .with_conn(|conn| cron_jobs::set_current_session_id(conn, id, session_id))
     }
 
     pub fn cron_jobs_delete(&self, id: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::delete(&conn, id)
+        self.db.with_conn(|conn| cron_jobs::delete(conn, id))
     }
 
     pub fn cron_jobs_update_job(
@@ -1749,13 +1751,13 @@ impl ConversationStore {
         id: &str,
         fields: &cron_jobs::UpdateCronJob<'_>,
     ) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::update_job(&conn, id, fields)
+        self.db
+            .with_conn(|conn| cron_jobs::update_job(conn, id, fields))
     }
 
     pub fn cron_jobs_update_deliver(&self, id: &str, deliver: Option<&str>) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::update_deliver(&conn, id, deliver)
+        self.db
+            .with_conn(|conn| cron_jobs::update_deliver(conn, id, deliver))
     }
 
     pub fn cron_jobs_update_origin_conversation_id(
@@ -1763,13 +1765,17 @@ impl ConversationStore {
         id: &str,
         origin_conversation_id: Option<&str>,
     ) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::update_origin_conversation_id(&conn, id, origin_conversation_id)
+        self.db.with_conn(|conn| {
+            cron_jobs::update_origin_conversation_id(conn, id, origin_conversation_id)
+        })
     }
 
-    pub fn cron_jobs_find_by_session_id(&self, session_id: &str) -> Result<Option<cron_jobs::CronJobRecord>> {
-        let conn = self.db.conn.lock();
-        cron_jobs::find_by_session_id(&conn, session_id)
+    pub fn cron_jobs_find_by_session_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<cron_jobs::CronJobRecord>> {
+        self.db
+            .with_conn(|conn| cron_jobs::find_by_session_id(conn, session_id))
     }
 
     /// Validate that `conversation_id` can be used as a cron job's origin
@@ -1802,51 +1808,44 @@ impl ConversationStore {
         Ok(id.to_string())
     }
 
-    pub fn cron_jobs_update_performance_mode(
-        &self,
-        id: &str,
-        mode: Option<&str>,
-    ) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::update_performance_mode(&conn, id, mode)
+    pub fn cron_jobs_update_performance_mode(&self, id: &str, mode: Option<&str>) -> Result<bool> {
+        self.db
+            .with_conn(|conn| cron_jobs::update_performance_mode(conn, id, mode))
     }
 
     pub fn cron_jobs_update_overlap_policy(&self, id: &str, policy: Option<&str>) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        cron_jobs::update_overlap_policy(&conn, id, policy)
+        self.db
+            .with_conn(|conn| cron_jobs::update_overlap_policy(conn, id, policy))
     }
 
     pub fn cron_jobs_set_last_delivery_error(&self, id: &str, err: Option<&str>) -> Result<()> {
-        let conn = self.db.conn.lock();
-        cron_jobs::set_last_delivery_error(&conn, id, err)
+        self.db
+            .with_conn(|conn| cron_jobs::set_last_delivery_error(conn, id, err))
     }
 
     // ---- app_secrets (encrypted app-level secrets, e.g. webhook token) ----
 
     pub fn app_secret_get(&self, label: &str) -> Result<Option<Vec<u8>>> {
-        let conn = self.db.conn.lock();
-        app_secrets::get(&conn, label)
+        self.db.with_conn(|conn| app_secrets::get(conn, label))
     }
 
     pub fn app_secret_has(&self, label: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        app_secrets::has(&conn, label)
+        self.db.with_conn(|conn| app_secrets::has(conn, label))
     }
 
     /// First-write-only insert. Returns false if a secret already exists.
     pub fn app_secret_try_insert(&self, label: &str, value: &[u8]) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        app_secrets::try_insert(&conn, label, value)
+        self.db
+            .with_conn(|conn| app_secrets::try_insert(conn, label, value))
     }
 
     pub fn app_secret_delete(&self, label: &str) -> Result<bool> {
-        let conn = self.db.conn.lock();
-        app_secrets::delete(&conn, label)
+        self.db.with_conn(|conn| app_secrets::delete(conn, label))
     }
 
     pub fn app_secret_list_by_prefix(&self, prefix: &str) -> Result<Vec<(String, i64)>> {
-        let conn = self.db.conn.lock();
-        app_secrets::list_by_prefix(&conn, prefix)
+        self.db
+            .with_conn(|conn| app_secrets::list_by_prefix(conn, prefix))
     }
 
     #[cfg(test)]
@@ -1858,8 +1857,7 @@ impl ConversationStore {
     /// runs over every known user when it opens the database.
     #[cfg(test)]
     pub fn reconcile_default_projects(&self) -> Result<()> {
-        self.db
-            .execute_write(reconcile_defaults_for_known_users)
+        self.db.execute_write(reconcile_defaults_for_known_users)
     }
 
     #[cfg(test)]
@@ -1878,16 +1876,17 @@ impl ConversationStore {
         conversation_id: &str,
         message_id: &str,
     ) -> Result<Option<String>> {
-        let conn = self.db.conn.lock();
-        conn.query_row(
-            "SELECT agent_instance_id FROM messages
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT agent_instance_id FROM messages
              WHERE conversation_id = ?1 AND message_id = ?2",
-            rusqlite::params![conversation_id, message_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
-        .map(|v: Option<Option<String>>| v.flatten())
+                rusqlite::params![conversation_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+            .map(|v: Option<Option<String>>| v.flatten())
+        })
     }
     #[cfg(test)]
     pub fn open_in_dir(dir: &std::path::Path) -> Result<Self> {
@@ -2262,7 +2261,8 @@ fn reconcile_defaults_for_known_users(conn: &Connection) -> Result<()> {
 /// Ensure the signed-in user has exactly one default project, and adopt it for
 /// conversations that were created without a workspace.
 fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) -> Result<()> {
-    let Some((project_id, display)) = ensure_default_project_for_user(conn, session_user_id)? else {
+    let Some((project_id, display)) = ensure_default_project_for_user(conn, session_user_id)?
+    else {
         return Ok(());
     };
     let uid = session_user::normalize_session_user_id(session_user_id);

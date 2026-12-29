@@ -6,6 +6,8 @@ import PanelHeader from '../PanelHeader.vue'
 import PanelGlyph from '../PanelGlyph.vue'
 import PanelSearch from '../PanelSearch.vue'
 import PanelTabs from '../PanelTabs.vue'
+import ConnectorDetailSummary from './ConnectorDetailSummary.vue'
+import ConnectorTokenForm from './ConnectorTokenForm.vue'
 import { openExternalUrl } from '../../../lib/openExternalUrl'
 import { isTauriRuntime } from '../../../lib/runtime'
 import { usePlatformAuthStore } from '../../../stores/platformAuth'
@@ -18,6 +20,8 @@ import {
   disableConnector,
   unbindConnector,
   authorizeConnector,
+  saveConnectorToken,
+  clearConnectorToken,
   connectorCliStatus,
   connectorCliInstall,
   connectorCliAuth,
@@ -65,9 +69,14 @@ const detailId = ref('')
 const detailView = ref<ConnectorView | null>(null)
 /** CLI 设备码授权弹窗中的连接器 id。 */
 const authModalId = ref('')
+/** token 表单输入（key → value）；已保存字段留空表示保持不变。 */
+const tokenValues = reactive<Record<string, string>>({})
+const tokenSaving = ref(false)
+const tokenError = ref('')
 
-/** 自定义连接器弹窗（本地包导入）。 */
+/** 自定义连接器弹窗（本地包导入；导入 token 连接器后原地展示凭证表单）。 */
 const customModalOpen = ref(false)
+const customTokenConnector = ref<ConnectorView | null>(null)
 const localPath = ref('')
 const localImporting = ref(false)
 const localError = ref('')
@@ -143,6 +152,7 @@ onUnmounted(() => {
 
 const KIND_LABEL = computed<Record<string, string>>(() => ({
   'mcp-oauth': 'MCP OAuth',
+  'mcp-token': t('settings.connectors.kindMcpToken'),
   'mcp-server-side': t('settings.connectors.kindMcpServerSide'),
   'mcp-stdio-cli': t('settings.connectors.kindMcpStdioCli'),
   'cli-only': t('settings.connectors.kindCliOnly'),
@@ -151,6 +161,7 @@ const KIND_LABEL = computed<Record<string, string>>(() => ({
 
 const AUTH_MODE_LABEL = computed<Record<string, string>>(() => ({
   oauth: t('settings.connectors.authModeOAuth'),
+  token: t('settings.connectors.authModeToken'),
   'server-side': t('settings.connectors.authModeServerSide'),
   cli: t('settings.connectors.authModeCli'),
   platform: t('settings.connectors.authModePlatform')
@@ -170,6 +181,11 @@ function isOAuth(c: ConnectorView): boolean {
   return c.authMode === 'oauth' || c.kind === 'mcp-server-side'
 }
 
+/** token-schema 连接器：填写静态凭证后直接启用，不走 OAuth。 */
+function isToken(c: ConnectorView): boolean {
+  return c.authMode === 'token' || c.kind === 'mcp-token'
+}
+
 /** 已连接 = 已启用且凭据 / CLI 登录态就绪。 */
 function isConnected(c: ConnectorView): boolean {
   if (isCli(c)) return c.enabled && cliStatuses[c.connectorId]?.status === 'connected'
@@ -180,12 +196,14 @@ function isConnected(c: ConnectorView): boolean {
 /** 已授权 / 已绑定：有 OAuth token 或 CLI 登录态；禁用后仍保留，解绑才清除。 */
 function hasCredential(c: ConnectorView): boolean {
   if (isCli(c)) return cliStatuses[c.connectorId]?.status === 'connected'
+  if (isToken(c)) return c.status === 'authorized' || (c.tokenConfigured?.length ?? 0) > 0
   if (isOAuth(c)) return c.status === 'authorized'
   return false
 }
 
 /** 连接进行中（授权等待 / CLI 安装登录 / 启用请求）。 */
 function isConnecting(c: ConnectorView): boolean {
+  if (isToken(c)) return busy[c.connectorId] === 'token'
   if (isCli(c)) {
     return (
       !!cliRunning[c.connectorId] ||
@@ -216,10 +234,17 @@ function detailStatusLabel(c: ConnectorView): string {
 }
 
 function detailStatusClass(c: ConnectorView): string {
-  if (isConnecting(c)) return 'border-[#F79009]/30 bg-[#FFF3E8] text-[#B54708]'
-  if (isConnected(c)) return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
-  if (hasCredential(c)) return 'border-[#FEDF89] bg-[#FFFAEB] text-[#B54708]'
-  return 'border-border bg-hover text-muted'
+  if (isConnecting(c)) return 'text-warning'
+  if (isConnected(c)) return 'text-foreground'
+  if (hasCredential(c)) return 'text-warning'
+  return 'text-muted'
+}
+
+function detailStatusTone(c: ConnectorView): 'success' | 'warning' | 'idle' {
+  if (isConnecting(c)) return 'warning'
+  if (isConnected(c)) return 'success'
+  if (hasCredential(c)) return 'warning'
+  return 'idle'
 }
 
 function errText(e: unknown): string {
@@ -230,6 +255,52 @@ function replaceConnector(updated: ConnectorView) {
   const idx = connectors.value.findIndex(c => c.connectorId === updated.connectorId)
   if (idx >= 0) connectors.value[idx] = updated
   else connectors.value.push(updated)
+}
+
+/** 重置 token 表单：已保存字段留空表示保持不变，未保存字段预填包内 defaultValue。 */
+function resetTokenForm(c: ConnectorView | null) {
+  for (const key of Object.keys(tokenValues)) delete tokenValues[key]
+  tokenError.value = ''
+  const configured = new Set(c?.tokenConfigured ?? [])
+  for (const f of c?.tokenSchema?.fields ?? []) {
+    const key = f.key.trim()
+    if (!key) continue
+    tokenValues[key] = configured.has(key) ? '' : (f.defaultValue ?? '')
+  }
+}
+
+function onTokenFieldUpdate(key: string, value: string) {
+  tokenValues[key] = value
+}
+
+async function saveConnectorTokenById(c: ConnectorView): Promise<boolean> {
+  if (tokenSaving.value) return false
+  const payload: Record<string, string> = {}
+  for (const f of c.tokenSchema?.fields ?? []) {
+    const key = f.key.trim()
+    if (!key) continue
+    const value = (tokenValues[key] ?? '').trim()
+    if (value) payload[key] = value
+  }
+  tokenSaving.value = true
+  tokenError.value = ''
+  message.value = ''
+  error.value = ''
+  busy[c.connectorId] = 'token'
+  try {
+    const updated = await saveConnectorToken(c.connectorId, payload)
+    replaceConnector(updated)
+    if (detailId.value === updated.connectorId) detailView.value = updated
+    resetTokenForm(updated)
+    message.value = t('settings.connectors.tokenSaved', { name: updated.name })
+    return true
+  } catch (e) {
+    tokenError.value = t('settings.connectors.tokenSaveFailed', { error: errText(e) })
+    return false
+  } finally {
+    tokenSaving.value = false
+    delete busy[c.connectorId]
+  }
 }
 
 async function reloadConnectors() {
@@ -441,8 +512,12 @@ async function unbindConnectorById(c: ConnectorView) {
   oauthWaiting[c.connectorId] = false
   cliAutoConnect.delete(c.connectorId)
   try {
-    const updated = await unbindConnector(c.connectorId)
+    const updated = isToken(c)
+      ? await clearConnectorToken(c.connectorId)
+      : await unbindConnector(c.connectorId)
     replaceConnector(updated)
+    if (detailId.value === updated.connectorId) detailView.value = updated
+    if (isToken(c)) resetTokenForm(updated)
     if (isCli(c)) await fetchCliStatus(c.connectorId, true)
     message.value = t('settings.connectors.unbindSuccess', { name: c.name })
   } catch (e) {
@@ -461,6 +536,10 @@ async function connectConnector(c: ConnectorView) {
   }
   if (isCli(c)) {
     await connectCli(c)
+    return
+  }
+  if (isToken(c)) {
+    openDetail(c)
     return
   }
   if (isOAuth(c)) {
@@ -503,6 +582,7 @@ function markMarketInstalled(slug: string) {
 /** 进行中的连接动作可取消：OAuth 停止等待，CLI 取消安装 / 登录。 */
 function cancelConnect(c: ConnectorView) {
   const id = c.connectorId
+  if (isToken(c)) return
   if (isCli(c)) {
     if (cliRunning[id] === 'install') void cancelCliInstall(c)
     else if (cliRunning[id] === 'auth') void cancelCliAuth(c)
@@ -814,14 +894,17 @@ function showCliStatus(c: ConnectorView): boolean {
 
 function openCustomModal() {
   customModalOpen.value = true
+  customTokenConnector.value = null
   localPath.value = ''
   localError.value = ''
   localImporting.value = false
 }
 
 function closeCustomModal() {
-  if (localImporting.value) return
+  if (localImporting.value || tokenSaving.value) return
   customModalOpen.value = false
+  customTokenConnector.value = null
+  resetTokenForm(null)
 }
 
 async function pickLocalDir() {
@@ -848,17 +931,31 @@ async function submitLocalImport() {
   error.value = ''
   try {
     const imported = await importConnectorLocal(path)
+    // 本地导入只刷新本地列表，不重新拉取市场目录。
+    await refreshLocal()
+    // token 连接器导入后原地展示凭证表单，不跳去详情/设置弹窗。
+    if (isToken(imported) && (imported.tokenSchema?.fields?.length ?? 0) > 0) {
+      customTokenConnector.value = imported
+      resetTokenForm(imported)
+      return
+    }
     customModalOpen.value = false
     message.value = t('settings.connectors.localImportDone', {
       name: imported.name || path
     })
-    // 本地导入只刷新本地列表，不重新拉取市场目录。
-    await refreshLocal()
   } catch (e) {
     localError.value = t('settings.connectors.localImportFailed', { error: errText(e) })
   } finally {
     localImporting.value = false
   }
+}
+
+async function saveCustomToken() {
+  if (!customTokenConnector.value) return
+  const ok = await saveConnectorTokenById(customTokenConnector.value)
+  if (!ok) return
+  customModalOpen.value = false
+  customTokenConnector.value = null
 }
 
 // ---- 卡片 / 弹窗视图 ----
@@ -967,10 +1064,10 @@ function connectorTypeLabel(c: ConnectorView): string {
 }
 
 function statusDotClass(c: ConnectorView): string {
-  if (isConnected(c)) return 'bg-[#12B76A]'
-  if (isConnecting(c)) return 'bg-[#F79009]'
-  if (hasCredential(c)) return 'bg-[#F79009]'
-  return 'bg-[#98A2B3]'
+  if (isConnected(c)) return 'bg-success'
+  if (isConnecting(c)) return 'bg-warning'
+  if (hasCredential(c)) return 'bg-warning'
+  return 'bg-muted'
 }
 
 type CardActionKey = 'connect' | 'connecting' | 'disable' | 'enable'
@@ -1033,6 +1130,7 @@ function onPrimaryAction(c: ConnectorView) {
 function openDetail(c: ConnectorView) {
   detailId.value = c.connectorId
   detailView.value = null
+  resetTokenForm(c)
   // 列表只返回元数据；详情里的技能名 / 工具名按需读取。
   if (!isMarketOnly(c)) {
     const id = c.connectorId
@@ -1051,6 +1149,7 @@ function openDetail(c: ConnectorView) {
 function closeDetail() {
   detailId.value = ''
   detailView.value = null
+  resetTokenForm(null)
 }
 
 function closeAuthModal() {
@@ -1064,7 +1163,7 @@ function closeAuthModal() {
       <PanelSearch v-model="q" :placeholder="t('settings.connectors.searchPlaceholder')" />
       <button
         type="button"
-        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] border border-accent/20 bg-accent/10 px-3.5 text-[13px] font-medium text-accent hover:bg-accent/15 cursor-pointer transition-colors disabled:opacity-50"
         :disabled="loading"
         :title="t('settings.connectors.customConnector')"
         :aria-label="t('settings.connectors.customConnector')"
@@ -1143,7 +1242,7 @@ function closeAuthModal() {
                 <p class="truncate text-[16px] font-semibold text-foreground">{{ c.name }}</p>
                 <span
                   v-if="!isMarketOnly(c)"
-                  class="inline-flex h-5 shrink-0 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]"
+                  class="inline-flex h-5 shrink-0 items-center rounded-md bg-accent-muted px-1.5 text-[10.5px] font-semibold text-accent"
                 >
                   {{ connectorTypeLabel(c) }}
                 </span>
@@ -1156,8 +1255,8 @@ function closeAuthModal() {
               v-if="isConnected(c) || hasCredential(c)"
               class="pointer-events-none col-start-1 row-start-1 inline-flex h-7 items-center justify-center rounded-lg border px-3 text-[11.5px] font-semibold transition-opacity group-hover:opacity-0"
               :class="isConnected(c)
-                ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
-                : 'border-[#FEDF89] bg-[#FFFAEB] text-[#B54708]'"
+                ? 'border-border bg-card text-foreground'
+                : 'border-border bg-card text-warning'"
             >
               {{ isConnected(c) ? t('settings.connectors.statusConnected') : t('settings.connectors.statusDisabled') }}
             </span>
@@ -1228,72 +1327,20 @@ function closeAuthModal() {
         @click.self="closeDetail"
       >
         <div
-          class="max-h-[86vh] w-[540px] max-w-full overflow-y-auto rounded-2xl border border-border bg-card p-6 shadow-xl"
+          class="max-h-[88vh] w-[640px] max-w-full overflow-y-auto rounded-2xl border border-border bg-card p-8 shadow-xl"
           role="dialog"
           aria-modal="true"
           :aria-label="t('settings.connectors.detailTitle')"
         >
-          <div class="flex items-start justify-between gap-3">
-            <div class="flex min-w-0 items-start gap-3">
-              <PanelGlyph
-                :name="detailConnector.name"
-                :seed="detailConnector.connectorId"
-                :src="connectorAvatarFor(detailConnector)"
-              />
-              <div class="min-w-0">
-                <h3 class="truncate text-[16px] font-semibold text-foreground">{{ detailConnector.name }}</h3>
-                <p
-                  v-if="!isMarketOnly(detailConnector)"
-                  class="mt-0.5 truncate font-mono text-[11px] text-muted"
-                >{{ detailConnector.connectorId }}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-foreground cursor-pointer"
-              :aria-label="t('common.close')"
-              @click="closeDetail"
-            >
-              <X class="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
-
-          <p v-if="detailConnector.description" class="mt-3 text-[13px] leading-5 text-muted">
-            {{ detailConnector.description }}
-          </p>
-
-          <div class="mt-4 flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span
-              v-if="!isMarketOnly(detailConnector)"
-              class="rounded-md bg-[#EEF5FF] px-1.5 py-0.5 font-semibold text-[#1677FF]"
-            >
-              {{ connectorTypeLabel(detailConnector) }}
-            </span>
-            <span
-              v-if="!isMarketOnly(detailConnector)"
-              class="rounded-md bg-hover px-1.5 py-0.5 text-muted"
-            >
-              {{ KIND_LABEL[detailConnector.kind] ?? detailConnector.kind }}
-            </span>
-            <span
-              v-if="!isMarketOnly(detailConnector)"
-              class="rounded-md bg-hover px-1.5 py-0.5 text-muted"
-            >
-              {{ AUTH_MODE_LABEL[detailConnector.authMode] ?? detailConnector.authMode }}
-            </span>
-            <span
-              class="rounded-md border px-1.5 py-0.5"
-              :class="detailStatusClass(detailConnector)"
-            >
-              {{ detailStatusLabel(detailConnector) }}
-            </span>
-            <span
-              v-if="!isMarketOnly(detailConnector) && (detailConnector.skills.length || detailConnector.tools.length)"
-              class="text-muted"
-            >
-              {{ t('settings.connectors.capabilities', { skills: detailConnector.skills.length, tools: detailConnector.tools.length }) }}
-            </span>
-          </div>
+          <ConnectorDetailSummary
+            :connector="detailConnector"
+            :src="connectorAvatarFor(detailConnector)"
+            :connecting="isConnecting(detailConnector)"
+            :status-label="detailStatusLabel(detailConnector)"
+            :status-class="detailStatusClass(detailConnector)"
+            :status-tone="detailStatusTone(detailConnector)"
+            @close="closeDetail"
+          />
 
           <template v-if="isCli(detailConnector)">
             <p
@@ -1325,14 +1372,30 @@ function closeAuthModal() {
             >{{ cliStatuses[detailConnector.connectorId]?.installOutput }}</pre>
           </template>
 
-          <div class="mt-5 flex flex-wrap items-center gap-2">
+          <ConnectorTokenForm
+            v-if="isToken(detailConnector)"
+            class="mt-6"
+            :connector="detailConnector"
+            :show-intro="false"
+            :values="tokenValues"
+            :saving="tokenSaving"
+            :error="tokenError"
+            @update-field="onTokenFieldUpdate"
+            @save="saveConnectorTokenById(detailConnector)"
+            @cancel="closeDetail"
+          />
+
+          <div
+            v-if="!isToken(detailConnector) || hasCredential(detailConnector)"
+            class="mt-5 flex flex-wrap items-center gap-2"
+          >
             <button
-              v-if="!hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"
+              v-if="!isToken(detailConnector) && !hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"
               type="button"
               class="inline-flex h-9 items-center gap-1.5 rounded-lg border px-3.5 text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-50"
               :class="isConnected(detailConnector)
                 ? 'border-border bg-card text-foreground hover:bg-hover'
-                : 'border-transparent bg-[#1677FF] text-white hover:opacity-90'"
+                : 'border-accent/20 bg-accent/10 text-accent hover:bg-accent/15'"
               :disabled="!!busy[detailConnector.connectorId] && !isConnecting(detailConnector)"
               @click="onPrimaryAction(detailConnector)"
             >
@@ -1411,7 +1474,7 @@ function closeAuthModal() {
             <p class="mb-1.5 text-center text-[11px] text-muted">{{ t('settings.connectors.cliAuthUrl') }}</p>
             <button
               type="button"
-              class="flex h-11 w-full items-center rounded-[10px] border border-border bg-[hsl(var(--code-bg))] px-3 text-left font-mono text-[12px] text-[#1677FF] cursor-pointer"
+              class="flex h-11 w-full items-center rounded-[10px] border border-border bg-[hsl(var(--code-bg))] px-3 text-left font-mono text-[12px] text-accent cursor-pointer"
               :title="cliStatuses[authConnector.connectorId]?.authUrl ?? ''"
               @click="openCliAuthUrl(authConnector.connectorId)"
             >
@@ -1437,7 +1500,7 @@ function closeAuthModal() {
             </button>
             <button
               type="button"
-              class="inline-flex h-[38px] flex-1 items-center justify-center rounded-[10px] bg-[#1677FF] px-4 text-[13px] font-semibold text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+              class="inline-flex h-[38px] flex-1 items-center justify-center rounded-[10px] border border-accent/20 bg-accent/10 px-4 text-[13px] font-semibold text-accent hover:bg-accent/15 cursor-pointer transition-colors disabled:opacity-50"
               :disabled="!cliStatuses[authConnector.connectorId]?.authUrl"
               @click="openCliAuthUrl(authConnector.connectorId)"
             >
@@ -1480,7 +1543,19 @@ function closeAuthModal() {
             </button>
           </div>
 
-          <div class="mt-4 space-y-3">
+          <div v-if="customTokenConnector" class="mt-6">
+            <ConnectorTokenForm
+              :connector="customTokenConnector"
+              :values="tokenValues"
+              :saving="tokenSaving"
+              :error="tokenError"
+              @update-field="onTokenFieldUpdate"
+              @save="saveCustomToken"
+              @cancel="closeCustomModal"
+            />
+          </div>
+
+          <div v-else class="mt-4 space-y-3">
             <p class="text-[12.5px] text-muted">
               {{ isDesktop ? t('settings.connectors.localHint') : t('settings.connectors.localHintWeb') }}
             </p>
@@ -1502,7 +1577,7 @@ function closeAuthModal() {
               v-else
               v-model="localPath"
               type="text"
-              class="h-[38px] w-full rounded-[10px] border border-border bg-card px-3 text-[13px] text-foreground outline-none focus:border-[#1677FF]"
+              class="h-[38px] w-full rounded-[10px] border border-border bg-card px-3 text-[13px] text-foreground outline-none transition-colors focus:border-accent focus:ring-2 focus:ring-accent/15"
               :placeholder="t('settings.connectors.localPathPlaceholder')"
               :disabled="localImporting"
             />
@@ -1525,7 +1600,7 @@ function closeAuthModal() {
               </button>
               <button
                 type="button"
-                class="inline-flex h-[38px] items-center justify-center gap-1.5 rounded-[10px] bg-[#1677FF] px-4 text-[13px] font-semibold text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+                class="inline-flex h-[38px] items-center justify-center gap-1.5 rounded-[10px] border border-accent/20 bg-accent/10 px-4 text-[13px] font-semibold text-accent hover:bg-accent/15 cursor-pointer transition-colors disabled:opacity-50"
                 :disabled="!localPath.trim() || localImporting"
                 @click="submitLocalImport"
               >

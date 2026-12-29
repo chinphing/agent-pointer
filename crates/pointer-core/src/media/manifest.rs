@@ -100,8 +100,19 @@ pub fn attachment_model_path(att: &MediaAttachment) -> Option<String> {
     }
 }
 
-/// JSON attachment summary for tools (`session_search`, etc.) — same fields as the API manifest.
+/// JSON attachment summary for tools that also expose a path in the model's environment.
 pub fn attachment_summary_json(att: &MediaAttachment) -> Value {
+    let mut obj = attachment_reference_json(att);
+    if obj.get("status").is_none() {
+        if let Some(path) = attachment_model_path(att) {
+            obj["localPath"] = json!(path);
+        }
+    }
+    obj
+}
+
+/// Stored metadata only: no environment lookup, database access or filesystem I/O.
+pub(crate) fn attachment_reference_json(att: &MediaAttachment) -> Value {
     let mut obj = json!({
         "id": att.id,
         "attachmentId": att.id,
@@ -123,9 +134,6 @@ pub fn attachment_summary_json(att: &MediaAttachment) -> Value {
     {
         obj["storageRelPath"] = json!(rel);
         obj["ref"] = json!(attachment_ref_uri(rel));
-    }
-    if let Some(path) = attachment_model_path(att) {
-        obj["localPath"] = json!(path);
     }
     if attachment_has_remote(att) {
         obj["remoteUrl"] = json!(att.remote_url.as_deref().unwrap_or("").trim());

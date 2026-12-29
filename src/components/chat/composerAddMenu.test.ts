@@ -215,6 +215,8 @@ describe('composer add menu', () => {
     expect(menu).toContain("t('chat.addMenuNoConnectorsEmpty')")
     expect(menu).toContain("t('chat.addMenuManageConnectors')")
     expect(menu).toContain("emit('openConnectors')")
+    // 已连接只是状态，不应把整行钉成选中态。
+    expect(menu).not.toContain("isConnectorConnected(entry.connector) ? 'composer-dropdown-item-active'")
   })
 
   it('authorizes connectors directly from the menu instead of jumping to settings', () => {
@@ -244,6 +246,34 @@ describe('composer add menu', () => {
     expect(composer).toContain('@authorize-connector="onAddMenuAuthorizeConnector"')
     expect(composer).toContain('connectorAuthRunner.dispose()')
     expect(composer).toContain("openSettings?.('connectors')")
+  })
+
+  it('opens the token credential modal directly from the composer add menu', () => {
+    expect(composer).toContain(
+      "import ConnectorTokenForm from '../settings/panels/ConnectorTokenForm.vue'"
+    )
+    expect(composer).toContain(
+      "import ConnectorDetailSummary from '../settings/panels/ConnectorDetailSummary.vue'"
+    )
+    expect(composer).toContain('<ConnectorDetailSummary')
+    expect(composer).toContain('w-[640px] max-w-full')
+    expect(composer).toContain('saveConnectorToken')
+    expect(composer).toContain('tokenModalConnector')
+    expect(composer).toContain('openComposerTokenModal')
+    expect(composer).toContain('<ConnectorTokenForm')
+    expect(composer).toContain(':show-intro="false"')
+    expect(composer).toContain('@save="saveComposerToken"')
+    const authorizeIdx = composer.indexOf('function onAddMenuAuthorizeConnector')
+    const authorizeBody = composer.slice(
+      authorizeIdx,
+      composer.indexOf('async function onAddMenuInstallConnector', authorizeIdx)
+    )
+    expect(authorizeBody).toContain('openComposerTokenModal(target)')
+    expect(authorizeBody).not.toContain("openSettings?.('connectors')")
+    const installIdx = composer.indexOf('async function onAddMenuInstallConnector')
+    const installBody = composer.slice(installIdx, composer.indexOf('onUnmounted(() => {', installIdx))
+    expect(installBody).toContain('openComposerTokenModal(installed)')
+    expect(installBody).not.toContain("openSettings?.('connectors')")
   })
 
   it('keeps the upward menu below the chat topbar and uses compact list avatars', () => {
@@ -376,10 +406,17 @@ describe('composer add menu', () => {
   it('renders connector rows with the shared glyph and connector avatar', () => {
     expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
     expect(menu).toContain('connectorAvatarSrc')
+    expect(menu).toContain('connectorMarketAvatarSrc')
+    expect(menu).toContain('connectorMarketAvatarPath')
     expect(menu).toContain('size="xs"')
-    expect(menu).toContain(
-      ':src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"'
-    )
+    expect(menu).toContain(':src="connectorAvatarFor(entry.connector)"')
+  })
+
+  it('routes uninstalled market connectors to the market avatar on both web and desktop', () => {
+    expect(menu).toContain('function connectorAvatarFor(c: ConnectorView)')
+    expect(menu).toContain('if (isMarketOnlyConnector(c))')
+    expect(menu).toContain('connectorMarketAvatarSrc(c.connectorId, marketAvatars.value[c.connectorId])')
+    expect(menu).toContain('void resolveMarketAvatar(c.connectorId)')
   })
 
   it('chooses the direction purely by available space (below first, then above, then the larger side)', () => {

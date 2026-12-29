@@ -786,6 +786,26 @@ export async function authorizeConnector(connectorId: string): Promise<Connector
   })
 }
 
+/** token 连接器：保存 token-schema 字段并自动启用。 */
+export async function saveConnectorToken(
+  connectorId: string,
+  values: Record<string, string>
+): Promise<ConnectorView> {
+  return await request<ConnectorView>(connectorPath(connectorId, '/token'), {
+    method: 'POST',
+    body: JSON.stringify(values),
+    timeoutMs: 30_000
+  })
+}
+
+/** token 连接器：清除本机凭据并禁用。 */
+export async function clearConnectorToken(connectorId: string): Promise<ConnectorView> {
+  return await request<ConnectorView>(connectorPath(connectorId, '/token'), {
+    method: 'DELETE',
+    timeoutMs: 30_000
+  })
+}
+
 export async function connectorCliStatus(connectorId: string): Promise<ConnectorCliStatusView> {
   return await request<ConnectorCliStatusView>(connectorPath(connectorId, '/cli/status'), {
     method: 'POST',

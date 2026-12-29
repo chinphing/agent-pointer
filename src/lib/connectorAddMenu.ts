@@ -20,6 +20,11 @@ export function isOAuthConnector(c: ConnectorAuthShape): boolean {
   return c.authMode === 'oauth' || c.kind === 'mcp-server-side'
 }
 
+/** token-schema 连接器：需要在设置页填写凭证，不走 OAuth / CLI。 */
+export function isTokenConnector(c: ConnectorAuthShape): boolean {
+  return c.authMode === 'token' || c.kind === 'mcp-token'
+}
+
 /** 已连接 = 已启用且状态为已授权 / 已启用。 */
 export function isConnectorConnected(
   c: Pick<ConnectorView, 'enabled' | 'status'>
@@ -34,6 +39,7 @@ export function connectorNeedsAuth(
   if (isConnectorConnected(c)) return false
   if (c.status === 'needs-auth') return true
   if (isCliConnector(c)) return true
+  if (isTokenConnector(c)) return c.status !== 'authorized' && c.status !== 'enabled'
   if (isOAuthConnector(c)) return c.status !== 'authorized' && c.status !== 'enabled'
   return false
 }

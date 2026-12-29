@@ -2111,6 +2111,91 @@ impl AppState {
         Ok(())
     }
 
+    /// 连接器 token：按 `token-schema.json` 校验并保存字段到本机加密凭证库，然后自动启用。
+    ///
+    /// 只接受 schema 中声明的字段；空值表示清除该字段（必填字段不允许清空）。
+    /// 已有值可保留：请求里省略的字段不会删除，便于只更新其中一项。
+    pub fn connector_save_token(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+        values: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let env = self.connector_user_env(session_user_id)?;
+        let pkg = self
+            .connectors
+            .get_for(env.as_ref(), connector_id)
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 不存在"))?;
+        if pkg.kind != crate::connectors::manifest::ConnectorKind::McpToken {
+            anyhow::bail!("连接器 {connector_id} 不是 token 认证");
+        }
+        let schema = pkg
+            .token_schema
+            .as_ref()
+            .filter(|s| s.has_fields())
+            .ok_or_else(|| anyhow::anyhow!("连接器 {connector_id} 缺少 token-schema.json"))?;
+        let allowed: HashSet<&str> = schema
+            .fields
+            .iter()
+            .map(|f| f.key.trim())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut normalized: HashMap<&str, &str> = HashMap::new();
+        for (key, value) in values {
+            let key = key.trim();
+            if !allowed.contains(key) {
+                anyhow::bail!("连接器 {connector_id} 的 token-schema 不包含字段 {key}");
+            }
+            normalized.insert(key, value.as_str());
+        }
+        let scope = crate::connectors::runtime::connector_secret_scope(connector_id);
+        for field in &schema.fields {
+            let key = field.key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let Some(value) = normalized.get(key) else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                if field.required {
+                    let label = field.label.trim();
+                    anyhow::bail!(
+                        "必填凭证不能为空：{}",
+                        if label.is_empty() { key } else { label }
+                    );
+                }
+                crate::secret_store::delete_secret(session_user_id, &scope, key)?;
+            } else {
+                crate::secret_store::put_secret(session_user_id, &scope, key, value)?;
+            }
+        }
+        let mut missing = Vec::new();
+        for field in &schema.fields {
+            let key = field.key.trim();
+            if key.is_empty() || !field.required {
+                continue;
+            }
+            if crate::secret_store::get_secret(session_user_id, &scope, key)?.is_none() {
+                let label = field.label.trim();
+                missing.push(if label.is_empty() {
+                    key.to_string()
+                } else {
+                    label.to_string()
+                });
+            }
+        }
+        if !missing.is_empty() {
+            anyhow::bail!("缺少必填凭证：{}", missing.join("、"));
+        }
+        if let Err(e) = self.connector_set_enabled(session_user_id, connector_id, true) {
+            log::warn!("connector {connector_id}: token 保存后自动启用失败: {e:#}");
+            self.sync_connector_sessions(session_user_id)?;
+        }
+        log::info!("connector {connector_id}: 用户 {session_user_id} 保存 token 凭据");
+        Ok(())
+    }
+
     /// 连接器：解绑（撤销远端授权 + 清除本地凭据 + 禁用）。
     ///
     /// - CLI 连接器：执行 `unAuth`；失败则中止，避免留下本地登录态。
@@ -2188,6 +2273,16 @@ impl AppState {
         creds.delete(connector_id)?;
         creds.delete(&crate::connectors::oauth::oauth_client_key(connector_id))?;
         creds.delete(&crate::connectors::oauth::oauth_meta_key(connector_id))?;
+        if let Some(schema) = pkg.token_schema.as_ref() {
+            let scope = crate::connectors::runtime::connector_secret_scope(connector_id);
+            for field in &schema.fields {
+                let key = field.key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                crate::secret_store::delete_secret(session_user_id, &scope, key)?;
+            }
+        }
         self.sync_connector_sessions(session_user_id)?;
         log::info!("connector {connector_id}: 用户 {session_user_id} 解绑");
         Ok(())
@@ -2574,8 +2669,42 @@ impl AppState {
             .unwrap_or(false);
         let auth_mode = match pkg.kind {
             crate::connectors::ConnectorKind::McpOAuth => "oauth",
+            crate::connectors::ConnectorKind::McpToken => "token",
             crate::connectors::ConnectorKind::McpServerSide => "server-side",
             _ => "cli",
+        };
+        let is_token = pkg.kind == crate::connectors::ConnectorKind::McpToken;
+        let token_schema = if is_token { pkg.token_schema.clone() } else { None };
+        let mut token_configured = Vec::new();
+        if is_token {
+            let scope = crate::connectors::runtime::connector_secret_scope(&pkg.id);
+            if let Some(schema) = token_schema.as_ref() {
+                for field in &schema.fields {
+                    let key = field.key.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if crate::secret_store::get_secret(session_user_id, &scope, key)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        token_configured.push(key.to_string());
+                    }
+                }
+            }
+        }
+        let token_ready = if is_token {
+            match token_schema.as_ref().filter(|s| s.has_fields()) {
+                Some(schema) => schema
+                    .fields
+                    .iter()
+                    .filter(|f| f.required && !f.key.trim().is_empty())
+                    .all(|f| token_configured.iter().any(|k| k == f.key.trim())),
+                None => true,
+            }
+        } else {
+            false
         };
         // server-side 连接器只在存在 HTTP MCP 端点时走 OAuth 授权（端点可能 401 发现，
         // 如 qcc-company / fbs-connector）；没有 HTTP 端点的保持 `enabled`。
@@ -2602,8 +2731,15 @@ impl AppState {
                 .flatten()
                 .is_some();
         // OAuth 已拿到 token 即视为 authorized，不因尚未启用而被 `disabled` 覆盖
-        // （前端据此区分「未连接」与「已授权但未启用」）。
-        let status = if needs_oauth && has_token {
+        // （前端据此区分「未连接」与「已授权但未启用」）。token 连接器同理：
+        // 必填字段齐全即 authorized，不要求先启用。
+        let status = if is_token {
+            if !token_ready {
+                if active { "needs-auth" } else { "disabled" }
+            } else {
+                "authorized"
+            }
+        } else if needs_oauth && has_token {
             "authorized"
         } else if !active {
             "disabled"
@@ -2638,6 +2774,8 @@ impl AppState {
             } else {
                 Vec::new()
             },
+            token_schema,
+            token_configured,
             avatar: crate::connectors::registry::connector_avatar_path(&pkg.dir)
                 .map(|p| p.to_string_lossy().into_owned()),
         }
@@ -2698,6 +2836,8 @@ impl AppState {
             header_overrides: &state.header_overrides,
             env_overrides: &state.env_overrides,
         };
+        let url = crate::connectors::runtime::resolve_placeholders(&url, &resolver)
+            .map_err(|e| anyhow::anyhow!("解析连接器 {connector_id} URL 失败: {e:#}"))?;
         // 发现请求带静态头 + 已解析的动态头；占位符缺失时 fail closed。
         let mut header_map = server.static_headers.clone();
         for (k, v) in &server.headers {
@@ -8790,6 +8930,39 @@ mod connector_tests {
 
     /// 写一个系统 `pointer-admin` 连接器包：`mcp.json`（`preAuth: "cli"` + stdio）、
     /// `cli.json`（status 恒不匹配）与 `skills/pointer-admin/SKILL.md`。
+    fn write_token_connector(root: &std::path::Path, id: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp = serde_json::json!({
+            "mcpServers": {
+                id: {
+                    "type": "streamableHttp",
+                    "url": "http://127.0.0.1:1/mcp?key=${DEMO_TOKEN}",
+                    "headers": { "Authorization": "Bearer ${DEMO_TOKEN}" }
+                }
+            }
+        });
+        std::fs::write(dir.join("mcp.json"), mcp.to_string()).unwrap();
+        let schema = serde_json::json!({
+            "title": "Demo Token",
+            "fields": [
+                {
+                    "key": "DEMO_TOKEN",
+                    "label": "API Key",
+                    "type": "password",
+                    "required": true
+                },
+                {
+                    "key": "DEMO_OPTIONAL",
+                    "label": "Optional",
+                    "type": "text",
+                    "required": false
+                }
+            ]
+        });
+        std::fs::write(dir.join("token-schema.json"), schema.to_string()).unwrap();
+    }
+
     fn write_pointer_admin_package(root: &std::path::Path) {
         let dir = root.join("pointer-admin");
         std::fs::create_dir_all(&dir).unwrap();
@@ -9146,6 +9319,87 @@ mod connector_tests {
         assert!(oauth::load_token(&creds, "demo-oauth").unwrap().is_none());
         assert!(oauth::load_client(&creds, "demo-oauth").unwrap().is_none());
         assert!(oauth::load_meta(&creds, "demo-oauth").unwrap().is_none());
+    }
+
+    #[test]
+    fn token_connector_saves_credentials_resolves_placeholders_and_unbinds() {
+        let _guard = isolate_app_data_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("connectors");
+        write_token_connector(&root, "demo-token");
+        let state = AppState::new();
+        state.connectors.set_packages_dir(Some(root));
+        state.connectors.scan().unwrap();
+        let uid = LOCAL_USER_ID;
+
+        let view = state.connector_view(uid, "demo-token").unwrap();
+        assert_eq!(view.kind, "mcp-token");
+        assert_eq!(view.auth_mode, "token");
+        assert_eq!(view.status, "disabled");
+        assert!(view.token_schema.is_some());
+        assert!(view.token_configured.is_empty());
+
+        let mut values = std::collections::HashMap::new();
+        assert!(state.connector_save_token(uid, "demo-token", &values).is_err());
+
+        values.insert("UNKNOWN".to_string(), "x".to_string());
+        assert!(state.connector_save_token(uid, "demo-token", &values).is_err());
+        values.clear();
+
+        values.insert("DEMO_TOKEN".to_string(), "secret-token".to_string());
+        state
+            .connector_save_token(uid, "demo-token", &values)
+            .unwrap();
+
+        let view = state.connector_view(uid, "demo-token").unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.status, "authorized");
+        assert_eq!(view.token_configured, vec!["DEMO_TOKEN".to_string()]);
+        let scope = crate::connectors::runtime::connector_secret_scope("demo-token");
+        assert_eq!(
+            crate::secret_store::get_secret(uid, &scope, "DEMO_TOKEN")
+                .unwrap()
+                .as_deref(),
+            Some("secret-token")
+        );
+        let (url, headers) = state.connector_mcp_http_target(uid, "demo-token").unwrap();
+        assert_eq!(url, "http://127.0.0.1:1/mcp?key=secret-token");
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret-token")
+        );
+
+        let mut optional = std::collections::HashMap::new();
+        optional.insert("DEMO_OPTIONAL".to_string(), "opt".to_string());
+        state
+            .connector_save_token(uid, "demo-token", &optional)
+            .unwrap();
+        assert!(
+            crate::secret_store::get_secret(uid, &scope, "DEMO_OPTIONAL")
+                .unwrap()
+                .is_some()
+        );
+        let mut clear_optional = std::collections::HashMap::new();
+        clear_optional.insert("DEMO_OPTIONAL".to_string(), String::new());
+        state
+            .connector_save_token(uid, "demo-token", &clear_optional)
+            .unwrap();
+        assert!(
+            crate::secret_store::get_secret(uid, &scope, "DEMO_OPTIONAL")
+                .unwrap()
+                .is_none()
+        );
+
+        state.connector_unbind(uid, "demo-token").unwrap();
+        let view = state.connector_view(uid, "demo-token").unwrap();
+        assert!(!view.enabled);
+        assert_eq!(view.status, "disabled");
+        assert!(view.token_configured.is_empty());
+        assert!(
+            crate::secret_store::get_secret(uid, &scope, "DEMO_TOKEN")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

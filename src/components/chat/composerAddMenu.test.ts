@@ -376,10 +376,17 @@ describe('composer add menu', () => {
   it('renders connector rows with the shared glyph and connector avatar', () => {
     expect(menu).toContain("import PanelGlyph from '../settings/PanelGlyph.vue'")
     expect(menu).toContain('connectorAvatarSrc')
+    expect(menu).toContain('connectorMarketAvatarSrc')
+    expect(menu).toContain('connectorMarketAvatarPath')
     expect(menu).toContain('size="xs"')
-    expect(menu).toContain(
-      ':src="connectorAvatarSrc(entry.connector.connectorId, entry.connector.avatar)"'
-    )
+    expect(menu).toContain(':src="connectorAvatarFor(entry.connector)"')
+  })
+
+  it('routes uninstalled market connectors to the market avatar on both web and desktop', () => {
+    expect(menu).toContain('function connectorAvatarFor(c: ConnectorView)')
+    expect(menu).toContain('if (isMarketOnlyConnector(c))')
+    expect(menu).toContain('connectorMarketAvatarSrc(c.connectorId, marketAvatars.value[c.connectorId])')
+    expect(menu).toContain('void resolveMarketAvatar(c.connectorId)')
   })
 
   it('chooses the direction purely by available space (below first, then above, then the larger side)', () => {

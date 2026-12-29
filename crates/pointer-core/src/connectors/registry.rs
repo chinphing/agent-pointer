@@ -16,8 +16,8 @@
 //! 只留给宿主文件选择器给出的本地导入源与测试/配置覆盖目录。
 
 use super::manifest::{
-    self, CliConfig, ConnectorPackage, MarketplaceMeta, McpConfig, CLI_CONFIG_FILE,
-    MCP_CONFIG_FILE,
+    self, CliConfig, ConnectorPackage, MarketplaceMeta, McpConfig, TokenSchema,
+    CLI_CONFIG_FILE, MCP_CONFIG_FILE,
 };
 use crate::env::{EnvKind, Environment};
 use anyhow::{Context, Result};
@@ -654,15 +654,19 @@ pub struct ConnectorView {
     pub name: String,
     /// 展示描述（市场元数据中文描述，缺失时为空串）。
     pub description: String,
-    /// `mcp-oauth` / `mcp-server-side` / `mcp-stdio-cli` / `cli-only`。
+    /// `mcp-oauth` / `mcp-token` / `mcp-server-side` / `mcp-stdio-cli` / `cli-only`。
     pub kind: String,
-    /// `oauth` / `server-side` / `cli`。
+    /// `oauth` / `token` / `server-side` / `cli`。
     pub auth_mode: String,
     pub enabled: bool,
     /// `disabled` / `needs-auth` / `authorized` / `enabled`。
     pub status: String,
     pub skills: Vec<String>,
     pub tools: Vec<String>,
+    /// token 连接器的凭证表单定义（来自 `token-schema.json` 或内嵌 schema）。
+    pub token_schema: Option<TokenSchema>,
+    /// 已保存到本机凭证库的 token 字段 key（不返回明文值）。
+    pub token_configured: Vec<String>,
     /// 连接器头像文件（绝对路径）：与插件同一规则——优先 `avatars/*` 图片，
     /// 其次 `assets/avatar.png`。Web 走 `/api/connectors/:id/avatar`，桌面端用
     /// `convertFileSrc`。
@@ -1221,6 +1225,8 @@ mod tests {
             status: "needs-auth".into(),
             skills: vec!["getnote-auth".into()],
             tools: vec!["mcp__getnote__search".into()],
+            token_schema: None,
+            token_configured: Vec::new(),
             avatar: Some("/tmp/getnote/avatars/icon.png".into()),
         };
         let v = serde_json::to_value(&view).unwrap();

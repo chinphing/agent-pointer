@@ -145,6 +145,65 @@ mod tests {
     }
 
     #[test]
+    fn itjuzi_package_uses_token_schema_and_resolves_header() {
+        let Some(dir) = marketplace_dir() else {
+            return;
+        };
+        let pkg_dir = dir.join("itjuzi-mcp");
+        if !pkg_dir.is_dir() {
+            eprintln!("SKIP itjuzi token smoke: 缺少包 {}", pkg_dir.display());
+            return;
+        }
+        let io = crate::env::host_env();
+        let meta = registry::load_marketplace_meta(io.as_ref(), &dir);
+        let pkg = manifest::load_package(io.as_ref(), &pkg_dir, "itjuzi-mcp", meta.get("itjuzi-mcp"))
+            .unwrap_or_else(|e| panic!("解析 itjuzi-mcp 失败: {e:#}"));
+        assert_eq!(pkg.kind, ConnectorKind::McpToken, "itjuzi 分类");
+        let schema = pkg.token_schema.as_ref().expect("itjuzi token-schema.json");
+        assert_eq!(schema.title, "IT桔子 MCP 连接配置");
+        assert!(
+            schema
+                .fields
+                .iter()
+                .any(|f| f.key == "ITJUZI_MCP_API_KEY" && f.required && f.field_type.as_deref() == Some("password")),
+            "token schema 应声明必填 ITJUZI_MCP_API_KEY"
+        );
+        let (_, server) = pkg.mcp_servers()[0];
+        assert_eq!(server.url.as_deref(), Some("https://mcp.itjuzi.com/mcp"));
+        assert_eq!(
+            server.headers.get("Authorization").map(String::as_str),
+            Some("Bearer ${ITJUZI_MCP_API_KEY}")
+        );
+
+        let missing = runtime::prepare_connector_mcp(
+            &pkg.id,
+            "itjuzi-mcp",
+            server,
+            &runtime::PlaceholderMap::default(),
+            None,
+        );
+        assert!(missing.is_err(), "缺少 token 时应 fail closed");
+
+        let resolver = runtime::PlaceholderMap {
+            values: [("ITJUZI_MCP_API_KEY".to_string(), "dummy-test-key".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let prepared =
+            runtime::prepare_connector_mcp(&pkg.id, "itjuzi-mcp", server, &resolver, None).unwrap();
+        assert_eq!(prepared.decl.url.as_deref(), Some("https://mcp.itjuzi.com/mcp"));
+        assert_eq!(
+            prepared
+                .decl
+                .headers
+                .as_ref()
+                .and_then(|h| h.get("Authorization"))
+                .map(String::as_str),
+            Some("Bearer dummy-test-key")
+        );
+    }
+
+    #[test]
     fn registry_scan_reads_eight_targets_when_available() {
         let Some(dir) = marketplace_dir() else {
             eprintln!("SKIP connectors registry scan: 未找到连接器包目录");

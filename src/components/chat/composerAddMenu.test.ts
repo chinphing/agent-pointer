@@ -215,6 +215,8 @@ describe('composer add menu', () => {
     expect(menu).toContain("t('chat.addMenuNoConnectorsEmpty')")
     expect(menu).toContain("t('chat.addMenuManageConnectors')")
     expect(menu).toContain("emit('openConnectors')")
+    // 已连接只是状态，不应把整行钉成选中态。
+    expect(menu).not.toContain("isConnectorConnected(entry.connector) ? 'composer-dropdown-item-active'")
   })
 
   it('authorizes connectors directly from the menu instead of jumping to settings', () => {
@@ -244,6 +246,34 @@ describe('composer add menu', () => {
     expect(composer).toContain('@authorize-connector="onAddMenuAuthorizeConnector"')
     expect(composer).toContain('connectorAuthRunner.dispose()')
     expect(composer).toContain("openSettings?.('connectors')")
+  })
+
+  it('opens the token credential modal directly from the composer add menu', () => {
+    expect(composer).toContain(
+      "import ConnectorTokenForm from '../settings/panels/ConnectorTokenForm.vue'"
+    )
+    expect(composer).toContain(
+      "import ConnectorDetailSummary from '../settings/panels/ConnectorDetailSummary.vue'"
+    )
+    expect(composer).toContain('<ConnectorDetailSummary')
+    expect(composer).toContain('w-[640px] max-w-full')
+    expect(composer).toContain('saveConnectorToken')
+    expect(composer).toContain('tokenModalConnector')
+    expect(composer).toContain('openComposerTokenModal')
+    expect(composer).toContain('<ConnectorTokenForm')
+    expect(composer).toContain(':show-intro="false"')
+    expect(composer).toContain('@save="saveComposerToken"')
+    const authorizeIdx = composer.indexOf('function onAddMenuAuthorizeConnector')
+    const authorizeBody = composer.slice(
+      authorizeIdx,
+      composer.indexOf('async function onAddMenuInstallConnector', authorizeIdx)
+    )
+    expect(authorizeBody).toContain('openComposerTokenModal(target)')
+    expect(authorizeBody).not.toContain("openSettings?.('connectors')")
+    const installIdx = composer.indexOf('async function onAddMenuInstallConnector')
+    const installBody = composer.slice(installIdx, composer.indexOf('onUnmounted(() => {', installIdx))
+    expect(installBody).toContain('openComposerTokenModal(installed)')
+    expect(installBody).not.toContain("openSettings?.('connectors')")
   })
 
   it('keeps the upward menu below the chat topbar and uses compact list avatars', () => {

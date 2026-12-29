@@ -723,7 +723,6 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
             :key="`connector-${entry.id}`"
             type="button"
             class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
-            :class="isConnectorConnected(entry.connector) ? 'composer-dropdown-item-active' : ''"
             role="menuitemcheckbox"
             :aria-checked="entry.connector.enabled"
             :disabled="isConnectorBusy(entry.connector)"

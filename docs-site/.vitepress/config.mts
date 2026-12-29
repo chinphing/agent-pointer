@@ -106,6 +106,7 @@ const ZH_DEV_INTEGRATION = [
   'zh-CN/developer/cloud-host-integration.md',
   'zh-CN/developer/desktop-oauth-web-integration.md',
   'zh-CN/developer/mcp.md',
+  'zh-CN/developer/connector-integration.md',
   'zh-CN/developer/webhook-api.md',
 ];
 
@@ -166,6 +167,7 @@ const EN_DEV_INTEGRATION = [
   'en/developer/cloud-host-integration.md',
   'en/developer/desktop-oauth-web-integration.md',
   'en/developer/mcp.md',
+  'en/developer/connector-integration.md',
   'en/developer/webhook-api.md',
 ];
 

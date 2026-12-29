@@ -88,6 +88,7 @@ For user settings see [`../user/subagents.md`](../user/subagents.md); workspace 
 | [cloud-host-integration.md](cloud-host-integration.md) | Self-hosting cloud instances, environment variables, auth chain |
 | [desktop-oauth-web-integration.md](desktop-oauth-web-integration.md) | Desktop OAuth callback and the official site's `?desktop_oauth=success` |
 | [mcp.md](mcp.md) | MCP client integration: stdio / HTTP dual transport, config carriers, lifecycle, management API |
+| [connector-integration.md](connector-integration.md) | Connector package layout and four auth paths; external MCP OAuth endpoints, JSON, limitations, and go-live checklist |
 | [webhook-api.md](webhook-api.md) | Generic Webhook API (triggering agents, auth, attachments, sync/async) |
 
 For user-side IM summaries see [`../user/im-channels.md`](../user/im-channels.md).

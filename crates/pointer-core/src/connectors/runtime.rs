@@ -448,6 +448,13 @@ fn prepare_connector_mcp_inner(
     } else {
         (server.command.clone().unwrap_or_default(), server.args.clone())
     };
+    let url = match server.url.as_deref() {
+        Some(raw) => Some(
+            resolve_placeholders(raw, resolver)
+                .map_err(|e| anyhow!("URL: {e}"))?,
+        ),
+        None => None,
+    };
 
     let disabled_tools: HashSet<String> = server
         .disabled_tools
@@ -467,7 +474,7 @@ fn prepare_connector_mcp_inner(
         command,
         args,
         env: env.clone(),
-        url: server.url.clone(),
+        url,
         headers: if headers.is_empty() {
             None
         } else {
@@ -839,6 +846,28 @@ mod tests {
         let empty = resolver(&[]);
         let err = prepare_connector_mcp("fbs-connector", "fbs", &server, &empty, None).unwrap_err();
         assert!(err.to_string().contains("TOKEN"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn prepare_resolves_url_placeholders_and_fails_closed() {
+        let server: ConnectorMcpServer = serde_json::from_str(
+            r#"{
+                "type":"streamableHttp",
+                "url":"https://example.test/mcp?key=${API_KEY}&lang=${LANG}",
+                "headers":{"Authorization":"Bearer ${API_KEY}"}
+            }"#,
+        )
+        .unwrap();
+        let r = resolver(&[("API_KEY", "k1"), ("LANG", "zh")]);
+        let prepared = prepare_connector_mcp("demo", "srv", &server, &r, None).unwrap();
+        assert_eq!(
+            prepared.decl.url.as_deref(),
+            Some("https://example.test/mcp?key=k1&lang=zh")
+        );
+
+        let missing = resolver(&[("API_KEY", "k1")]);
+        let err = prepare_connector_mcp("demo", "srv", &server, &missing, None).unwrap_err();
+        assert!(err.to_string().contains("LANG"), "unexpected: {err}");
     }
 
     #[test]

@@ -8,6 +8,8 @@ enabled: true
 defaultSkillIds:
   - find-skills
   - skill-manager
+  - plugin-manager
+  - connector-manager
   - agent-browser
   - dev-env-setup
 skillsPolicy: userConfigurable

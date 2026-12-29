@@ -513,6 +513,19 @@ export async function authorizeConnector(connectorId: string): Promise<Connector
   return await invoke<ConnectorAuthorizeStart>('authorize_connector', { connectorId })
 }
 
+/** token 连接器：保存 token-schema 字段并自动启用。 */
+export async function saveConnectorToken(
+  connectorId: string,
+  values: Record<string, string>
+): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('save_connector_token', { connectorId, values })
+}
+
+/** token 连接器：清除本机凭据并禁用。 */
+export async function clearConnectorToken(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('clear_connector_token', { connectorId })
+}
+
 export async function connectorCliStatus(connectorId: string): Promise<ConnectorCliStatusView> {
   return await invoke<ConnectorCliStatusView>('connector_cli_status', { connectorId })
 }

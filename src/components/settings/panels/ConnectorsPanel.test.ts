@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 
 const panel = readFileSync(new URL('./ConnectorsPanel.vue', import.meta.url), 'utf8')
+const tokenForm = readFileSync(new URL('./ConnectorTokenForm.vue', import.meta.url), 'utf8')
+const detailSummary = readFileSync(new URL('./ConnectorDetailSummary.vue', import.meta.url), 'utf8')
 const dialog = readFileSync(new URL('../SettingsDialog.vue', import.meta.url), 'utf8')
 
 describe('ConnectorsPanel wiring', () => {
@@ -58,6 +60,50 @@ describe('ConnectorsPanel wiring', () => {
       expect(connectors.authModePlatform).toBeTruthy()
       expect(connectors.typeBuiltin).toBeTruthy()
     }
+  })
+
+  it('renders the token-schema credential form and saves via the token API', () => {
+    for (const needle of [
+      'saveConnectorToken',
+      'clearConnectorToken',
+      'saveConnectorTokenById',
+      'tokenSchema',
+      'tokenValues',
+      'tokenFieldPlaceholder',
+      "c.authMode === 'token' || c.kind === 'mcp-token'"
+    ]) {
+      expect(panel + tokenForm, `missing ${needle}`).toContain(needle)
+    }
+    const zh = JSON.parse(readFileSync(new URL('../../../locales/zh-CN.json', import.meta.url), 'utf8'))
+    const en = JSON.parse(readFileSync(new URL('../../../locales/en.json', import.meta.url), 'utf8'))
+    for (const locale of [zh, en]) {
+      const connectors = locale.settings.connectors
+      expect(connectors.authModeToken).toBeTruthy()
+      expect(connectors.kindMcpToken).toBeTruthy()
+      expect(connectors.tokenSaveAndConnect).toBeTruthy()
+    }
+  })
+
+  it('reuses the token form inside the custom connector modal after importing a token connector', () => {
+    expect(panel).not.toContain('bg-[#1677FF]')
+    expect(panel).not.toContain('text-[#1677FF]')
+    expect(tokenForm).not.toContain('bg-[#1677FF]')
+    const importIdx = panel.indexOf('async function submitLocalImport')
+    const importBody = panel.slice(importIdx, panel.indexOf('\n}\n', importIdx))
+    expect(importBody).toContain('customTokenConnector.value = imported')
+    expect(importBody).not.toContain('openDetail(imported)')
+    expect(panel).toContain('<ConnectorTokenForm')
+    expect(panel).toContain('v-if="customTokenConnector"')
+    expect(tokenForm).toContain('bg-accent')
+    expect(tokenForm).toContain('text-accent-foreground')
+    expect(tokenForm).toContain('w-full')
+    expect(tokenForm).toContain('justify-center gap-3 border-t border-border pt-7')
+    expect(tokenForm).toContain('w-[88px]')
+    expect(tokenForm).toContain('w-[132px]')
+    expect(tokenForm).toContain('h-12 w-full rounded-xl')
+    expect(tokenForm).toContain('px-4 text-[14px]')
+    expect(tokenForm).toContain('showIntro?: boolean')
+    expect(panel).toContain(':show-intro="false"')
   })
 
   it('opens the custom connector modal from the header button and dashed card', () => {
@@ -223,7 +269,8 @@ describe('ConnectorsPanel wiring', () => {
 
     // 市场连接器不展示本地连接器类型 / 能力标签。
     expect(panel).toContain('v-if="!isMarketOnly(c)"')
-    expect(panel).toContain('v-if="!isMarketOnly(detailConnector)"')
+    expect(panel).toContain('<ConnectorDetailSummary')
+    expect(detailSummary).toContain('v-if="!isMarketOnly"')
   })
 
   it('surfaces loading, empty, load failure and version-not-ok states', () => {
@@ -352,9 +399,9 @@ describe('ConnectorsPanel wiring', () => {
     expect(panel).toContain('v-if="hasCredential(detailConnector)"')
     expect(panel).toContain('@click="unbindConnectorById(detailConnector)"')
     expect(panel).toContain('unbindConnector(c.connectorId)')
-    // 详情里不再提供启用 / 禁用，已授权时只显示解绑。
+    // 详情里不再提供启用 / 禁用，已授权时只显示解绑；token 连接器用表单保存。
     expect(panel).toContain(
-      'v-if="!hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"'
+      'v-if="!isToken(detailConnector) && !hasCredential(detailConnector) && (isConnecting(detailConnector) || !isConnected(detailConnector))"'
     )
     const primaryStart = panel.indexOf('function primaryActionLabel')
     const primaryBody = panel.slice(primaryStart, panel.indexOf('function onPrimaryAction', primaryStart))
@@ -394,6 +441,8 @@ describe('ConnectorsPanel wiring', () => {
     expect(badgeBody).toContain('statusDisabled')
     expect(badgeBody).toContain('statusNotConnected')
     expect(badgeBody).toContain('connecting')
+    expect(badgeBody).not.toContain('border-success')
+    expect(panel).not.toContain('border-success/30 bg-success/10 text-success')
   })
 
   it('hides the duplicated CLI status line when connected with a valid CLI version', () => {

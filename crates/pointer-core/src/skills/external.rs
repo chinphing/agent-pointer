@@ -1422,7 +1422,7 @@ fn skill_id_for_manifest(manifest: &SkillManifest, dir: &Path) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::trim)
-        .filter(|name| !name.is_empty());
+        .filter(|name| !name.is_empty() && *name != "skills" && *name != "skill");
     match dir_name {
         Some(dir_name) => dir_name.to_string(),
         None => manifest.name.trim().to_string(),

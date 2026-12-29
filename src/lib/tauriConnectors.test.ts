@@ -26,6 +26,8 @@ import {
   disableConnector,
   enableConnector,
   unbindConnector,
+  saveConnectorToken,
+  clearConnectorToken,
   importConnectorLocal,
   installConnectorFromMarket,
   getConnector,
@@ -81,6 +83,21 @@ describe('tauri connector commands', () => {
     hoisted.invoke.mockResolvedValue(start)
     await expect(authorizeConnector('getnote')).resolves.toEqual(start)
     expect(hoisted.invoke).toHaveBeenCalledWith('authorize_connector', { connectorId: 'getnote' })
+  })
+
+  it('saveConnectorToken invokes save_connector_token with fields', async () => {
+    await saveConnectorToken('itjuzi-mcp', { ITJUZI_MCP_API_KEY: 'secret' })
+    expect(hoisted.invoke).toHaveBeenCalledWith('save_connector_token', {
+      connectorId: 'itjuzi-mcp',
+      values: { ITJUZI_MCP_API_KEY: 'secret' }
+    })
+  })
+
+  it('clearConnectorToken invokes clear_connector_token', async () => {
+    await clearConnectorToken('itjuzi-mcp')
+    expect(hoisted.invoke).toHaveBeenCalledWith('clear_connector_token', {
+      connectorId: 'itjuzi-mcp'
+    })
   })
 
   it('connectorCliStatus invokes connector_cli_status', async () => {

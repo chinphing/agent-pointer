@@ -6,10 +6,11 @@
 
 ## 1. 类型与测试目标
 
-按接入形态分 4 类，每类 2 个：
+按接入形态分 5 类（首轮覆盖前 4 类，每类 2 个；token 认证后补）：
 
 | 类型 | 测试目标 | 关键点 |
 |---|---|---|
+| MCP token | `itjuzi-mcp` | `token-schema.json` / 内嵌 `x-workbuddy.auth.tokenSchema`；`mcp-token` 分类；表单保存到 `secret_store`；headers/env/url 占位符解析 |
 | MCP OAuth | `getnote`、`tencent-map-guide` | 401 `WWW-Authenticate` → `resource_metadata` → OAuth 元数据 → PKCE/loopback；`mcp__server__tool` 命名 |
 | MCP server-side / header | `qcc-company`、`fbs-connector` | server-side 工具面；`staticHeaders`、`disabledTools`、多工具 |
 | stdio MCP + CLI preAuth | `cloudbase`、`zspace-nas` | `mcp.json` 的 `command/args/staticEnv/runtime`；`cli.json` 的 init/auth/status |
@@ -36,9 +37,9 @@
 
 ## 3. 模块
 
-- `connectors/manifest.rs`：解析 `mcp.json`（`mcpServers` 的 HTTP/stdio、`headers`、`staticHeaders`、`staticEnv`、`timeout`、`disabledTools`、`oauth`、`runtime`）和 `cli.json`（`init`、`versionCheck`、`auth`、`status`、`unAuth`、`authUrlDomain`），按包内容 + 市场元数据分 4 类。
-- `connectors/registry.rs`：扫描包目录、按用户启用/禁用、持久化 `connector-states.json`、写合并 `mcp.json`；`ConnectorView`；加载/注销连接器 `skills/`。
-- `connectors/runtime.rs`：MCP 连接与工具注册（`mcp__<connector>__<tool>`）、`disabledTools` 过滤、header/env 占位符解析（`${NAME}` / `${secrets.NAME}`，缺任一变量 fail closed）、OAuth Bearer 注入。
+- `connectors/manifest.rs`：解析 `mcp.json`（`mcpServers` 的 HTTP/stdio、`headers`、`staticHeaders`、`staticEnv`、`timeout`、`disabledTools`、`oauth`、`runtime`）、`cli.json`（`init`、`versionCheck`、`auth`、`status`、`unAuth`、`authUrlDomain`）和 `token-schema.json`（或内嵌 `x-workbuddy.auth.tokenSchema`），按包内容 + 市场元数据分 5 类；token 连接器归为 `mcp-token`。
+- `connectors/registry.rs`：扫描包目录、按用户启用/禁用、持久化 `connector-states.json`、写合并 `mcp.json`；`ConnectorView`（含 `tokenSchema` / `tokenConfigured`）；加载/注销连接器 `skills/`。
+- `connectors/runtime.rs`：MCP 连接与工具注册（`mcp__<connector>__<tool>`）、`disabledTools` 过滤、header/env/url 占位符解析（`${NAME}` / `${secrets.NAME}`，缺任一变量 fail closed）、OAuth Bearer 注入。
 - `connectors/oauth.rs`：401 `WWW-Authenticate` 发现（兼容 `resource_metadata` / `resource_metadata_uri`、相对路径）、受保护资源元数据（无 `WWW-Authenticate` 时回退 RFC 9728 `.well-known`）、授权服务器元数据（RFC 8414 路径插入 + OIDC 回退）、RFC 7591 动态客户端注册（按 `redirect_uri` 复用/重新注册）、PKCE S256、loopback 回调、code 交换、refresh、token/客户端/元数据加密存储；`probe_mcp_endpoint` 用 `initialize` 区分免 OAuth / 需 OAuth（SSE 端点 POST 405 时回退 GET SSE 流探测）；`start_authorization` / `complete_authorization` / `authorize_connector` 高层流程。
 - `connectors/credentials.rs`：AES-256-GCM + HKDF-SHA256 凭据文件，按用户隔离。
 - `connectors/cli.rs`：平台命令选择、版本检查/比较、`statusMatch` 正则与 `statusMatchJson` 子集匹配、`skipIf`、`init`/`auth`/`unAuth` 执行封装；`CliStatusView` / `CliCommandResult` 等 JSON 视图。
@@ -63,6 +64,8 @@
 | POST | `/api/connectors/:id/enable` | 启用并同步 MCP 会话/技能 |
 | POST | `/api/connectors/:id/disable` | 禁用、注销工具/会话/技能 |
 | POST | `/api/connectors/:id/authorize` | 先探测 MCP 端点：免 OAuth 返回 `{connectorId, authorizeUrl: "", state: "", noAuth: true}` 并自动启用；需 OAuth 返回 `{connectorId, authorizeUrl, state}`，后台等 loopback 回调（180s）后换 token 并同步 |
+| POST | `/api/connectors/:id/token` | 保存 `token-schema.json` 字段（JSON map：key → value），写入加密 `secret_store` 并自动启用；只接受 schema 声明的 key |
+| DELETE | `/api/connectors/:id/token` | 清除该连接器保存的 token 字段并禁用（等价于 token 连接器解绑） |
 | POST | `/api/connectors/:id/cli/status` | 同步返回 `{status: connected\|disconnected\|unknown, versionOk}` |
 | POST | `/api/connectors/:id/cli/install` | 后台执行 `init`（300s），返回 `{started: true}` |
 | POST | `/api/connectors/:id/cli/auth` | 后台执行 `auth` 步骤（300s），成功后同步会话；返回 `{started: true}` |

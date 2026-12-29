@@ -1093,6 +1093,10 @@ async fn run() -> anyhow::Result<()> {
             post(authorize_connector),
         )
         .route(
+            "/api/connectors/:connector_id/token",
+            post(save_connector_token).delete(clear_connector_token),
+        )
+        .route(
             "/api/connectors/:connector_id/cli/status",
             post(connector_cli_status),
         )
@@ -2142,6 +2146,43 @@ async fn authorize_connector(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(start))
+}
+
+/// 连接器 token：保存 token-schema 字段（JSON map：key → value），然后自动启用。
+async fn save_connector_token(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+    Json(values): Json<std::collections::HashMap<String, String>>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let cid = connector_id.clone();
+    let view = spawn_blocking_web(&state, move || -> anyhow::Result<_> {
+        core.connector_save_token(&uid, &cid, &values)?;
+        core.connector_view(&uid, &cid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("connector token task failed: {e}")))?;
+    Ok(Json(view?))
+}
+
+/// 连接器 token：清除本机 token 凭据并禁用（等价于 token 连接器的解绑）。
+async fn clear_connector_token(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let cid = connector_id.clone();
+    let view = spawn_blocking_web(&state, move || -> anyhow::Result<_> {
+        core.connector_unbind(&uid, &cid)?;
+        core.connector_view(&uid, &cid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("connector token clear task failed: {e}")))?;
+    Ok(Json(view?))
 }
 
 /// 连接器 CLI：同步查询连接状态与版本（5s 超时）。

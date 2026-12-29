@@ -43,7 +43,7 @@ use super::run_subagent_delegation::{
 };
 use approval::run_approval_gate;
 use dispatch::{execute_tool_invocation, invoke_prepared_parallel};
-use outcome::{record_tool_exec_outcome, PostActionSettle};
+use outcome::{record_tool_exec_outcome, tool_error_chain_text, PostActionSettle};
 use types::ToolExecResult;
 
 use crate::dispatcher::{HookOutcome, PreToolCallContext};
@@ -911,7 +911,9 @@ pub(super) async fn run_agent_tool_pass(mut pass: ToolPassRequest<'_>) -> Result
                                 serde_json::json!({ "ok": ok, "result": text }),
                                 CAPTURE_MAX_BYTES,
                             ),
-                            Err(e) => serde_json::json!({ "error": e.to_string() }),
+                            Err(e) => serde_json::json!({
+                                "error": tool_error_chain_text(&e)
+                            }),
                         });
                         tool_span.end();
                         trace_bus.emit(tool_span);
@@ -1861,7 +1863,7 @@ async fn run_one_prepared(
             serde_json::json!({ "ok": ok, "result": text }),
             CAPTURE_MAX_BYTES,
         ),
-        Err(e) => serde_json::json!({ "error": e.to_string() }),
+        Err(e) => serde_json::json!({ "error": tool_error_chain_text(&e) }),
     });
     tool_span.end();
     state.trace_bus.emit(tool_span);

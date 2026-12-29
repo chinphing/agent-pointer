@@ -8,6 +8,15 @@ use super::super::util::{
 };
 use super::types::ToolPassContext;
 
+/// Failure text surfaced for a failed tool call (UI error, transcript tool result,
+/// post-tool hook, and the next model round's `ERROR: ...`).
+///
+/// Uses anyhow's alternate format so the **whole cause chain** (root cause included)
+/// is kept — plain `Display` only shows the outermost context layer.
+pub(super) fn tool_error_chain_text(err: &anyhow::Error) -> String {
+    format!("{err:#}")
+}
+
 /// What the tool pass still owes the UI after one tool call.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct PostActionSettle {
@@ -176,7 +185,7 @@ pub(super) async fn record_tool_exec_outcome(
             );
         }
         Err(e) => {
-            let err = e.to_string();
+            let err = tool_error_chain_text(&e);
             state
                 .hooks
                 .run_post_tool_call(&crate::dispatcher::PostToolCallContext {
@@ -252,4 +261,26 @@ pub(super) async fn record_tool_exec_outcome(
         }
     }
     settle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_error_chain_text;
+    use anyhow::Context;
+
+    #[test]
+    fn error_chain_text_keeps_outer_context_and_root_cause() {
+        let err = Err::<(), _>(anyhow::anyhow!("connection refused"))
+            .context("chat_once failed")
+            .unwrap_err();
+        let text = tool_error_chain_text(&err);
+        assert!(text.contains("chat_once failed"), "text={text}");
+        assert!(text.contains("connection refused"), "text={text}");
+    }
+
+    #[test]
+    fn error_chain_text_without_context_is_plain_message() {
+        let err = anyhow::anyhow!("boom");
+        assert_eq!(tool_error_chain_text(&err), "boom");
+    }
 }

@@ -7,7 +7,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::media::manifest::attachment_summaries_json;
+use crate::media::manifest::attachment_reference_json;
 use crate::models::{ChatMessage, ConversationSearchMatch};
 use crate::text_util::{match_centered_excerpt, match_centered_snippet};
 
@@ -19,6 +19,10 @@ use super::persist::{
 use super::search::{
     build_fts_query, promote_primary_match, push_search_match, sort_matches_assistant_first,
 };
+
+#[cfg(test)]
+#[path = "agent_recall_profile.rs"]
+mod profile;
 
 const DEFAULT_WINDOW: i64 = 5;
 const MAX_WINDOW: i64 = 20;
@@ -214,8 +218,60 @@ fn discover(
 ) -> Result<String> {
     let started = Instant::now();
     let fts_query = build_fts_query(query);
-    let conn = db.conn.lock();
+    let (windows, timing) = db.with_conn_timed(|conn| {
+        load_discover_windows(
+            conn,
+            &fts_query,
+            limit,
+            window,
+            role_filter,
+            tool_filter,
+            conversation_filter,
+            instance_filter,
+            current_conversation_id,
+            session_user_filter,
+        )
+    })?;
+    let count = windows.len();
+    let response = render_discovery(windows, query);
+    log::info!(
+        "session_search: discover query={query:?} groups={count} include_current_lead={} lock_wait_ms={} lock_held_ms={} elapsed_ms={}",
+        instance_filter.is_none(),
+        timing.wait.as_millis(),
+        timing.held.as_millis(),
+        started.elapsed().as_millis()
+    );
+    Ok(response)
+}
 
+fn render_discovery(windows: Vec<DiscoveredWindow>, query: &str) -> String {
+    let count = windows.len();
+    let results: Vec<_> = windows
+        .into_iter()
+        .map(|window| window.render(query))
+        .collect();
+    json!({
+        "success": true,
+        "mode": "discovery",
+        "query": query,
+        "results": results,
+        "count": count,
+    })
+    .to_string()
+}
+
+fn load_discover_windows(
+    conn: &Connection,
+    fts_query: &str,
+    limit: i64,
+    window: i64,
+    role_filter: Option<&[String]>,
+    tool_filter: Option<&[String]>,
+    conversation_filter: Option<&str>,
+    instance_filter: Option<&str>,
+    current_conversation_id: Option<&str>,
+    session_user_filter: &str,
+) -> Result<Vec<DiscoveredWindow>> {
     let mut hits: Vec<FtsHit> = Vec::new();
     {
         let sql = format!(
@@ -260,7 +316,6 @@ fn discover(
                     conversation_id: row.get(0)?,
                     message_id: row.get(1)?,
                     role: row.get(2)?,
-                    content: String::new(),
                     tool_name: row.get(3)?,
                     snippet: String::new(),
                     rank: row.get(4)?,
@@ -336,10 +391,14 @@ fn discover(
         groups.insert(hit.conversation_id, group);
     }
 
-    order.sort_by_key(|id| std::cmp::Reverse(meta_updated_at(&conn, id).unwrap_or(0)));
+    let mut order = order
+        .into_iter()
+        .map(|id| Ok((meta_updated_at(conn, &id)?, id)))
+        .collect::<Result<Vec<_>>>()?;
+    order.sort_by_key(|(updated_at, _)| std::cmp::Reverse(*updated_at));
 
     let mut results = Vec::new();
-    for conversation_id in order {
+    for (_, conversation_id) in order {
         let Some(mut group) = groups.remove(&conversation_id) else {
             continue;
         };
@@ -355,69 +414,37 @@ fn discover(
             group.matches.truncate(MATCHES_RETURN_MAX);
         }
         promote_primary_match(&mut group.matches, &group.primary.message_id);
-        hydrate_discover_snippets(
-            &conn,
+        let snippet_rows = load_discover_snippets(
+            conn,
             &conversation_id,
-            query,
-            &mut group.primary,
-            &mut group.matches,
+            &group.primary.message_id,
+            &group.matches,
         )?;
-        let meta = load_meta(&conn, &conversation_id)?;
+        let meta = load_meta(conn, &conversation_id)?;
         let Some(meta) = meta else {
             continue;
         };
-        let lead_only = instance_filter.is_none()
-            && current_conversation_id == Some(conversation_id.as_str());
+        let lead_only =
+            instance_filter.is_none() && current_conversation_id == Some(conversation_id.as_str());
         let window_view = load_window(
-            &conn,
+            conn,
             &conversation_id,
             &group.primary.message_id,
             window,
-            query,
             instance_filter,
             lead_only,
         )?;
-        let matches_json: Vec<Value> = group
-            .matches
-            .iter()
-            .map(|m| {
-                json!({
-                    "id": m.message_id,
-                    "role": m.role,
-                    "snippet": m.snippet,
-                })
-            })
-            .collect();
-
-        results.push(json!({
-            "conversation_id": conversation_id,
-            "agentInstanceId": group.primary.agent_instance_id,
-            "title": nullable_str(&meta.title),
-            "when": format_timestamp_ms(meta.updated_at_ms),
-            "snippet": group.primary.snippet,
-            "match_message_id": group.primary.message_id,
-            "match_count": group.match_count,
-            "matches": matches_json,
-            "messages_before": window_view.messages_before,
-            "messages_after": window_view.messages_after,
-            "messages": window_view.messages,
-        }));
+        results.push(DiscoveredWindow {
+            conversation_id,
+            primary: group.primary,
+            meta,
+            match_count: group.match_count,
+            matches: group.matches,
+            snippet_rows,
+            window: window_view,
+        });
     }
-
-    log::info!(
-        "session_search: discover query={query:?} groups={} include_current_lead={} elapsed_ms={}",
-        results.len(),
-        instance_filter.is_none(),
-        started.elapsed().as_millis()
-    );
-    Ok(json!({
-        "success": true,
-        "mode": "discovery",
-        "query": query,
-        "results": results,
-        "count": results.len(),
-    })
-    .to_string())
+    Ok(results)
 }
 
 fn read_window(
@@ -430,54 +457,32 @@ fn read_window(
     current_conversation_id: Option<&str>,
     session_user_filter: &str,
 ) -> Result<String> {
-    let conn = db.conn.lock();
-    let resolved = match resolve_read_conversation(
-        &conn,
-        conversation_id,
-        instance_id,
-        current_conversation_id,
-        session_user_filter,
-    )? {
-        Ok(id) => id,
+    let started = Instant::now();
+    let (loaded, timing) = db.with_conn_timed(|conn| {
+        load_read_window(
+            conn,
+            conversation_id,
+            instance_id,
+            around_message_id,
+            offset_arg,
+            limit,
+            current_conversation_id,
+            session_user_filter,
+        )
+    })?;
+    let ReadWindow {
+        conversation_id: resolved,
+        message_count,
+        offset,
+        returned,
+        truncated,
+        rows,
+    } = match loaded {
+        Ok(window) => window,
         Err(msg) => return Ok(error_json(&msg)),
     };
-
-    if load_meta_for_session_user(&conn, &resolved, Some(session_user_filter))?.is_none() {
-        return Ok(error_json(&format!(
-            "conversation_id not found: {resolved}"
-        )));
-    }
-
-    let ids = load_filtered_message_ids(&conn, &resolved, instance_id, false)?;
-    let message_count = ids.len() as i64;
-    let offset = if let Some(anchor) = around_message_id {
-        match ids.iter().position(|id| id == anchor) {
-            Some(idx) => (idx as i64) + 1,
-            None => {
-                return Ok(error_json(&format!(
-                    "around_message_id not found for locator: {anchor}"
-                )));
-            }
-        }
-    } else {
-        parse_read_offset(offset_arg)?
-    };
-    let start = (offset - 1).max(0) as usize;
-    let end = (start + limit as usize).min(ids.len());
-    let slice = if start >= ids.len() {
-        Vec::new()
-    } else {
-        ids[start..end].to_vec()
-    };
-    let returned = slice.len() as i64;
-    let truncated = (start as i64) + returned < message_count;
-    let messages = load_messages_by_ids(&conn, &resolved, &slice, "", None)?;
-
-    log::info!(
-        "session_read: conversation_id={resolved} agentInstanceId={:?} offset={offset} returned={returned} message_count={message_count}",
-        instance_id
-    );
-    Ok(json!({
+    let messages = render_messages(rows, "", None);
+    let response = json!({
         "success": true,
         "mode": "read",
         "conversation_id": resolved,
@@ -488,7 +493,82 @@ fn read_window(
         "truncated": truncated,
         "messages": messages,
     })
-    .to_string())
+    .to_string();
+    log::info!(
+        "session_read: conversation_id={resolved} agentInstanceId={instance_id:?} offset={offset} returned={returned} message_count={message_count} lock_wait_ms={} lock_held_ms={} elapsed_ms={}",
+        timing.wait.as_millis(),
+        timing.held.as_millis(),
+        started.elapsed().as_millis()
+    );
+    Ok(response)
+}
+
+struct ReadWindow {
+    conversation_id: String,
+    message_count: i64,
+    offset: i64,
+    returned: i64,
+    truncated: bool,
+    rows: Vec<RecallRow>,
+}
+
+fn load_read_window(
+    conn: &Connection,
+    conversation_id: Option<&str>,
+    instance_id: Option<&str>,
+    around_message_id: Option<&str>,
+    offset_arg: Option<&Value>,
+    limit: i64,
+    current_conversation_id: Option<&str>,
+    session_user_filter: &str,
+) -> Result<std::result::Result<ReadWindow, String>> {
+    let resolved = match resolve_read_conversation(
+        conn,
+        conversation_id,
+        instance_id,
+        current_conversation_id,
+        session_user_filter,
+    )? {
+        Ok(id) => id,
+        Err(msg) => return Ok(Err(msg)),
+    };
+
+    if load_meta_for_session_user(conn, &resolved, Some(session_user_filter))?.is_none() {
+        return Ok(Err(format!("conversation_id not found: {resolved}")));
+    }
+
+    let ids = load_filtered_message_ids(conn, &resolved, instance_id, false)?;
+    let message_count = ids.len() as i64;
+    let offset = if let Some(anchor) = around_message_id {
+        match ids.iter().position(|id| id == anchor) {
+            Some(idx) => (idx as i64) + 1,
+            None => {
+                return Ok(Err(format!(
+                    "around_message_id not found for locator: {anchor}"
+                )));
+            }
+        }
+    } else {
+        parse_read_offset(offset_arg)?
+    };
+    let start = (offset - 1).max(0) as usize;
+    let end = (start + limit as usize).min(ids.len());
+    let slice = if start >= ids.len() {
+        &[]
+    } else {
+        &ids[start..end]
+    };
+    let returned = slice.len() as i64;
+    let truncated = (start as i64) + returned < message_count;
+    let rows = load_messages_by_ids(conn, &resolved, slice)?;
+    Ok(Ok(ReadWindow {
+        conversation_id: resolved,
+        message_count,
+        offset,
+        returned,
+        truncated,
+        rows,
+    }))
 }
 
 fn resolve_read_conversation(
@@ -568,50 +648,69 @@ fn load_filtered_message_ids(
     Ok(rows)
 }
 
+struct RecallRow {
+    id: String,
+    role: String,
+    content: String,
+    created_at_ms: i64,
+    payload: String,
+    tool_name: Option<String>,
+}
+
 fn load_messages_by_ids(
     conn: &Connection,
     conversation_id: &str,
     ids: &[String],
-    query: &str,
-    anchor_message_id: Option<&str>,
-) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
+) -> Result<Vec<RecallRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT role, content, created_at_ms, payload, tool_name
+         FROM messages
+         WHERE conversation_id = ?1 AND message_id = ?2",
+    )?;
+    let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        let row: Option<(String, String, i64, String, Option<String>)> = conn
-            .query_row(
-                "SELECT role, content, created_at_ms, payload, tool_name
-                 FROM messages
-                 WHERE conversation_id = ?1 AND message_id = ?2",
-                params![conversation_id, id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((role, content, ts, payload, tool_name)) = row else {
-            continue;
-        };
-        let is_anchor = anchor_message_id == Some(id.as_str());
-        if let Some(entry) = session_search_message_json(
-            id.clone(),
-            role,
-            content,
-            ts,
-            &payload,
-            tool_name.as_deref(),
-            is_anchor,
-            query,
-        ) {
-            out.push(entry);
+        if let Some(row) = stmt
+            .query_row(params![conversation_id, id], |row| {
+                Ok(RecallRow {
+                    id: id.clone(),
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                    created_at_ms: row.get(2)?,
+                    payload: row.get(3)?,
+                    tool_name: row.get(4)?,
+                })
+            })
+            .optional()?
+        {
+            out.push(row);
         }
     }
     Ok(out)
+}
+
+fn render_messages(
+    rows: Vec<RecallRow>,
+    query: &str,
+    anchor_message_id: Option<&str>,
+) -> Vec<Value> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let is_anchor = anchor_message_id == Some(row.id.as_str());
+            session_search_message_json(
+                row.id,
+                row.role,
+                row.content,
+                row.created_at_ms,
+                &row.payload,
+                row.tool_name.as_deref(),
+                is_anchor,
+                query,
+            )
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -619,7 +718,6 @@ struct FtsHit {
     conversation_id: String,
     message_id: String,
     role: String,
-    content: String,
     #[allow(dead_code)]
     tool_name: Option<String>,
     snippet: String,
@@ -629,7 +727,7 @@ struct FtsHit {
 }
 
 struct WindowView {
-    messages: Vec<Value>,
+    messages: Vec<RecallRow>,
     messages_before: i64,
     messages_after: i64,
 }
@@ -643,40 +741,89 @@ fn load_meta(conn: &Connection, conversation_id: &str) -> Result<Option<MetaRow>
     load_meta_for_session_user(conn, conversation_id, None)
 }
 
-fn hydrate_discover_snippets(
+struct SnippetRow {
+    id: String,
+    role: String,
+    content: String,
+    tool_name: Option<String>,
+}
+
+struct DiscoveredWindow {
+    conversation_id: String,
+    primary: FtsHit,
+    meta: MetaRow,
+    match_count: u32,
+    matches: Vec<ConversationSearchMatch>,
+    snippet_rows: Vec<SnippetRow>,
+    window: WindowView,
+}
+
+impl DiscoveredWindow {
+    fn render(mut self, query: &str) -> Value {
+        for row in self.snippet_rows {
+            if is_omitted_session_search_row(&row.role, &row.content, row.tool_name.as_deref()) {
+                log::info!(
+                    "session_search: skip_prior_tool_hit conversation_id={} message_id={}",
+                    self.conversation_id,
+                    row.id
+                );
+                continue;
+            }
+            let snippet =
+                match_centered_snippet(&row.content, query, TOOL_SNIPPET_RADIUS, "<b>", "</b>");
+            if row.id == self.primary.message_id {
+                self.primary.snippet = snippet.clone();
+            }
+            if let Some(hit) = self.matches.iter_mut().find(|hit| hit.message_id == row.id) {
+                hit.snippet = snippet;
+            }
+        }
+        let matches: Vec<_> = self
+            .matches
+            .into_iter()
+            .map(|m| json!({"id": m.message_id, "role": m.role, "snippet": m.snippet}))
+            .collect();
+        let messages = render_messages(self.window.messages, query, Some(&self.primary.message_id));
+        json!({
+            "conversation_id": self.conversation_id,
+            "agentInstanceId": self.primary.agent_instance_id,
+            "title": nullable_str(&self.meta.title),
+            "when": format_timestamp_ms(self.meta.updated_at_ms),
+            "snippet": self.primary.snippet,
+            "match_message_id": self.primary.message_id,
+            "match_count": self.match_count,
+            "matches": matches,
+            "messages_before": self.window.messages_before,
+            "messages_after": self.window.messages_after,
+            "messages": messages,
+        })
+    }
+}
+
+fn load_discover_snippets(
     conn: &Connection,
     conversation_id: &str,
-    query: &str,
-    primary: &mut FtsHit,
-    matches: &mut [ConversationSearchMatch],
-) -> Result<()> {
-    let mut ids = vec![primary.message_id.clone()];
+    primary_id: &str,
+    matches: &[ConversationSearchMatch],
+) -> Result<Vec<SnippetRow>> {
+    let mut ids = vec![primary_id];
     for m in matches.iter() {
-        if m.message_id != primary.message_id {
-            ids.push(m.message_id.clone());
+        if m.message_id != primary_id {
+            ids.push(&m.message_id);
         }
     }
+    let mut rows = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some((role, content, tool_name)) = load_message_body(conn, conversation_id, &id)?
-        else {
-            continue;
-        };
-        if is_omitted_session_search_row(&role, &content, tool_name.as_deref()) {
-            log::info!(
-                "session_search: skip_prior_tool_hit conversation_id={conversation_id} message_id={id}"
-            );
-            continue;
-        }
-        let snippet = match_centered_snippet(&content, query, TOOL_SNIPPET_RADIUS, "<b>", "</b>");
-        if id == primary.message_id {
-            primary.content = content;
-            primary.snippet = snippet.clone();
-        }
-        if let Some(m) = matches.iter_mut().find(|m| m.message_id == id) {
-            m.snippet = snippet;
+        if let Some((role, content, tool_name)) = load_message_body(conn, conversation_id, id)? {
+            rows.push(SnippetRow {
+                id: id.to_owned(),
+                role,
+                content,
+                tool_name,
+            });
         }
     }
-    Ok(())
+    Ok(rows)
 }
 
 fn load_message_body(
@@ -762,7 +909,6 @@ fn load_window(
     conversation_id: &str,
     anchor_message_id: &str,
     window: i64,
-    query: &str,
     instance_id: Option<&str>,
     lead_only: bool,
 ) -> Result<WindowView> {
@@ -777,14 +923,7 @@ fn load_window(
     let last = ids.len().saturating_sub(1) as i64;
     let start = (anchor_idx as i64 - window).max(0) as usize;
     let end = (anchor_idx as i64 + window).min(last).max(0) as usize;
-    let slice = ids[start..=end].to_vec();
-    let messages = load_messages_by_ids(
-        conn,
-        conversation_id,
-        &slice,
-        query,
-        Some(anchor_message_id),
-    )?;
+    let messages = load_messages_by_ids(conn, conversation_id, &ids[start..=end])?;
     Ok(WindowView {
         messages,
         messages_before: (anchor_idx - start) as i64,
@@ -872,7 +1011,7 @@ fn session_search_message_json(
         "timestamp": format_timestamp_ms(created_at_ms),
     });
     if let Some(atts) = attachments {
-        entry["attachments"] = json!(attachment_summaries_json(&atts));
+        entry["attachments"] = Value::Array(atts.iter().map(attachment_reference_json).collect());
     }
     if let Some(instance_id) = agent_instance_id {
         entry["agentInstanceId"] = json!(instance_id);

@@ -30,10 +30,19 @@ pub fn search_conversations_for_ui(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let started = Instant::now();
     let limit = limit.clamp(1, UI_SEARCH_MAX_LIMIT);
     let filter_uid = scope.filter_uid();
-    let conn = db.conn.lock();
+    let started = Instant::now();
+    db.with_conn(|conn| search_conversations_in_conn(conn, query, limit, filter_uid, started))
+}
+
+fn search_conversations_in_conn(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    filter_uid: Option<&str>,
+    started: Instant,
+) -> Result<Vec<ConversationSearchHit>> {
     let mut hits: std::collections::HashMap<String, ConversationSearchHit> =
         std::collections::HashMap::new();
 
@@ -41,7 +50,7 @@ pub fn search_conversations_for_ui(
     let mut fts_conv_count = 0usize;
     let rank_started = Instant::now();
     if !fts_query.is_empty() {
-        match collect_fts_hits(&conn, &fts_query, filter_uid) {
+        match collect_fts_hits(conn, &fts_query, filter_uid) {
             Ok(fts_hits) => {
                 fts_conv_count = fts_hits.len();
                 for hit in fts_hits {
@@ -99,15 +108,15 @@ pub fn search_conversations_for_ui(
     out.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
     out.truncate(limit as usize);
     if !fts_query.is_empty() {
-        fill_ui_primary_message_ids(&conn, &mut out, &fts_query)?;
-        reconcile_ui_match_counts(&conn, &mut out, query, &fts_query)?;
+        fill_ui_primary_message_ids(conn, &mut out, &fts_query)?;
+        reconcile_ui_match_counts(conn, &mut out, query, &fts_query)?;
     }
     let matches_started = Instant::now();
     if !fts_query.is_empty() {
         for hit in &mut out {
             if hit.matches.is_empty() && !hit.message_id.is_empty() {
                 if let Some((role, content, _)) = load_message_body_prefix(
-                    &conn,
+                    conn,
                     &hit.id,
                     &hit.message_id,
                     UI_MATCH_CONTENT_PREFIX,
@@ -407,16 +416,17 @@ pub fn list_conversation_search_matches(
     if fts_query.is_empty() {
         return Ok(Vec::new());
     }
-    let conn = db.conn.lock();
-    if !conversation_in_scope(&conn, conversation_id, scope.filter_uid())? {
-        return Err(anyhow::anyhow!("conversation not found"));
-    }
-    let mut by_conv =
-        collect_ui_matches_via_fts(&conn, &[conversation_id.to_string()], query, &fts_query)?;
-    Ok(by_conv
-        .remove(conversation_id)
-        .map(|(matches, _)| matches)
-        .unwrap_or_default())
+    db.with_conn(|conn| {
+        if !conversation_in_scope(conn, conversation_id, scope.filter_uid())? {
+            return Err(anyhow::anyhow!("conversation not found"));
+        }
+        let mut by_conv =
+            collect_ui_matches_via_fts(conn, &[conversation_id.to_string()], query, &fts_query)?;
+        Ok(by_conv
+            .remove(conversation_id)
+            .map(|(matches, _)| matches)
+            .unwrap_or_default())
+    })
 }
 
 fn conversation_in_scope(

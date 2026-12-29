@@ -60,11 +60,28 @@ Conventions:
 - `session_search` discovery first groups out conversations, then goes back to the table by hit id to fetch the body for the snippet / ±`window` window. With `agentInstanceId` the window contains only that thread, like `session_read` (the `messages.agent_instance_id` column). No bookend.
 - `session_read` fetches a message window by `offset` or `around_message_id` (default 40, max 80).
 
-Observability: `ui search: … rank_ms= matches_ms= elapsed_ms=`, `session_search: discover … elapsed_ms=`, `session_read: …`.
+## Connection scope and attachment references
+
+- `DbHandle` does not expose the connection lock. Use `with_conn` / `with_conn_timed` for scoped access and `execute_write` for multi-statement write transactions. Pass the existing `&Connection` to SQL helpers. Do not call another store entry point, media path resolution, or external callbacks while using that connection.
+- Reentering the same connection on the same thread logs an error and fails before waiting. This is not SQLite `BUSY` / `LOCKED` and must not be retried as write contention.
+- `session_search` and `session_read` release the connection before decoding payloads, clipping text, and serializing the response. Attachment summaries include stored metadata and any existing `ref`, not a computed `localPath`. `media_understand` resolves old attachment references under the current permissions and execution environment when opened.
+
+The sidebar still logs `ui search: … rank_ms= matches_ms= elapsed_ms=`. The agent tools log `lock_wait_ms`, `lock_held_ms` (including SQL), and `elapsed_ms` (including response serialization).
 
 Timing against a local database (read-only, no schema change):
 
 `POINTER_PROFILE_DB="$HOME/Library/Application Support/PointerAppDev/conversations.db" cargo test -p pointer-core profile_ui_search_real_db -- --ignored --nocapture`
+
+To compare agent search and concurrent metadata saves, run on a disposable DB
+copy only (the benchmark writes to it). Both arms use the same SQL and response
+code; only the placement of response rendering changes.
+
+```bash
+POINTER_RECALL_PROFILE_DB_COPY=/path/to/copy/conversations.db \
+POINTER_RECALL_PROFILE_CONV='conversation-id' \
+POINTER_RECALL_PROFILE_QUERY='matching query' \
+cargo test -p pointer-core profile_recall_lock_scope_on_db_copy -- --ignored --nocapture
+```
 
 ## Observability
 

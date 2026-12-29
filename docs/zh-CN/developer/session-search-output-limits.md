@@ -60,11 +60,27 @@ Discovery / 窗口 / read：跳过这两类工具名，并排除已打桩的
 - `session_search` discovery 先分组出会话，再按命中 id 回表取正文做 snippet / ±`window` 窗口。带 `agentInstanceId` 时窗口与 `session_read` 一样只含该线程（`messages.agent_instance_id` 列）。无 bookend。
 - `session_read` 按 `offset` 或 `around_message_id` 取消息窗口（默认 40、顶 80）。
 
-观测：`ui search: … rank_ms= matches_ms= elapsed_ms=`、`session_search: discover … elapsed_ms=`、`session_read: …`。
+## 会话库连接与附件引用
+
+- `DbHandle` 不暴露连接锁。用 `with_conn` / `with_conn_timed` 做连接内操作，多语句写事务用 `execute_write`。已在操作内时，把 `&Connection` 传给 SQL 辅助函数；不要拿着连接调用会重新进库的存储入口、附件路径解析或外部回调。
+- 同一线程重复申请同一个连接会立即报错并记日志，不属于 SQLite `BUSY` / `LOCKED`，不能按写入冲突重试。
+- `session_search` / `session_read` 取回所需的消息窗口后释放连接，再反序列化 payload、截断和组装回包。附件摘要只返回存储元数据与已有的 `ref`，不计算 `localPath`；打开旧附件时由 `media_understand` 按当前权限和环境解析引用。
+
+观测：侧栏仍用 `ui search: … rank_ms= matches_ms= elapsed_ms=`。两个智能体工具分别记录 `lock_wait_ms`、`lock_held_ms`（含 SQL）和 `elapsed_ms`（含回包序列化）。
 
 对本机库计时（只读，不改 schema）：
 
 `POINTER_PROFILE_DB="$HOME/Library/Application Support/PointerAppDev/conversations.db" cargo test -p pointer-core profile_ui_search_real_db -- --ignored --nocapture`
+
+智能体搜索与并发元数据保存的对比：仅在可丢弃的库副本上跑（会写入副本）。
+两组执行同一份 SQL 和回包，只改变回包是在持锁时还是释放锁后生成。
+
+```bash
+POINTER_RECALL_PROFILE_DB_COPY=/path/to/copy/conversations.db \
+POINTER_RECALL_PROFILE_CONV='conversation-id' \
+POINTER_RECALL_PROFILE_QUERY='matching query' \
+cargo test -p pointer-core profile_recall_lock_scope_on_db_copy -- --ignored --nocapture
+```
 
 ## 观测
 

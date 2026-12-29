@@ -193,7 +193,7 @@ async fn understand_with_retries(
         );
         let user = prompt.user_message(note);
         // Pin completion future so it is not embedded in this retry loop frame.
-        let out = Box::pin(provider.chat_once(
+        let out = match Box::pin(provider.chat_once(
             &[user],
             &system,
             vec![],
@@ -202,7 +202,20 @@ async fn understand_with_retries(
             Some(prompt.call_name),
         ))
         .await
-        .with_context(|| format!("{} chat_once", prompt.kind))?;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                // Build/transport failure: no retry (see the fn doc), but it must be
+                // visible in the log — the caller only shows a short tool error.
+                log::error!(
+                    "media understand {} chat_once failed attempt={attempt} max_tokens={max_tokens} call_name={} images={} err={err:#}",
+                    prompt.kind,
+                    prompt.call_name,
+                    prompt.images.len()
+                );
+                return Err(err).with_context(|| format!("{} chat_once", prompt.kind));
+            }
+        };
         // Every attempt spends tokens, including the ones we end up retrying.
         record_media_understand_usage(token_ctx, prompt.token_kind, &out);
         match require_understand_text(prompt.kind, &out, max_tokens) {

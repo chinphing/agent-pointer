@@ -50,6 +50,8 @@ pub enum ThinkingStrategyId {
     Auto,
     /// Qwen / DashScope: `enable_thinking` + `thinking_budget`.
     Budget,
+    /// Qwen 3.8+: `enable_thinking` + `reasoning_effort` (no `thinking_budget`).
+    QwenEffort,
     /// DeepSeek V4+: `reasoning_effort` = `low` | `high` | `max` only.
     Effort,
     /// OpenRouter: root `reasoning: { enabled, effort }`.
@@ -69,6 +71,7 @@ impl ThinkingStrategyId {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "budget" | "qwen" => Some(Self::Budget),
+            "qwen_effort" | "qwen4" => Some(Self::QwenEffort),
             "effort" | "deepseek" => Some(Self::Effort),
             "openrouter" | "or" => Some(Self::OpenRouter),
             "kimi" | "moonshot" => Some(Self::Kimi),
@@ -85,6 +88,7 @@ impl ThinkingStrategyId {
         match self {
             Self::Auto => "auto",
             Self::Budget => "budget",
+            Self::QwenEffort => "qwen_effort",
             Self::Effort => "effort",
             Self::OpenRouter => "openrouter",
             Self::Kimi => "kimi",
@@ -125,16 +129,41 @@ pub fn provider_looks_zhipu(provider: &ProviderConfig) -> bool {
     url.contains("bigmodel.cn") || url.contains("open.bigmodel.cn") || url.contains("api.z.ai")
 }
 
+/// Qwen 3.8 and later accept `reasoning_effort` and must not be sent
+/// `thinking_budget` at the same time. Detect the numeric family from IDs like
+/// `qwen3.8-flash`, `qwen4-max`, `qwen4-35b-a3b`.
+fn qwen_model_uses_reasoning_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let Some(rest) = name.strip_prefix("qwen") else {
+        return false;
+    };
+    let version: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    major > 3 || (major == 3 && minor >= 8)
+}
+
 /// Resolve concrete strategy (never returns [`ThinkingStrategyId::Auto`]).
 pub fn resolve_thinking_strategy_id(
     provider: &ProviderConfig,
     model_over: Option<&ModelRuntimeOverrides>,
+    model: &str,
 ) -> ThinkingStrategyId {
     let explicit = model_over
         .and_then(|o| o.thinking_protocol.as_deref())
         .or(provider.thinking_protocol.as_deref())
         .and_then(ThinkingStrategyId::parse);
-    match explicit {
+    let id = match explicit {
         Some(ThinkingStrategyId::Auto) | None => {
             if provider_uses_dashscope_compatible_api(provider) {
                 ThinkingStrategyId::Budget
@@ -153,7 +182,13 @@ pub fn resolve_thinking_strategy_id(
             }
         }
         Some(other) => other,
+    };
+    // DashScope qwen3.8+ no longer maps product intensity through
+    // `thinking_budget` (4096 is `low` there); use `reasoning_effort`.
+    if matches!(id, ThinkingStrategyId::Budget) && qwen_model_uses_reasoning_effort(model) {
+        return ThinkingStrategyId::QwenEffort;
     }
+    id
 }
 
 pub(crate) fn budget_for_intensity(intensity: ThinkingIntensity) -> u32 {
@@ -166,7 +201,8 @@ pub(crate) fn budget_for_intensity(intensity: ThinkingIntensity) -> u32 {
     }
 }
 
-pub fn intensity_from_budget(budget: u32) -> ThinkingIntensity {    if budget == 0 {
+pub fn intensity_from_budget(budget: u32) -> ThinkingIntensity {
+    if budget == 0 {
         ThinkingIntensity::Off
     } else if budget < 1536 {
         ThinkingIntensity::Low
@@ -184,6 +220,31 @@ fn effort_for_intensity(intensity: ThinkingIntensity) -> Option<String> {
     match intensity {
         ThinkingIntensity::High => Some("high".into()),
         ThinkingIntensity::Max => Some("max".into()),
+        _ => None,
+    }
+}
+
+/// Qwen 3.8+ `reasoning_effort` accepts low/medium/high/xhigh (plus `none`
+/// to disable thinking). Qwen4 maps medium→high and max→xhigh server-side;
+/// Qwen3.8 maps high/max→xhigh. Sending the product rung directly is valid
+/// for both families and avoids `thinking_budget`'s low/high boundary.
+fn qwen_effort_for_intensity(intensity: ThinkingIntensity) -> Option<&'static str> {
+    match intensity {
+        ThinkingIntensity::Off => None,
+        ThinkingIntensity::Low => Some("low"),
+        ThinkingIntensity::Medium => Some("medium"),
+        ThinkingIntensity::High => Some("high"),
+        ThinkingIntensity::Max => Some("xhigh"),
+    }
+}
+
+fn qwen_reasoning_effort_wire(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => Some("low"),
+        "medium" | "med" | "standard" => Some("medium"),
+        "high" => Some("high"),
+        "max" | "xhigh" | "highest" => Some("xhigh"),
+        "none" | "off" | "disabled" => Some("none"),
         _ => None,
     }
 }
@@ -372,6 +433,7 @@ trait ThinkingStrategy {
 }
 
 struct BudgetStrategy;
+struct QwenEffortStrategy;
 struct EffortStrategy;
 struct OpenRouterStrategy;
 struct KimiStrategy;
@@ -431,6 +493,62 @@ impl ThinkingStrategy for BudgetStrategy {
         m.insert("enable_thinking".into(), Value::Bool(false));
         m.remove("thinking_budget");
         clear_effort_keys(m);
+    }
+}
+
+impl ThinkingStrategy for QwenEffortStrategy {
+    fn apply(
+        &self,
+        intensity: Option<ThinkingIntensity>,
+        settings: &ModelSettings,
+        provider: &ProviderConfig,
+        _model: &str,
+        model_over: Option<&ModelRuntimeOverrides>,
+        m: &mut Map<String, Value>,
+    ) {
+        clear_budget_keys(m);
+        clear_effort_keys(m);
+        let (enable, effort) = match intensity {
+            Some(ThinkingIntensity::Off) => (false, None),
+            Some(level) => (true, qwen_effort_for_intensity(level)),
+            None => {
+                if settings.round_thinking_locked {
+                    return;
+                }
+                let enable = settings
+                    .round_enable_thinking
+                    .or_else(|| model_over.and_then(|o| o.enable_thinking))
+                    .or(provider.enable_thinking);
+                let Some(enable) = enable else {
+                    return;
+                };
+                if !enable {
+                    (false, None)
+                } else {
+                    let effort = settings
+                        .round_reasoning_effort
+                        .as_deref()
+                        .or_else(|| model_over.and_then(|o| o.reasoning_effort.as_deref()))
+                        .or(provider.reasoning_effort.as_deref())
+                        .and_then(qwen_reasoning_effort_wire);
+                    (true, effort)
+                }
+            }
+        };
+        m.insert("enable_thinking".into(), Value::Bool(enable));
+        if let Some(effort) = effort {
+            if enable {
+                m.insert("reasoning_effort".into(), Value::String(effort.into()));
+            } else {
+                m.remove("reasoning_effort");
+            }
+        }
+    }
+
+    fn apply_disabled(&self, m: &mut Map<String, Value>) {
+        clear_budget_keys(m);
+        clear_effort_keys(m);
+        m.insert("enable_thinking".into(), Value::Bool(false));
     }
 }
 
@@ -695,6 +813,7 @@ impl ThinkingStrategy for CustomStrategy {
 fn strategy_for(id: ThinkingStrategyId) -> &'static dyn ThinkingStrategy {
     match id {
         ThinkingStrategyId::Budget => &BudgetStrategy,
+        ThinkingStrategyId::QwenEffort => &QwenEffortStrategy,
         ThinkingStrategyId::Effort => &EffortStrategy,
         ThinkingStrategyId::OpenRouter => &OpenRouterStrategy,
         ThinkingStrategyId::Kimi => &KimiStrategy,
@@ -712,7 +831,7 @@ pub fn apply_thinking_strategy(
     model_over: Option<&ModelRuntimeOverrides>,
     m: &mut Map<String, Value>,
 ) {
-    let id = resolve_thinking_strategy_id(provider, model_over);
+    let id = resolve_thinking_strategy_id(provider, model_over, model);
     if matches!(id, ThinkingStrategyId::Off | ThinkingStrategyId::Custom) {
         strategy_for(id).apply(None, settings, provider, model, model_over, m);
         return;
@@ -727,11 +846,12 @@ pub fn apply_thinking_disabled_strategy(settings: &ModelSettings, extra: &mut Op
         return;
     };
     let model_over = provider.model_configs.get(model);
-    let id = resolve_thinking_strategy_id(provider, model_over);
+    let id = resolve_thinking_strategy_id(provider, model_over, model);
     if !matches!(extra, Some(Value::Object(_))) {
         if matches!(
             id,
             ThinkingStrategyId::Budget
+                | ThinkingStrategyId::QwenEffort
                 | ThinkingStrategyId::Effort
                 | ThinkingStrategyId::OpenRouter
                 | ThinkingStrategyId::Kimi
@@ -813,7 +933,9 @@ mod tests {
             Some(&serde_json::json!({"type": "disabled"}))
         );
         assert!(m.get("reasoning_effort").is_none());
-        assert!(!thinking_enabled_in_extra_body(Some(&Value::Object(m.clone()))));
+        assert!(!thinking_enabled_in_extra_body(Some(&Value::Object(
+            m.clone()
+        ))));
     }
 
     /// The same switch must land when a round / phase locks thinking off
@@ -831,7 +953,10 @@ mod tests {
         );
         crate::models::apply_thinking_disabled_to_extra_body(&s, &mut extra);
         let o = extra.as_ref().and_then(|v| v.as_object()).expect("obj");
-        assert_eq!(o.get("thinking"), Some(&serde_json::json!({"type": "disabled"})));
+        assert_eq!(
+            o.get("thinking"),
+            Some(&serde_json::json!({"type": "disabled"}))
+        );
         assert!(o.get("reasoning_effort").is_none());
         assert!(!thinking_enabled_in_extra_body(extra.as_ref()));
     }
@@ -877,7 +1002,7 @@ mod tests {
         });
         let p = s.providers.last().unwrap();
         assert_eq!(
-            resolve_thinking_strategy_id(p, None),
+            resolve_thinking_strategy_id(p, None, "my-model"),
             ThinkingStrategyId::OpenaiEffort
         );
         let mut m = Map::new();
@@ -916,9 +1041,105 @@ mod tests {
         let s = sample_settings();
         let p = &s.providers[0];
         assert_eq!(
-            resolve_thinking_strategy_id(p, None),
+            resolve_thinking_strategy_id(p, None, "qwen-plus"),
             ThinkingStrategyId::Budget
         );
+    }
+
+    #[test]
+    fn qwen38_and_later_use_reasoning_effort_not_budget() {
+        for model in [
+            "qwen3.8-flash",
+            "qwen3.8-max",
+            "qwen3.8-27b",
+            "qwen4-max",
+            "qwen4-35b-a3b",
+            "qwen3.10-plus",
+        ] {
+            let mut s = sample_settings();
+            s.providers[0].thinking_intensity = Some("high".into());
+            let p = &s.providers[0];
+            assert_eq!(
+                resolve_thinking_strategy_id(p, None, model),
+                ThinkingStrategyId::QwenEffort,
+                "{model}"
+            );
+            let mut m = Map::new();
+            apply_thinking_strategy(&s, p, model, None, &mut m);
+            assert_eq!(
+                m.get("reasoning_effort").and_then(|v| v.as_str()),
+                Some("high"),
+                "{model}"
+            );
+            assert!(m.get("thinking_budget").is_none(), "{model}");
+            assert_eq!(
+                m.get("enable_thinking"),
+                Some(&Value::Bool(true)),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_tier_round_emits_reasoning_effort_not_budget() {
+        let mut s = sample_settings();
+        apply_tier_thinking_to_round(
+            &mut s,
+            &ComputerTierLlmConfig {
+                provider_id: "qwen".into(),
+                model: "qwen4-35b-a3b".into(),
+                model_id: None,
+                enable_thinking: true,
+                thinking_budget: Some(4096),
+                reasoning_effort: Some("high".into()),
+                thinking_intensity: Some("high".into()),
+            },
+        );
+        let p = &s.providers[0];
+        let mut m = Map::new();
+        apply_thinking_strategy(&s, p, "qwen4-35b-a3b", None, &mut m);
+        assert_eq!(
+            m.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some("high")
+        );
+        assert!(m.get("thinking_budget").is_none());
+        assert_eq!(m.get("enable_thinking"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn qwen37_still_uses_thinking_budget() {
+        let mut s = sample_settings();
+        s.providers[0].thinking_intensity = Some("high".into());
+        let p = &s.providers[0];
+        assert_eq!(
+            resolve_thinking_strategy_id(p, None, "qwen3.7-flash"),
+            ThinkingStrategyId::Budget
+        );
+        let mut m = Map::new();
+        apply_thinking_strategy(&s, p, "qwen3.7-flash", None, &mut m);
+        assert_eq!(m.get("thinking_budget"), Some(&Value::Number(4096.into())));
+        assert!(m.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn qwen_effort_max_maps_to_xhigh_and_off_omits_effort() {
+        let mut s = sample_settings();
+        s.providers[0].thinking_intensity = Some("max".into());
+        let p = &s.providers[0];
+        let mut m = Map::new();
+        apply_thinking_strategy(&s, p, "qwen4-35b-a3b", None, &mut m);
+        assert_eq!(
+            m.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some("xhigh")
+        );
+
+        s.providers[0].thinking_intensity = Some("off".into());
+        let p = &s.providers[0];
+        let mut m = Map::new();
+        apply_thinking_strategy(&s, p, "qwen3.8-flash", None, &mut m);
+        assert_eq!(m.get("enable_thinking"), Some(&Value::Bool(false)));
+        assert!(m.get("reasoning_effort").is_none());
+        assert!(m.get("thinking_budget").is_none());
     }
 
     #[test]
@@ -929,7 +1150,7 @@ mod tests {
             &ComputerTierLlmConfig {
                 provider_id: "qwen".into(),
                 model: "qwen-plus".into(),
-            model_id: None,
+                model_id: None,
                 enable_thinking: true,
                 thinking_budget: Some(4096),
                 reasoning_effort: None,

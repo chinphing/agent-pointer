@@ -150,6 +150,16 @@ async fn understand_image_file(
     cancel: &CancellationToken,
 ) -> Result<String> {
     let (prepared, mime) = maybe_downscale_image_jpeg(bytes, file_name)?;
+    if bytes.len() > crate::media::apply::INLINE_IMAGE_MAX_BYTES
+        || prepared.len() > crate::media::apply::INLINE_IMAGE_MAX_BYTES
+    {
+        log::warn!(
+            "media_understand image {file_name} large payload raw_bytes={} prepared_bytes={} inline_limit={}",
+            bytes.len(),
+            prepared.len(),
+            crate::media::apply::INLINE_IMAGE_MAX_BYTES
+        );
+    }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&prepared);
     let image_model = resolve_media_understanding_model(settings, "image");
     describe_image_with_model(

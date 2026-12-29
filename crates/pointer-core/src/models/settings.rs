@@ -6387,6 +6387,36 @@ mod effective_extra_body_tests {
     }
 
     #[test]
+    fn qwen38_and_later_emit_reasoning_effort_on_wire() {
+        for model in ["qwen3.8-flash", "qwen4-35b-a3b"] {
+            let mut s = sample_settings();
+            s.model = model.into();
+            s.providers[0].thinking_intensity = Some("high".into());
+            let v = effective_chat_extra_body(&s).expect("effort");
+            assert_eq!(
+                v.get("reasoning_effort"),
+                Some(&Value::String("high".into())),
+                "{model}"
+            );
+            assert!(v.get("thinking_budget").is_none(), "{model}");
+            assert_eq!(
+                v.get("enable_thinking"),
+                Some(&Value::Bool(true)),
+                "{model}"
+            );
+            let body = serde_json::json!({"model": model, "extra_body": v});
+            let wire = flatten_chat_extra_body_on_wire(body, &s);
+            assert_eq!(
+                wire.get("reasoning_effort"),
+                Some(&Value::String("high".into())),
+                "{model}"
+            );
+            assert!(wire.get("extra_body").is_none(), "{model}");
+            assert!(wire.get("thinking_budget").is_none(), "{model}");
+        }
+    }
+
+    #[test]
     fn deepseek_reasoning_effort_on_wire() {
         let mut s = sample_settings();
         s.active_provider_id = "deepseek".into();

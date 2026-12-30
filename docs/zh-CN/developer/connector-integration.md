@@ -37,7 +37,7 @@ my-connector/
 
 | 类型 | 判定依据 | 认证方式 |
 |------|----------|----------|
-| `mcp-token` | `token-schema.json`、内嵌 `x-workbuddy.auth.tokenSchema`、`x-workbuddy.auth.type=token` 或 `authMode=token` | 渲染 token 表单 → 加密保存到本机 → 解析 `${KEY}`（headers/env/url） |
+| `mcp-token` | `token-schema.json`、内嵌扩展字段 `auth.tokenSchema`、`auth.type=token` 或 `authMode=token` | 渲染 token 表单 → 加密保存到本机 → 解析 `${KEY}`（headers/env/url） |
 | `mcp-oauth` | HTTP MCP server，无静态 header 元数据 | 401 发现 → RFC 9728 → RFC 8414/OIDC → RFC 7591 动态注册 → PKCE S256 → loopback 回调 |
 | `mcp-server-side` | HTTP MCP 带 `staticHeaders`，或市场元数据 `auth_mode=server-side` | 静态 Header / 服务端认证；HTTP 端点返回 401 时仍可能走 OAuth |
 | `mcp-stdio-cli` | stdio MCP server | CLI 预认证（`preAuth: "cli"`）后启动 stdio MCP |
@@ -83,8 +83,8 @@ my-connector/
 
 流程与规则：
 
-- 优先读取 `token-schema.json`；缺失时回退到 `mcpServers.*.x-workbuddy.auth.tokenSchema`。
-- 有 schema 字段、`x-workbuddy.auth.type: "token"` 或 `authMode: "token"` 时分类为 `mcp-token`，不再走 OAuth。
+- 优先读取 `token-schema.json`；缺失时回退到 `mcpServers.*` 扩展字段的 `auth.tokenSchema`。
+- 有 schema 字段、扩展字段 `auth.type: "token"` 或 `authMode: "token"` 时分类为 `mcp-token`，不再走 OAuth。
 - 设置页按 schema 渲染表单；保存后写入加密 `secret_store`（scope `connector:<id>`）并自动启用连接器。
 - 只接受 schema 声明的 key；省略的 key 保留旧值，空值清除可选字段，必填字段不能清空。
 - `${KEY}` / `${secrets.KEY}` 在 `headers`、`env`、`url` 中解析；缺值 fail closed。

@@ -622,7 +622,7 @@ fn has_package_avatar(io: &dyn crate::env::Environment, dir: &Path) -> bool {
 /// 源包内没有头像时，从源目录外部的 `icons/<id>.<ext>` 补一张到目标包
 /// `avatars/<id>.<ext>`。依次查：
 /// 1. `src.parent()/icons`（扁平布局 `<root>/<id>/`）；
-/// 2. `src.parent().parent()/icons`（WorkBuddy 布局 `<root>/connectors/<id>/`，
+/// 2. `src.parent().parent()/icons`（嵌套布局 `<root>/connectors/<id>/`，
 ///    图标在 `<root>/icons/`）。
 fn import_sibling_icon_avatar(
     src_io: &dyn crate::env::Environment,
@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn local_import_copies_workbuddy_parent_icons_for_nested_layout() {
+    fn local_import_copies_parent_icons_for_nested_layout() {
         let (temp, env, registry) = registry_with_temp();
         let src = temp.path().join("connectors/icon-demo");
         std::fs::create_dir_all(&src).unwrap();
@@ -839,13 +839,13 @@ mod tests {
         .unwrap();
         let icons = temp.path().join("icons");
         std::fs::create_dir_all(&icons).unwrap();
-        std::fs::write(icons.join("icon-demo.png"), b"workbuddy-icon").unwrap();
+        std::fs::write(icons.join("icon-demo.png"), b"external-icon").unwrap();
 
         import_local_dir(&src, env.as_ref(), &registry).unwrap();
         let installed = registry.packages_dir().unwrap().join("icon-demo");
         assert_eq!(
             std::fs::read(installed.join("avatars/icon-demo.png")).unwrap(),
-            b"workbuddy-icon"
+            b"external-icon"
         );
         assert_eq!(
             crate::connectors::registry::connector_avatar_path(&installed),

@@ -134,10 +134,10 @@ fn recommendations_body_accepts_frontend_payload() {
     // Recommendations.vue: api.put('/api/admin/recommendations', { skills, experts })
     let body: recommendations::RecommendationsBody = parse(json!({
         "skills": ["docx", "deep-research"],
-        "experts": ["workbuddy.ui-designer"]
+        "experts": ["demo.designer"]
     }));
     assert_eq!(body.skills, vec!["docx".to_string(), "deep-research".to_string()]);
-    assert_eq!(body.experts, vec!["workbuddy.ui-designer".to_string()]);
+    assert_eq!(body.experts, vec!["demo.designer".to_string()]);
 }
 
 #[test]

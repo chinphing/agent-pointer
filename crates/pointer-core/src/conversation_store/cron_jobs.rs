@@ -2106,7 +2106,7 @@ mod tests {
         assert!(insert(
             &conn,
             &NewCronJob {
-                expert_id: Some("  workbuddy.demo  "),
+                expert_id: Some("  demo.expert  "),
                 skill_ids: &skills,
                 attachments: &attachments,
                 id: "cfg1",
@@ -2138,7 +2138,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         ] {
-            assert_eq!(candidate.expert_id.as_deref(), Some("workbuddy.demo"));
+            assert_eq!(candidate.expert_id.as_deref(), Some("demo.expert"));
             assert_eq!(candidate.skill_ids, vec!["s1".to_string(), "s2".to_string()]);
             assert_eq!(candidate.attachments.len(), 1);
             let att = &candidate.attachments[0];
@@ -2168,7 +2168,7 @@ mod tests {
 
         let view = CronJobView::from_record(&rec);
         let json = serde_json::to_value(&view).unwrap();
-        assert_eq!(json["expertId"].as_str(), Some("workbuddy.demo"));
+        assert_eq!(json["expertId"].as_str(), Some("demo.expert"));
         assert_eq!(json["skillIds"], serde_json::json!(["s1", "s2"]));
         assert_eq!(json["attachments"][0]["id"].as_str(), Some("abcdef123456"));
         assert_eq!(

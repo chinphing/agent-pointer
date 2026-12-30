@@ -42,7 +42,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// 目标包目录：`~/.workbuddy/connectors-marketplace/connectors`（可由环境变量覆盖）。
+    /// 目标包目录：`~/.pointer/connectors-marketplace/connectors`（可由环境变量覆盖）。
     fn marketplace_dir() -> Option<PathBuf> {
         if let Ok(dir) = std::env::var("POINTER_CONNECTORS_DIR") {
             let p = PathBuf::from(dir);
@@ -50,7 +50,7 @@ mod tests {
         }
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         let p = home
-            .join(".workbuddy")
+            .join(".pointer")
             .join("connectors-marketplace")
             .join("connectors");
         p.is_dir().then_some(p)
@@ -60,7 +60,7 @@ mod tests {
     fn smoke_parses_and_classifies_eight_target_packages() {
         let Some(dir) = marketplace_dir() else {
             eprintln!(
-                "SKIP connectors smoke: 未找到连接器包目录 ~/.workbuddy/connectors-marketplace/connectors"
+                "SKIP connectors smoke: 未找到连接器包目录 ~/.pointer/connectors-marketplace/connectors"
             );
             return;
         };

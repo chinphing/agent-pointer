@@ -175,18 +175,18 @@ mod tests {
             &store,
             DEFAULT_TENANT,
             &["docx".to_string()],
-            &["workbuddy.ui-designer".to_string()],
+            &["demo.designer".to_string()],
         )
         .await
         .expect("set all");
         assert_eq!(saved.skills, vec!["docx".to_string()]);
-        assert_eq!(saved.experts, vec!["workbuddy.ui-designer".to_string()]);
+        assert_eq!(saved.experts, vec!["demo.designer".to_string()]);
         let loaded = get_all(&store, DEFAULT_TENANT).await.expect("get all");
         assert_eq!(loaded, saved);
         assert!(get(&store, DEFAULT_TENANT, KIND_PLUGIN)
             .await
             .expect("plugin")
-            .contains(&"workbuddy.ui-designer".to_string()));
+            .contains(&"demo.designer".to_string()));
         assert!(!get(&store, DEFAULT_TENANT, KIND_PLUGIN)
             .await
             .expect("plugin")

@@ -1157,7 +1157,7 @@ description = "包内简介"
 path = "skills/"
 
 [metadata]
-source = "workbuddy-expert"
+expertType = "agent"
 tags = "[{\"zh\":\"标签\",\"en\":\"Tag\"}]"
 quickPrompts = "[{\"zh\":\"示例问题\",\"en\":\"Example\"}]"
 "#;

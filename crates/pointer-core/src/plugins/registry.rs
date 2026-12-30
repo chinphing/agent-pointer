@@ -69,7 +69,7 @@ impl PluginRecord {
         self.scope.is_user_level()
     }
 
-    /// 是否为 WorkBuddy 转换而来的专家插件（manifest metadata 带来源或 `expertType`）。
+    /// 是否为专家插件（manifest metadata 带非空 `expertType`）。
     pub fn is_expert(&self) -> bool {
         is_expert_manifest(&self.manifest)
     }
@@ -557,7 +557,7 @@ impl PluginRegistry {
     }
 }
 
-/// 专家领域标签（WorkBuddy 转换包 metadata.tags，中英双版本）。
+/// 专家领域标签（manifest metadata.tags，中英双版本）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginTagView {
@@ -592,19 +592,19 @@ pub struct PluginView {
     pub is_enabled: bool,
     /// 能力单元清单（如 `skills`、`agents`、`rules`、`hooks`、`mcp_servers`、`tools(2)`）。
     pub capabilities: Vec<String>,
-    /// 是否为 WorkBuddy 转换而来的专家插件（manifest metadata 带来源或 `expertType`）。
+    /// 是否为专家插件（manifest metadata 带非空 `expertType`）。
     pub is_expert: bool,
     /// 插件头像文件（绝对路径）：优先 `avatars/*.png`，其次 `assets/avatar.png`。
     /// Web 端走 `/api/plugins/:id/avatar`，桌面端用 `convertFileSrc`。
     pub avatar: Option<String>,
-    /// 专家领域标签（WorkBuddy 转换包 metadata.tags），最多 3 个。
+    /// 专家领域标签（manifest metadata.tags），最多 3 个。
     pub tags: Vec<PluginTagView>,
     /// 插件分类 id（manifest `metadata.categoryId`，值保持原文）；空串当缺省。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
-    /// 专家示例问题（WorkBuddy metadata.quickPrompts），最多 6 条。
+    /// 专家示例问题（metadata.quickPrompts），最多 6 条。
     pub quick_prompts: Vec<PluginTagView>,
-    /// 专家召唤时默认填入输入框的示例（WorkBuddy metadata.defaultInitPrompt）。
+    /// 专家召唤时默认填入输入框的示例（metadata.defaultInitPrompt）。
     pub default_init_prompt: Option<PluginTagView>,
     /// 专家自带技能摘要（按名称排序；不进入常规技能注册表）。
     pub skills: Vec<PluginSkillView>,
@@ -757,8 +757,7 @@ pub fn plugin_avatar_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     fallback.is_file().then_some(fallback)
 }
 
-/// 判断插件是否来自 WorkBuddy 专家包：metadata 带 `source = "workbuddy-expert"`
-/// 或非空 `expertType`。
+/// 判断插件是否为专家插件：metadata 带非空 `expertType`。
 /// 解析专家包的领域标签：`metadata.tags` 可能是 JSON 字符串（TOML 转义）或数组，
 /// 元素可能是 `{zh, en}` 或纯字符串。只取前 3 个用于卡片展示。
 pub(crate) fn plugin_tags(manifest: &PluginManifest) -> Vec<PluginTagView> {
@@ -845,9 +844,6 @@ pub(crate) fn is_expert_manifest(manifest: &PluginManifest) -> bool {
     let Some(serde_json::Value::Object(meta)) = manifest.metadata.as_ref() else {
         return false;
     };
-    if meta.get("source").and_then(|v| v.as_str()) == Some("workbuddy-expert") {
-        return true;
-    }
     meta.get("expertType")
         .and_then(|v| v.as_str())
         .is_some_and(|t| !t.trim().is_empty())
@@ -1192,7 +1188,7 @@ api_version = "v1"
 path = "skills/"
 
 [metadata]
-source = "workbuddy-expert"
+expertType = "agent"
 "#,
         )
         .unwrap();
@@ -1241,7 +1237,7 @@ api_version = "v1"
 path = "skills/"
 
 [metadata]
-source = "workbuddy-expert"
+expertType = "agent"
 "#,
         )
         .unwrap();
@@ -1321,7 +1317,7 @@ source = "workbuddy-expert"
     #[test]
     fn plugin_view_marks_expert_from_manifest_metadata() {
         let tmp = tempfile::tempdir().unwrap();
-        let expert = format!("{VALID}\n[metadata]\nsource = \"workbuddy-expert\"\nexpertType = \"agent\"\n");
+        let expert = format!("{VALID}\n[metadata]\nexpertType = \"agent\"\n");
         let dir = write_plugin(tmp.path(), &expert);
         let record = build_record(
             crate::env::process_io().as_ref(),

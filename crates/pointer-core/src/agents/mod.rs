@@ -1078,7 +1078,7 @@ pub(crate) fn load_agent_from_dir(
     }
 
     let raw = env.read_to_string(&manifest_path)?;
-    // 目录名作为默认 id：WorkBuddy 目录布局的 AGENT.md 可能缺 `id`。
+    // 目录名作为默认 id：外部目录布局的 AGENT.md 可能缺 `id`。
     let default_id = dir.file_name().and_then(|name| name.to_str());
     let manifest = parse_agent_md_with_id(&raw, default_id)?;
     let mut communication = if manifest.id == "computer" {
@@ -1098,7 +1098,7 @@ pub(crate) fn load_agent_from_dir(
     manifest_to_agent(env, manifest, Some(dir), &communication)
 }
 
-/// 单文件 agent（WorkBuddy 专家布局：`agents/<name>.md`）。
+/// 单文件 agent（专家布局：`agents/<name>.md`）。
 ///
 /// 文件名 stem 必须是 kebab-case 并作为缺失 `id` 的默认值；无目录资源、无
 /// communication 文件。`AGENT.md`（目录清单文件名）不算单文件 agent。
@@ -1270,7 +1270,7 @@ fn parse_agent_md(raw: &str) -> Result<AgentManifest> {
 /// 解析 agent markdown 的 frontmatter。
 ///
 /// `default_id` 存在时（外部目录 / 单文件 agent），缺失或空白的 `id` 用调用方给的
-/// 默认值（目录名 / 文件名 stem）补齐，并兼容 WorkBuddy 专家 frontmatter：
+/// 默认值（目录名 / 文件名 stem）补齐，并兼容专家 frontmatter：
 /// `displayName` → `name`，`profession` → `description`，`skills` → `defaultSkillIds`。
 /// 只补缺失字段，不覆盖显式值。内置 agent 走 [`parse_agent_md`]（`default_id = None`），
 /// 仍要求显式 `id`。
@@ -1354,7 +1354,7 @@ fn normalize_agent_frontmatter(
         }
     }
 
-    // defaultSkillIds 缺失且 skills（WorkBuddy 预加载技能）是字符串数组 → 映射过去；
+    // defaultSkillIds 缺失且 skills（预加载技能）是字符串数组 → 映射过去；
     // 非数组或含非字符串则忽略，不报错。
     if map.get(key("defaultSkillIds")).is_none() {
         if let Some(serde_yaml::Value::Sequence(items)) = map.get(key("skills")) {
@@ -2099,7 +2099,7 @@ mod builtin_agent_tests {
     }
 
     #[test]
-    fn parse_agent_md_with_id_normalizes_workbuddy_frontmatter() {
+    fn parse_agent_md_with_id_normalizes_expert_frontmatter() {
         // 无 id：内置解析（无默认 id）仍失败。
         let raw = "---\nname: 专家\ndescription: 描述\nrole: worker\n---\n\nYou are expert.\n";
         assert!(parse_agent_md(raw).is_err());

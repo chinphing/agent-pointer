@@ -936,7 +936,7 @@ mod tests {
         let manifest_path = plugin_dir.join("pointer-plugin.toml");
         let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
             "description = \"P1 验收示例插件\"",
-            "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+            "description = \"P1 验收示例插件\"\n\n[metadata]\nexpertType = \"agent\"",
         );
         std::fs::write(&manifest_path, manifest).unwrap();
 
@@ -1133,7 +1133,7 @@ description = "专家插件测试"
 path = "agents/"
 {lead_line}
 [metadata]
-source = "workbuddy-expert"
+expertType = "agent"
 {extra_metadata_toml}
 "#
         );
@@ -1363,7 +1363,7 @@ source = "workbuddy-expert"
         assert_eq!(def.access_policy.allow_tools, vec!["file_read", "terminal"]);
     }
 
-    // ── WorkBuddy 单文件 agents/<name>.md ──────────────────────────────────
+    // ── 单文件 agents/<name>.md ────────────────────────────────────────────
 
     /// 写一个单文件专家插件：`files` 是 `(文件名, 内容)`，写进 `agents/`；
     /// `settings_json` 若给出则写插件根 `settings.json`。无 `[agents] lead` / teamInfo。
@@ -1387,7 +1387,7 @@ description = "单文件专家插件测试"
 path = "agents/"
 
 [metadata]
-source = "workbuddy-expert"
+expertType = "agent"
 "#
         );
         std::fs::write(dir.join("pointer-plugin.toml"), manifest).unwrap();
@@ -1437,7 +1437,7 @@ source = "workbuddy-expert"
         assert_eq!(
             def.default_skill_ids,
             vec!["demo-skill-a".to_string(), "demo-skill-b".to_string()],
-            "WorkBuddy skills 应映射到 defaultSkillIds"
+            "专家 skills 应映射到 defaultSkillIds"
         );
         assert_eq!(def.plugin_id.as_deref(), Some(plugin_id));
         // lead 基线：含 run_subagent / job / ask_user

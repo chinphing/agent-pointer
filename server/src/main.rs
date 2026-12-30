@@ -2693,13 +2693,24 @@ async fn preview_media_ref(
 ) -> Result<Json<ChatMediaPreview>, ApiError> {
     require_platform_access(&state)?;
     require_media_ref_access(&state, &q.media_ref)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let conversation_id = q
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let env = media_ref_env(&state, conversation_id.as_deref())?;
     let media_ref = q.media_ref.clone();
     // 媒体守卫要求显式操作者（库内不再静默放行）：归属已在
     // `require_media_ref_access` 里判过，这里把同一个身份带进阻塞闭包。
     let media_actor = platform_session_user_id(&state);
     // 远端后端的读取走网络（阻塞），丢到阻塞线程池，别卡住 tokio worker。
     let preview = tokio::task::spawn_blocking(move || {
+        // 绝对路径解析读的是线程绑定的会话；阻塞线程默认没有绑定，按会话
+        // 重放缓存环境（与桌面端 `preview_media_ref` 同一口径）。
+        let _session = conversation_id
+            .as_deref()
+            .and_then(pointer_core::env::session_env::bind_cached);
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::read_media_ref_preview_in_env(&media_ref, env.as_deref())
     })
@@ -2715,10 +2726,20 @@ async fn download_media_ref(
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
     require_media_ref_access(&state, &q.media_ref)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let conversation_id = q
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let env = media_ref_env(&state, conversation_id.as_deref())?;
     let media_ref = q.media_ref.clone();
     let media_actor = platform_session_user_id(&state);
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        // 同 `preview_media_ref`：阻塞线程按会话重放缓存环境，绝对路径才解析得动。
+        let _session = conversation_id
+            .as_deref()
+            .and_then(pointer_core::env::session_env::bind_cached);
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::media_ref_body_in_env(
             &media_ref,
@@ -4112,6 +4133,32 @@ mod conversation_access_tests {
             assert!(
                 body.contains("chat_media_user_id(&state"),
                 "{name} 必须按会话 owner 解析媒体 actor"
+            );
+        }
+    }
+
+    /// media-ref 预览/下载的阻塞线程必须按会话重放缓存环境。
+    ///
+    /// 回归背景：`preview_media_ref` 的绝对路径解析走 `resolve_local_media_path`
+    /// → `accept_host_media_path`，读的是线程绑定的会话。桌面端命令已补
+    /// `bind_cached`，Web 端当时漏了，刷新后的图片附件退化成文件胶囊。
+    #[test]
+    fn media_ref_handlers_bind_cached_conversation_env() {
+        let source = include_str!("main.rs");
+        for name in ["preview_media_ref", "download_media_ref"] {
+            let start = source
+                .find(&format!("async fn {name}("))
+                .unwrap_or_else(|| panic!("{name} 不在 main.rs 里了"));
+            let body = &source[start..];
+            let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+            let body = &body[..end];
+            let spawn = body
+                .find("tokio::task::spawn_blocking(move ||")
+                .unwrap_or_else(|| panic!("{name} 找不到阻塞闭包"));
+            let blocking = &body[spawn..];
+            assert!(
+                blocking.contains("bind_cached"),
+                "{name} 必须在阻塞闭包内按会话重放缓存环境（bind_cached）"
             );
         }
     }

@@ -70,6 +70,42 @@ describe('resolveImagePreviewDataUrl', () => {
     expect(hoisted.previewMediaRef).not.toHaveBeenCalled()
   })
 
+  it('falls back to the host path when storageRelPath preview fails', async () => {
+    hoisted.previewChatMedia.mockRejectedValueOnce(new Error('storage preview failed'))
+    const url = await resolveImagePreviewDataUrl(
+      image({
+        storageRelPath: 'data:attachments/conv/abc_image.png',
+        localAbsPath: '/Users/me/.pointer/attachments/conv/abc_image.png',
+        mediaRef: '/Users/me/.pointer/attachments/conv/abc_image.png'
+      }),
+      'conv'
+    )
+
+    expect(url).toBe('data:image/png;base64,QQ==')
+    expect(hoisted.previewChatMedia).toHaveBeenCalledWith(
+      'data:attachments/conv/abc_image.png',
+      'conv'
+    )
+    expect(hoisted.previewMediaRef).toHaveBeenCalledWith(
+      '/Users/me/.pointer/attachments/conv/abc_image.png',
+      'conv'
+    )
+    expect(hoisted.previewMediaRef).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry a container attachment through mediaRef when it equals storageRelPath', async () => {
+    hoisted.previewChatMedia.mockRejectedValueOnce(new Error('storage preview failed'))
+    await expect(
+      resolveImagePreviewDataUrl(
+        image({ storageRelPath: 'data:attachments/conv/abc_image.png' }),
+        'conv'
+      )
+    ).rejects.toThrow('storage preview failed')
+
+    expect(hoisted.previewChatMedia).toHaveBeenCalledTimes(1)
+    expect(hoisted.previewMediaRef).not.toHaveBeenCalled()
+  })
+
   it('still reads a host-only attachment by absolute path', async () => {
     const url = await resolveImagePreviewDataUrl(
       image({ localAbsPath: '/Users/me/Pictures/a.png', mediaRef: '/Users/me/Pictures/a.png' }),

@@ -88,6 +88,11 @@ skills_dir = "skills"
 # composer_placeholder = "有什么可以帮你？"
 # Env override: POINTER_SERVER_COMPOSER_PLACEHOLDER
 #
+# Composer "+" add menu (skills / experts / connectors). Default: true
+# Set false so "+" directly opens the attachment picker (Web UI only).
+# composer_add_menu_enabled = false
+# Env override: POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED
+#
 # Brand-new empty chat tip (optional). Both title and body should be set to show
 # the tip; see docs/zh-CN/ui/web-branding-welcome-elapsed.md
 # welcome_tip_title = "我是 Acme AI 助手"

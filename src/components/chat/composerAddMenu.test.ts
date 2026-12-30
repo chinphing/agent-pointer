@@ -37,6 +37,15 @@ describe('composer add menu', () => {
     expect(menu).toContain("emit('uploadFile')")
   })
 
+  it('routes the "+" button straight to the attachment picker when the add menu is disabled', () => {
+    expect(composer).toContain('resolveComposerAddMenuEnabled')
+    expect(composer).toContain('if (!composerAddMenuEnabled)')
+    expect(composer).toContain('onAddMenuUploadFile()')
+    expect(composer).toContain(
+      "composerAddMenuEnabled ? t('chat.composerAdd') : t('chat.addMenuUploadFile')"
+    )
+  })
+
   it('renders the add menu and summon chips in the attachment chip row', () => {
     expect(composer).toContain('<ComposerAddMenu')
     expect(composer).toContain('v-if="composerAttachments.length || hasSummonChips"')

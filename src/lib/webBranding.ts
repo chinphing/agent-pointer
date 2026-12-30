@@ -15,6 +15,7 @@ export const DEFAULT_BRAND_NAME = 'Pointer'
 export const DEFAULT_BRAND_ICON = '/app-icon.png'
 
 const COMPOSER_PLACEHOLDER_META = 'pointer-composer-placeholder'
+const COMPOSER_ADD_MENU_ENABLED_META = 'pointer-composer-add-menu-enabled'
 const WELCOME_TIP_TITLE_META = 'pointer-welcome-tip-title'
 const WELCOME_TIP_BODY_META = 'pointer-welcome-tip-body'
 const TURN_ELAPSED_ACTIVE_META = 'pointer-turn-elapsed-active'
@@ -43,6 +44,26 @@ function readViteString(key: string): string | null {
   const value = (import.meta.env as Record<string, unknown>)[key]
   if (typeof value === 'string' && value.trim()) return value.trim()
   return null
+}
+
+function parseBooleanFlag(raw: string | null, fallback: boolean): boolean {
+  if (!raw) return fallback
+  const normalized = raw.trim().toLowerCase()
+  if (['0', 'false', 'off', 'no', 'disabled'].includes(normalized)) return false
+  if (['1', 'true', 'on', 'yes', 'enabled'].includes(normalized)) return true
+  return fallback
+}
+
+/**
+ * Whether the composer `+` opens the add menu. Default true.
+ * When false, `+` is a quick path to the attachment picker.
+ */
+export function resolveComposerAddMenuEnabled(): boolean {
+  return parseBooleanFlag(
+    readViteString('VITE_COMPOSER_ADD_MENU_ENABLED')
+      ?? readMeta(COMPOSER_ADD_MENU_ENABLED_META),
+    true
+  )
 }
 
 /**

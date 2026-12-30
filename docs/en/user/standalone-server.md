@@ -326,6 +326,7 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 | `POINTER_SERVER_PUBLIC_URL` | Public address of the service | inferred automatically |
 | `POINTER_SERVER_PAGE_TITLE` | Browser tab title (`index.html` `<title>`) | `Pointer · AI 工作台` (Pointer · AI workspace) |
 | `POINTER_SERVER_COMPOSER_PLACEHOLDER` | Default composer placeholder (written into the `pointer-composer-placeholder` meta) | `告诉我你想做什么` (Tell me what you want to do) |
+| `POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED` | Whether the composer `+` opens the add menu; when `false`, `+` opens the attachment picker (Web only) | `true` |
 | `POINTER_SERVER_WELCOME_TIP_TITLE` | Title of the brand-new-empty-chat welcome tip (optional) | (no tip shown) |
 | `POINTER_SERVER_WELCOME_TIP_BODY` | Body of the brand-new-empty-chat welcome tip (optional) | (no tip shown) |
 | `POINTER_SERVER_TURN_ELAPSED_ACTIVE` | Prefix of the elapsed chip for an active turn (optional) | `Work` |

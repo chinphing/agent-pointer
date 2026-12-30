@@ -7189,6 +7189,7 @@ async fn serve_static_file(path: &std::path::Path) -> Result<Response, StatusCod
 const DEFAULT_WEB_PAGE_TITLE: &str = "Pointer · AI 工作台";
 const DEFAULT_COMPOSER_PLACEHOLDER: &str = "告诉我你想做什么";
 const COMPOSER_PLACEHOLDER_META: &str = "pointer-composer-placeholder";
+const COMPOSER_ADD_MENU_ENABLED_META: &str = "pointer-composer-add-menu-enabled";
 const WELCOME_TIP_TITLE_META: &str = "pointer-welcome-tip-title";
 const WELCOME_TIP_BODY_META: &str = "pointer-welcome-tip-body";
 const TURN_ELAPSED_ACTIVE_META: &str = "pointer-turn-elapsed-active";
@@ -7323,6 +7324,11 @@ fn apply_web_branding(html_bytes: &[u8]) -> String {
     );
     out = maybe_inject_optional_meta(
         &out,
+        "POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED",
+        COMPOSER_ADD_MENU_ENABLED_META,
+    );
+    out = maybe_inject_optional_meta(
+        &out,
         "POINTER_SERVER_WELCOME_TIP_TITLE",
         WELCOME_TIP_TITLE_META,
     );
@@ -7447,6 +7453,7 @@ mod page_title_tests {
     fn clear_branding_env() {
         std::env::remove_var("POINTER_SERVER_PAGE_TITLE");
         std::env::remove_var("POINTER_SERVER_COMPOSER_PLACEHOLDER");
+        std::env::remove_var("POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED");
         std::env::remove_var("POINTER_SERVER_WELCOME_TIP_TITLE");
         std::env::remove_var("POINTER_SERVER_WELCOME_TIP_BODY");
         std::env::remove_var("POINTER_SERVER_TURN_ELAPSED_ACTIVE");
@@ -7503,6 +7510,20 @@ mod page_title_tests {
             "{out}"
         );
         assert!(!out.contains("告诉我你想做什么"), "{out}");
+        clear_branding_env();
+    }
+
+    #[test]
+    fn injects_composer_add_menu_enabled_meta() {
+        let _guard = env_guard();
+        clear_branding_env();
+        std::env::set_var("POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED", "false");
+        let html = "<head><title>t</title></head>";
+        let out = apply_web_branding(html.as_bytes());
+        assert!(
+            out.contains(r#"name="pointer-composer-add-menu-enabled" content="false""#),
+            "{out}"
+        );
         clear_branding_env();
     }
 

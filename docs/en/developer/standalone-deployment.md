@@ -382,6 +382,7 @@ skills_dir = "skills"
 # --- Web branding copy (optional; see docs/ui/web-branding-welcome-elapsed.md) ---
 # page_title = "Acme · AI 助手"                 # env POINTER_SERVER_PAGE_TITLE
 # composer_placeholder = "有什么可以帮你？"      # env POINTER_SERVER_COMPOSER_PLACEHOLDER
+# composer_add_menu_enabled = false              # env POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED (+ opens attachment picker when false)
 # welcome_tip_title = "我是 Acme AI 助手"        # env POINTER_SERVER_WELCOME_TIP_TITLE
 # welcome_tip_body = "提交附件后我会自动处理…"    # env POINTER_SERVER_WELCOME_TIP_BODY
 # turn_elapsed_active = "任务处理中"             # env POINTER_SERVER_TURN_ELAPSED_ACTIVE
@@ -438,6 +439,7 @@ skills_dir = "skills"
 |------|----------|------|----------|
 | `page_title` | `POINTER_SERVER_PAGE_TITLE` | Browser tab `<title>` | `Pointer · AI 工作台` (Pointer · AI workspace) |
 | `composer_placeholder` | `POINTER_SERVER_COMPOSER_PLACEHOLDER` | Input placeholder once logged in and usable | `告诉我你想做什么` (Tell me what you want to do) |
+| `composer_add_menu_enabled` | `POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED` | Whether the composer `+` opens the add menu; when `false`, `+` opens the attachment picker (Web only) | `true` |
 | `welcome_tip_title` | `POINTER_SERVER_WELCOME_TIP_TITLE` | Title of the welcome tip in a brand-new empty conversation | no tip is shown |
 | `welcome_tip_body` | `POINTER_SERVER_WELCOME_TIP_BODY` | Body of the welcome tip in a brand-new empty conversation | no tip is shown |
 | `turn_elapsed_active` | `POINTER_SERVER_TURN_ELAPSED_ACTIVE` | Prefix for the elapsed time of an in-progress turn | `工作` (Working) |

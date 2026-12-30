@@ -376,6 +376,7 @@ skills_dir = "skills"
 # --- Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）---
 # page_title = "Acme · AI 助手"                 # env POINTER_SERVER_PAGE_TITLE
 # composer_placeholder = "有什么可以帮你？"      # env POINTER_SERVER_COMPOSER_PLACEHOLDER
+# composer_add_menu_enabled = false              # env POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED（false 时 + 直接选附件）
 # welcome_tip_title = "我是 Acme AI 助手"        # env POINTER_SERVER_WELCOME_TIP_TITLE
 # welcome_tip_body = "提交附件后我会自动处理…"    # env POINTER_SERVER_WELCOME_TIP_BODY
 # turn_elapsed_active = "任务处理中"             # env POINTER_SERVER_TURN_ELAPSED_ACTIVE

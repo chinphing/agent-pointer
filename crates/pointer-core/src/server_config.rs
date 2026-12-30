@@ -80,6 +80,11 @@ struct ServerSection {
     /// Maps to `POINTER_SERVER_COMPOSER_PLACEHOLDER`. Empty → `告诉我你想做什么`.
     #[serde(default)]
     composer_placeholder: String,
+    /// Whether the Web composer `+` button opens the add menu (skills / experts /
+    /// connectors). Maps to `POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED`. Default true.
+    /// When false, `+` directly opens the attachment picker.
+    #[serde(default)]
+    composer_add_menu_enabled: Option<bool>,
     /// Empty-conversation welcome tip title (Web UI). Maps to
     /// `POINTER_SERVER_WELCOME_TIP_TITLE`. Empty → no tip banner.
     #[serde(default)]
@@ -1003,6 +1008,12 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         base_dir,
         false,
     );
+    if let Some(enabled) = parsed.server.composer_add_menu_enabled {
+        pairs.push((
+            "POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED".to_string(),
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
+    }
     push_mapped(
         &mut pairs,
         "POINTER_SERVER_WELCOME_TIP_TITLE",
@@ -1596,6 +1607,27 @@ require_allowed_users = true
             map.get("POINTER_SERVER_REQUIRE_ALLOWED_USERS")
                 .map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn toml_maps_composer_add_menu_enabled_to_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[server]
+composer_add_menu_enabled = false
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let map: HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED")
+                .map(String::as_str),
+            Some("false")
         );
     }
 

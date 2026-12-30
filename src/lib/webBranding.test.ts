@@ -7,6 +7,7 @@ import {
   DEFAULT_BRAND_NAME,
   resolveBrandIcon,
   resolveBrandName,
+  resolveComposerAddMenuEnabled,
   resolveComposerPlaceholder,
   resolveTurnElapsedPrefix,
   resolveWelcomeTip
@@ -39,6 +40,7 @@ afterEach(() => {
   clearMeta('pointer-brand-name')
   clearMeta('pointer-brand-icon')
   clearMeta('pointer-composer-placeholder')
+  clearMeta('pointer-composer-add-menu-enabled')
   vi.unstubAllEnvs()
   i18n.global.locale.value = 'zh-CN'
 })
@@ -79,6 +81,16 @@ describe('web branding tip / elapsed', () => {
     setMeta('pointer-composer-placeholder', 'Upload an invoice…')
     i18n.global.locale.value = 'en'
     expect(resolveComposerPlaceholder()).toBe('Upload an invoice…')
+  })
+
+  it('enables the composer add menu by default and reads a false override', () => {
+    expect(resolveComposerAddMenuEnabled()).toBe(true)
+    setMeta('pointer-composer-add-menu-enabled', 'false')
+    expect(resolveComposerAddMenuEnabled()).toBe(false)
+    setMeta('pointer-composer-add-menu-enabled', '0')
+    expect(resolveComposerAddMenuEnabled()).toBe(false)
+    setMeta('pointer-composer-add-menu-enabled', 'true')
+    expect(resolveComposerAddMenuEnabled()).toBe(true)
   })
 })
 

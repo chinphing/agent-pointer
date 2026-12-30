@@ -67,6 +67,7 @@ exec "${BROWSER_BIN:-/opt/google/chrome/chrome}" \
     --user-data-dir=/home/pointer/.config/chromium \
     --no-first-run \
     --no-default-browser-check \
+    --hide-crash-restore-bubble \
     --disable-features=Translate,MediaRouter \
     --remote-debugging-port="${POINTER_CDP_PORT:-9222}" \
     --window-size="$SIZE" \

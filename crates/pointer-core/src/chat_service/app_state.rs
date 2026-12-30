@@ -5655,11 +5655,11 @@ mod active_main_task_board_tests {
         let saved = state.set_session_summons(
             "conv-1",
             crate::chat_service::app_state::SessionSummons {
-                expert_id: Some("  workbuddy.demo  ".into()),
+                expert_id: Some("  demo.expert  ".into()),
                 skill_ids: vec![" b ".into(), "a".into(), "a".into(), "".into()],
             },
         );
-        assert_eq!(saved.expert_id.as_deref(), Some("workbuddy.demo"));
+        assert_eq!(saved.expert_id.as_deref(), Some("demo.expert"));
         assert_eq!(saved.skill_ids, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(state.session_summons("conv-1"), saved);
         assert!(state.session_summons("conv-2").is_empty());
@@ -5684,7 +5684,7 @@ mod active_main_task_board_tests {
         state.set_session_summons(
             "conv-once",
             crate::chat_service::app_state::SessionSummons {
-                expert_id: Some("workbuddy.demo".into()),
+                expert_id: Some("demo.expert".into()),
                 skill_ids: vec!["teaching-design-toolkit".into()],
             },
         );
@@ -5694,7 +5694,7 @@ mod active_main_task_board_tests {
         );
         let left = state.session_summons("conv-once");
         assert!(left.skill_ids.is_empty(), "技能引用应只消费一次");
-        assert_eq!(left.expert_id.as_deref(), Some("workbuddy.demo"));
+        assert_eq!(left.expert_id.as_deref(), Some("demo.expert"));
         assert!(state.take_session_skill_ids("conv-once").is_empty());
     }
 
@@ -5718,7 +5718,7 @@ mod active_main_task_board_tests {
             .expect("read manifest")
             .replace(
                 "description = \"P1 验收示例插件\"",
-                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nexpertType = \"agent\"",
             );
         std::fs::write(&manifest_path, manifest).expect("write expert manifest");
         state.plugins.scan_bound().expect("scan");
@@ -5871,7 +5871,7 @@ mod active_main_task_board_tests {
             state.set_session_summons(
                 conv,
                 crate::chat_service::app_state::SessionSummons {
-                    expert_id: Some("workbuddy.persist".into()),
+                    expert_id: Some("demo.persist".into()),
                     skill_ids: vec![],
                 },
             );
@@ -5880,7 +5880,7 @@ mod active_main_task_board_tests {
         let restored = AppState::new();
         assert_eq!(
             restored.session_summons(conv).expert_id.as_deref(),
-            Some("workbuddy.persist")
+            Some("demo.persist")
         );
 
         restored.clear_session_summons(conv);
@@ -5900,13 +5900,13 @@ mod active_main_task_board_tests {
         state.set_session_summons(
             "conv-mem",
             crate::chat_service::app_state::SessionSummons {
-                expert_id: Some("workbuddy.mem".into()),
+                expert_id: Some("demo.mem".into()),
                 skill_ids: vec![],
             },
         );
         assert_eq!(
             state.session_summons("conv-mem").expert_id.as_deref(),
-            Some("workbuddy.mem")
+            Some("demo.mem")
         );
         state.clear_session_summons("conv-mem");
         assert!(state.session_summons("conv-mem").is_empty());
@@ -5930,7 +5930,7 @@ mod active_main_task_board_tests {
             .expect("read manifest")
             .replace(
                 "description = \"P1 验收示例插件\"",
-                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nexpertType = \"agent\"",
             );
         std::fs::write(&manifest_path, manifest).expect("write expert manifest");
         state.plugins.scan_bound().expect("scan");
@@ -5968,7 +5968,7 @@ mod active_main_task_board_tests {
             .expect("read manifest")
             .replace(
                 "description = \"P1 验收示例插件\"",
-                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nexpertType = \"agent\"",
             );
         std::fs::write(&manifest_path, manifest).expect("write expert manifest");
 
@@ -7725,7 +7725,7 @@ mod active_main_task_board_tests {
             .expect("read manifest")
             .replace(
                 "description = \"P1 验收示例插件\"",
-                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nexpertType = \"agent\"",
             );
         std::fs::write(&manifest_path, manifest).expect("write expert manifest");
         state.plugins.scan_bound().expect("scan");
@@ -8452,18 +8452,18 @@ mod skills_ui_bind_tests {
             cache.join(".org_catalog.json"),
             r#"{
                 "plugins": [{
-                    "slug": "workbuddy.remote",
+                    "slug": "demo.remote",
                     "name": "远程专家",
-                    "pluginId": "workbuddy.remote",
+                    "pluginId": "demo.remote",
                     "description": "  远程简介  ",
                     "version": "1.2.3",
                     "hash": "h1",
                     "sizeBytes": 4096,
                     "activation": "optional",
                     "url": "/x",
-                    "avatarUrl": "  /auth/partner/plugins/workbuddy.remote/1.2.3/avatar  "
+                    "avatarUrl": "  /auth/partner/plugins/demo.remote/1.2.3/avatar  "
                 }],
-                "recommended": ["workbuddy.remote"]
+                "recommended": ["demo.remote"]
             }"#,
         )
         .expect("write catalog");
@@ -8471,20 +8471,20 @@ mod skills_ui_bind_tests {
         let listed = state.list_org_plugins_for_ui();
         assert_eq!(listed.len(), 1, "expected one plugin, got {listed:?}");
         let view = &listed[0];
-        assert_eq!(view.slug, "workbuddy.remote");
-        assert_eq!(view.plugin_id.as_deref(), Some("workbuddy.remote"));
+        assert_eq!(view.slug, "demo.remote");
+        assert_eq!(view.plugin_id.as_deref(), Some("demo.remote"));
         assert_eq!(view.description, "远程简介");
         assert_eq!(view.size_bytes, 4096);
         assert_eq!(view.activation, "optional");
         assert!(!view.installed, "未安装到本地时 installed 应为 false");
         assert_eq!(
             view.avatar_url,
-            "/auth/partner/plugins/workbuddy.remote/1.2.3/avatar"
+            "/auth/partner/plugins/demo.remote/1.2.3/avatar"
         );
         // platform 模式下推荐位正常透传。
         let (skills, experts) = state.org_recommendations_for_ui();
         assert!(skills.is_empty());
-        assert_eq!(experts, vec!["workbuddy.remote".to_string()]);
+        assert_eq!(experts, vec!["demo.remote".to_string()]);
     }
 
     /// standalone 没有控制面：即使残留旧目录缓存，企业专家 / 可启用技能 / 推荐位都返回空。
@@ -8499,7 +8499,7 @@ mod skills_ui_bind_tests {
         let plugin_cache = crate::skills::org_sync::org_plugins_cache_dir().expect("plugin cache");
         std::fs::write(
             plugin_cache.join(".org_catalog.json"),
-            r#"{"plugins":[{"slug":"workbuddy.remote","name":"远程专家","pluginId":"workbuddy.remote","version":"1.0.0"}],"recommended":["workbuddy.remote"]}"#,
+            r#"{"plugins":[{"slug":"demo.remote","name":"远程专家","pluginId":"demo.remote","version":"1.0.0"}],"recommended":["demo.remote"]}"#,
         )
         .expect("write plugin catalog");
         let skill_cache = crate::skills::external::org_skills_cache_dir().expect("skill cache");

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub const MCP_CONFIG_FILE: &str = "mcp.json";
 /// CLI 配置文件。
 pub const CLI_CONFIG_FILE: &str = "cli.json";
-/// token 凭证表单定义（WorkBuddy 连接器包约定）。
+/// token 凭证表单定义（连接器包约定）。
 pub const TOKEN_SCHEMA_FILE: &str = "token-schema.json";
 /// 连接器技能目录。
 pub const SKILLS_DIR_NAME: &str = "skills";
@@ -91,7 +91,7 @@ impl ConnectorKind {
     }
 }
 
-/// WorkBuddy 连接器包的 token 凭证表单定义（`token-schema.json`）。
+/// 连接器包的 token 凭证表单定义（`token-schema.json`）。
 ///
 /// 字段值由宿主 UI 收集，保存到本机凭据存储；`fields[].key` 对应
 /// `mcp.json` 中 `headers` / `env` / `url` 的 `${KEY}` 占位符。
@@ -264,14 +264,10 @@ pub struct ConnectorMcpServer {
     pub runtime: Option<RuntimeSpec>,
     #[serde(default, rename = "npmRegistries")]
     pub npm_registries: Vec<String>,
-    /// WorkBuddy 扩展元数据（展示名、图标、`auth.type=token` 与内嵌 `tokenSchema`）。
+    /// 未识别的扩展元数据（展示名、图标、`auth.type=token` 与内嵌 `tokenSchema`）。
     /// 原样保留，避免合并配置时丢失。
-    #[serde(
-        default,
-        rename = "x-workbuddy",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub x_workbuddy: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ConnectorMcpServer {
@@ -295,26 +291,29 @@ impl ConnectorMcpServer {
         self.command.is_some() && self.url.is_none()
     }
 
-    /// WorkBuddy 扩展声明的认证类型（如 `token`）。
-    pub fn workbuddy_auth_type(&self) -> Option<&str> {
-        self.x_workbuddy
-            .as_ref()?
-            .get("auth")?
-            .get("type")?
-            .as_str()
+    fn extension_auth(&self) -> Option<&serde_json::Value> {
+        self.extra
+            .values()
+            .filter_map(|value| value.get("auth"))
+            .find(|auth| auth.is_object())
     }
 
-    /// 内嵌在 `x-workbuddy.auth.tokenSchema` 的凭证表单定义。
+    /// 扩展元数据声明的认证类型（如 `token`）。
+    pub fn extension_auth_type(&self) -> Option<&str> {
+        self.extension_auth()?.get("type")?.as_str()
+    }
+
+    /// 内嵌在扩展元数据 `auth.tokenSchema` 的凭证表单定义。
     pub fn inline_token_schema(&self) -> Option<TokenSchema> {
-        let value = self.x_workbuddy.as_ref()?.get("auth")?.get("tokenSchema")?;
+        let value = self.extension_auth()?.get("tokenSchema")?;
         serde_json::from_value::<TokenSchema>(value.clone())
             .ok()
             .filter(TokenSchema::has_fields)
     }
 
     /// 是否声明为 token 认证。
-    pub fn has_workbuddy_token_auth(&self) -> bool {
-        self.workbuddy_auth_type()
+    pub fn has_extension_token_auth(&self) -> bool {
+        self.extension_auth_type()
             .is_some_and(|t| t.eq_ignore_ascii_case("token"))
     }
 
@@ -479,7 +478,7 @@ pub struct ConnectorPackage {
     pub dir: PathBuf,
     pub mcp: Option<McpConfig>,
     pub cli: Option<CliConfig>,
-    /// `token-schema.json` 或内嵌 `x-workbuddy.auth.tokenSchema`（存在时）。
+    /// `token-schema.json` 或内嵌扩展元数据 `auth.tokenSchema`（存在时）。
     pub token_schema: Option<TokenSchema>,
     /// `skills/` 目录（存在时）。
     pub skills_dir: Option<PathBuf>,
@@ -568,7 +567,7 @@ pub fn load_token_schema(io: &dyn Environment, dir: &Path) -> Option<TokenSchema
     }
 }
 
-/// 从 `mcp.json` 的 `x-workbuddy.auth.tokenSchema` 提取内嵌表单定义。
+/// 从 `mcp.json` 扩展元数据的 `auth.tokenSchema` 提取内嵌表单定义。
 pub fn inline_token_schema(mcp: &McpConfig) -> Option<TokenSchema> {
     let mut entries: Vec<_> = mcp.mcp_servers.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -592,7 +591,7 @@ pub fn classify(
         let has_stdio = servers.iter().any(|s| s.is_stdio());
         let has_http = servers.iter().any(|s| s.is_http());
         let has_token_schema = token_schema.is_some_and(TokenSchema::has_fields);
-        let has_token_auth = servers.iter().any(|s| s.has_workbuddy_token_auth());
+        let has_token_auth = servers.iter().any(|s| s.has_extension_token_auth());
         if has_token_schema || has_token_auth || auth_mode.as_deref() == Some("token") {
             return ConnectorKind::McpToken;
         }
@@ -610,7 +609,7 @@ pub fn classify(
     ConnectorKind::CliOnly
 }
 
-/// 归一化 `cli.json` 的 env：展开 `$HOME`/`${HOME}`，并把 WorkBuddy 市场里的
+/// 归一化 `cli.json` 的 env：展开 `$HOME`/`${HOME}`，并把连接器市场里的
 /// `.../connectors-marketplace/connectors/<id>` 指到 Pointer 实际包目录。
 fn normalize_cli_env(cli: &mut CliConfig, io: &dyn Environment, dir: &Path, id: &str) {
     let home = io.home_root().to_string_lossy().to_string();
@@ -858,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn package_normalizes_cli_env_home_and_workbuddy_path() {
+    fn package_normalizes_cli_env_home_and_external_marketplace_path() {
         let dir = std::env::temp_dir().join(format!(
             "pointer-connector-cli-env-test-{}",
             std::process::id()
@@ -869,7 +868,7 @@ mod tests {
             dir.join(CLI_CONFIG_FILE),
             r#"{
                 "env": {
-                    "DEMO_CONNECTOR_HOME": "$HOME/.workbuddy/connectors-marketplace/connectors/demo",
+                    "DEMO_CONNECTOR_HOME": "$HOME/.external/connectors-marketplace/connectors/demo",
                     "DEMO_CONFIG_DIR": "${HOME}/.demo-cli"
                 },
                 "status": {"darwin": "echo ok", "linux": "echo ok", "win32": "echo ok"}
@@ -951,7 +950,7 @@ mod tests {
 
     #[test]
     fn parses_cloudbase_stdio_and_pre_auth() {
-        let raw = r#"{"mcpServers":{"cloudbase":{"command":"npx","args":["-y","@cloudbase/cloudbase-mcp@latest"],"timeout":60000,"runtime":{"type":"node","version":">=20"},"staticEnv":{"INTEGRATION_IDE":"WorkBuddy"}}},"preAuth":"cli"}"#;
+        let raw = r#"{"mcpServers":{"cloudbase":{"command":"npx","args":["-y","@cloudbase/cloudbase-mcp@latest"],"timeout":60000,"runtime":{"type":"node","version":">=20"},"staticEnv":{"INTEGRATION_IDE":"ExternalIDE"}}},"preAuth":"cli"}"#;
         let cfg = parse_mcp_config(raw).unwrap();
         assert_eq!(cfg.pre_auth.as_deref(), Some("cli"));
         let server = cfg.mcp_servers.get("cloudbase").unwrap();
@@ -961,7 +960,7 @@ mod tests {
         assert_eq!(server.runtime.as_ref().unwrap().runtime_type, "node");
         assert_eq!(
             server.static_env.get("INTEGRATION_IDE").map(String::as_str),
-            Some("WorkBuddy")
+            Some("ExternalIDE")
         );
         assert_eq!(
             classify(Some(&cfg), None, None, None),
@@ -1130,14 +1129,14 @@ mod tests {
     }
 
     #[test]
-    fn inline_workbuddy_token_schema_is_used_when_file_absent() {
+    fn inline_extension_token_schema_is_used_when_file_absent() {
         let raw = r#"{
           "mcpServers": {
             "demo": {
               "type": "streamableHttp",
               "url": "https://example.test/mcp",
               "headers": {"Authorization": "Bearer ${DEMO_TOKEN}"},
-              "x-workbuddy": {
+              "x-extension": {
                 "auth": {
                   "type": "token",
                   "tokenSchema": {

@@ -779,7 +779,6 @@ def build_manifest(
         lines.append("")
     # Metadata: keep source fields that Pointer has no first-class slot for.
     meta: dict[str, Any] = {
-        "source": "workbuddy-expert",
         "workbuddyName": plugin_json.get("name"),
         "categoryId": plugin_json.get("categoryId"),
         "tags": plugin_json.get("tags"),

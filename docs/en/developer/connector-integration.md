@@ -37,7 +37,7 @@ Key rules:
 
 | Kind | Detection | Auth path |
 |------|-----------|-----------|
-| `mcp-token` | `token-schema.json`, inline `x-workbuddy.auth.tokenSchema`, `x-workbuddy.auth.type=token`, or `authMode=token` | Render token form → save encrypted locally → resolve `${KEY}` in headers/env/url |
+| `mcp-token` | `token-schema.json`, inline extension `auth.tokenSchema`, `auth.type=token`, or `authMode=token` | Render token form → save encrypted locally → resolve `${KEY}` in headers/env/url |
 | `mcp-oauth` | HTTP MCP server without static-header metadata | 401 discovery → RFC 9728 → RFC 8414/OIDC → RFC 7591 dynamic registration → PKCE S256 → loopback callback |
 | `mcp-server-side` | HTTP MCP with `staticHeaders`, or market metadata `auth_mode=server-side` | Static header / server-side auth; an HTTP endpoint returning 401 may still go through OAuth |
 | `mcp-stdio-cli` | stdio MCP server | CLI pre-auth (`preAuth: "cli"`), then stdio MCP |
@@ -84,8 +84,8 @@ Reference the same `${KEY}` from `mcp.json`:
 
 Flow and rules:
 
-- Pointer reads `token-schema.json`; if absent, it falls back to `mcpServers.*.x-workbuddy.auth.tokenSchema`.
-- A schema with fields, `x-workbuddy.auth.type: "token"`, or `authMode: "token"` classifies the connector as `mcp-token` instead of OAuth.
+- Pointer reads `token-schema.json`; if absent, it falls back to the extension's `auth.tokenSchema` under `mcpServers.*`.
+- A schema with fields, extension `auth.type: "token"`, or `authMode: "token"` classifies the connector as `mcp-token` instead of OAuth.
 - The settings page renders the schema fields; saving writes values to the encrypted `secret_store` (scope `connector:<id>`) and enables the connector.
 - Only schema-declared keys are accepted; omitted keys keep their existing values, empty values clear optional fields, and required fields cannot be cleared.
 - `${KEY}` / `${secrets.KEY}` resolve in `headers`, `env`, and `url`; missing values fail closed.

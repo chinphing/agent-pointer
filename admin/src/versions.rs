@@ -327,16 +327,9 @@ fn extract_plugin_preview(bytes: &[u8]) -> Result<Option<PluginPreview>> {
     let is_expert = manifest
         .metadata
         .as_ref()
-        .and_then(|meta| {
-            if meta.get("source").and_then(|v| v.as_str()) == Some("workbuddy-expert") {
-                Some(true)
-            } else {
-                meta.get("expertType")
-                    .and_then(|v| v.as_str())
-                    .map(|t| !t.trim().is_empty())
-            }
-        })
-        .unwrap_or(false);
+        .and_then(|meta| meta.get("expertType"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.trim().is_empty());
 
     let tags = plugin_prompt_list(&manifest, "tags", 3);
     let quick_prompts = plugin_prompt_list(&manifest, "quickPrompts", 6);
@@ -1285,7 +1278,6 @@ description = "专家简介"
 path = "skills/"
 
 [metadata]
-source = "workbuddy-expert"
 tags = "[{\"zh\":\"精益创业\",\"en\":\"Lean Startup\"}]"
 quickPrompts = "[{\"zh\":\"帮我评估想法\",\"en\":\"Validate my idea\"}]"
 defaultInitPrompt = "{\"zh\":\"默认问题\",\"en\":\"Default prompt\"}"
@@ -1413,7 +1405,7 @@ version = "1.0.0"
 description = "专家简介"
 
 [metadata]
-source = "workbuddy-expert"
+expertType = "agent"
 tags = "[{\"zh\":\"标签\",\"en\":\"Tag\"}]"
 quickPrompts = "[{\"zh\":\"示例问题\",\"en\":\"Example\"}]"
 "#;

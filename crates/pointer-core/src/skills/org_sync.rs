@@ -2168,11 +2168,11 @@ mod tests {
         {
             let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
             let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file("workbuddy.demo/pointer-plugin.toml", opts)
+            zw.start_file("demo.expert/pointer-plugin.toml", opts)
                 .unwrap();
             zw.write_all(
                 r#"[plugin]
-id = "workbuddy.demo"
+id = "demo.expert"
 name = "演示专家"
 version = "1.0.0"
 api_version = "v1"
@@ -2182,7 +2182,6 @@ description = "演示专家简介"
 path = "skills/"
 
 [metadata]
-source = "workbuddy-expert"
 tags = '[{"zh":"演示","en":"Demo"}]'
 quickPrompts = '[{"zh":"帮我看看","en":"Help me"}]'
 defaultInitPrompt = '{"zh":"开始演示","en":"Start demo"}'
@@ -2191,7 +2190,7 @@ expertType = "agent"
                 .as_bytes(),
             )
             .unwrap();
-            zw.start_file("workbuddy.demo/skills/demo-kb/SKILL.md", opts)
+            zw.start_file("demo.expert/skills/demo-kb/SKILL.md", opts)
                 .unwrap();
             zw.write_all(
                 "---\nname: demo-kb\ndescription: 演示技能\n---\n# body\n".as_bytes(),
@@ -2922,12 +2921,12 @@ expertType = "agent"
         assert!(read_catalog_recommended(PackageKind::Plugin).is_empty());
 
         let mut plugin_catalog = catalog_with(vec![]);
-        plugin_catalog.recommended = vec!["workbuddy.ui-designer".into()];
+        plugin_catalog.recommended = vec!["demo.designer".into()];
         write_metadata_cache(PackageKind::Plugin, &plugin_catalog)
             .expect("write plugin metadata");
         assert_eq!(
             read_catalog_recommended(PackageKind::Plugin),
-            vec!["workbuddy.ui-designer".to_string()]
+            vec!["demo.designer".to_string()]
         );
     }
 
@@ -3833,11 +3832,11 @@ expertType = "agent"
     fn catalog_item_deserializes_shipped_plugin_preview() {
         let raw = r#"{
             "plugins": [{
-                "slug": "workbuddy.demo",
+                "slug": "demo.expert",
                 "name": "演示专家",
                 "version": "1.0.0",
                 "hash": "h1",
-                "url": "/auth/partner/plugins/workbuddy.demo/1.0.0/download",
+                "url": "/auth/partner/plugins/demo.expert/1.0.0/download",
                 "preview": {
                     "description": "演示专家简介",
                     "tags": [{"zh": "演示", "en": "Demo"}],
@@ -3885,15 +3884,15 @@ expertType = "agent"
         let zip = demo_plugin_zip();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/auth/partner/plugins/workbuddy.demo/1.0.0/download"))
+            .and(path("/auth/partner/plugins/demo.expert/1.0.0/download"))
             .and(header("authorization", "Bearer test-token"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
             .expect(1)
             .mount(&server)
             .await;
 
-        let mut item = remote("workbuddy.demo", "h1");
-        item.url = "/auth/partner/plugins/workbuddy.demo/1.0.0/download".into();
+        let mut item = remote("demo.expert", "h1");
+        item.url = "/auth/partner/plugins/demo.expert/1.0.0/download".into();
         let plugin_cache = org_plugins_cache_dir().expect("plugin cache");
         write_catalog_cache(&plugin_cache, &catalog_with(vec![item])).expect("write catalog");
 
@@ -3914,14 +3913,14 @@ expertType = "agent"
         });
         auth.set_request_base_for_test(&server.uri());
 
-        let preview = preview_package(&auth, PackageKind::Plugin, "workbuddy.demo")
+        let preview = preview_package(&auth, PackageKind::Plugin, "demo.expert")
             .await
             .expect("preview");
         assert_eq!(preview.description, "演示专家简介");
         assert_eq!(preview.tags.len(), 1);
         assert_eq!(preview.skills.len(), 1);
         // 预览只下载解析，不落到已安装缓存目录。
-        assert!(!plugin_cache.join("workbuddy.demo").exists());
+        assert!(!plugin_cache.join("demo.expert").exists());
 
         crate::storage::clear_test_app_data_dir();
         drop(_guard);

@@ -10,7 +10,7 @@
 
 | 类型 | 测试目标 | 关键点 |
 |---|---|---|
-| MCP token | `itjuzi-mcp` | `token-schema.json` / 内嵌 `x-workbuddy.auth.tokenSchema`；`mcp-token` 分类；表单保存到 `secret_store`；headers/env/url 占位符解析 |
+| MCP token | `itjuzi-mcp` | `token-schema.json` / 内嵌扩展字段 `auth.tokenSchema`；`mcp-token` 分类；表单保存到 `secret_store`；headers/env/url 占位符解析 |
 | MCP OAuth | `getnote`、`tencent-map-guide` | 401 `WWW-Authenticate` → `resource_metadata` → OAuth 元数据 → PKCE/loopback；`mcp__server__tool` 命名 |
 | MCP server-side / header | `qcc-company`、`fbs-connector` | server-side 工具面；`staticHeaders`、`disabledTools`、多工具 |
 | stdio MCP + CLI preAuth | `cloudbase`、`zspace-nas` | `mcp.json` 的 `command/args/staticEnv/runtime`；`cli.json` 的 init/auth/status |
@@ -37,7 +37,7 @@
 
 ## 3. 模块
 
-- `connectors/manifest.rs`：解析 `mcp.json`（`mcpServers` 的 HTTP/stdio、`headers`、`staticHeaders`、`staticEnv`、`timeout`、`disabledTools`、`oauth`、`runtime`）、`cli.json`（`init`、`versionCheck`、`auth`、`status`、`unAuth`、`authUrlDomain`）和 `token-schema.json`（或内嵌 `x-workbuddy.auth.tokenSchema`），按包内容 + 市场元数据分 5 类；token 连接器归为 `mcp-token`。
+- `connectors/manifest.rs`：解析 `mcp.json`（`mcpServers` 的 HTTP/stdio、`headers`、`staticHeaders`、`staticEnv`、`timeout`、`disabledTools`、`oauth`、`runtime`）、`cli.json`（`init`、`versionCheck`、`auth`、`status`、`unAuth`、`authUrlDomain`）和 `token-schema.json`（或内嵌扩展字段 `auth.tokenSchema`），按包内容 + 市场元数据分 5 类；token 连接器归为 `mcp-token`。
 - `connectors/registry.rs`：扫描包目录、按用户启用/禁用、持久化 `connector-states.json`、写合并 `mcp.json`；`ConnectorView`（含 `tokenSchema` / `tokenConfigured`）；加载/注销连接器 `skills/`。
 - `connectors/runtime.rs`：MCP 连接与工具注册（`mcp__<connector>__<tool>`）、`disabledTools` 过滤、header/env/url 占位符解析（`${NAME}` / `${secrets.NAME}`，缺任一变量 fail closed）、OAuth Bearer 注入。
 - `connectors/oauth.rs`：401 `WWW-Authenticate` 发现（兼容 `resource_metadata` / `resource_metadata_uri`、相对路径）、受保护资源元数据（无 `WWW-Authenticate` 时回退 RFC 9728 `.well-known`）、授权服务器元数据（RFC 8414 路径插入 + OIDC 回退）、RFC 7591 动态客户端注册（按 `redirect_uri` 复用/重新注册）、PKCE S256、loopback 回调、code 交换、refresh、token/客户端/元数据加密存储；`probe_mcp_endpoint` 用 `initialize` 区分免 OAuth / 需 OAuth（SSE 端点 POST 405 时回退 GET SSE 流探测）；`start_authorization` / `complete_authorization` / `authorize_connector` 高层流程。

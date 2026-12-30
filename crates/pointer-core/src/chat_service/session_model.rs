@@ -427,7 +427,7 @@ mod tests {
         );
         apply_session_agent_model_defaults(
             &mut settings,
-            Some("workbuddy.3d-modeling:3d-modeling"),
+            Some("demo.expert:3d-modeling"),
             None,
         );
         assert_eq!(settings.active_provider_id, "openai");

@@ -736,10 +736,10 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
               :src="connectorAvatarFor(entry.connector)"
             />
             <span class="min-w-0 flex-1 truncate font-medium">{{ entry.name }}</span>
+            <Check v-if="entry.connector.enabled" class="h-3.5 w-3.5 shrink-0 text-muted" />
             <span class="shrink-0 whitespace-nowrap text-[10.5px] text-muted">
               {{ connectorStatusLabel(entry.connector) }}
             </span>
-            <Check v-if="entry.connector.enabled" class="h-3.5 w-3.5 shrink-0 text-muted" />
           </button>
 
           <div

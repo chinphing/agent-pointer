@@ -217,6 +217,11 @@ describe('composer add menu', () => {
     expect(menu).toContain("emit('openConnectors')")
     // 已连接只是状态，不应把整行钉成选中态。
     expect(menu).not.toContain("isConnectorConnected(entry.connector) ? 'composer-dropdown-item-active'")
+    // 对号在状态文字前面，保证各行状态文字右对齐。
+    const checkIdx = menu.indexOf('<Check v-if="entry.connector.enabled"')
+    const statusIdx = menu.indexOf('connectorStatusLabel(entry.connector)')
+    expect(checkIdx).toBeGreaterThan(-1)
+    expect(statusIdx).toBeGreaterThan(checkIdx)
   })
 
   it('authorizes connectors directly from the menu instead of jumping to settings', () => {

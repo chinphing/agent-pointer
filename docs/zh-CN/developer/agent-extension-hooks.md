@@ -381,6 +381,9 @@ effective=fanwei1（工作区仍用 local-admin）`。
 
 模型可调用内置工具 `trigger_plugin_hooks`，参数 `{"plugin":"<id 或目录名>"}`：
 
+- 默认关闭：需在 `pointer-server.toml` 设置 `[server].trigger_plugin_hooks_enabled = true`
+  （或环境变量 `POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED=true`）才注册该工具并注入提示词；
+  关闭时不注册工具，模型看不到其定义与提示词。
 - 只扫描 `server_dir` 下的 server scope 插件；按 manifest `[plugin].id` 或目录名匹配。
 - 只执行 `PostUserLogin` 中 `ondemand: true` 的条目；没有则返回错误。
 - 审批由目标插件的 ondemand 条目自己决定：任一条目 `requires_approval: true` 则本次调用

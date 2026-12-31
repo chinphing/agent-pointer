@@ -4,7 +4,7 @@ schema:
   properties:
     plugin:
       type: string
-      description: 服务端插件 id 或目录名
+      description: Server-scope plugin id or directory name
   required:
     - plugin
   additionalProperties: false
@@ -12,11 +12,9 @@ schema:
 
 ### `trigger_plugin_hooks`
 
-主动触发一个服务端作用域插件中声明了 `ondemand: true` 的 `PostUserLogin` hook。
+Trigger an on-demand `PostUserLogin` hook declared by a server-scope plugin.
 
-- 只能触发 server scope 插件；用户级/工作区级插件不可触发
-- 插件没有 `ondemand: true` 的 hook 时会返回错误
-- 执行环境与登录后 hook 一致：宿主进程、用户默认工作区、`POINTER_USER_ID` / `POINTER_USER_KEY` / `POINTER_WORKSPACE`
-- 返回每条 hook 的 `exit_code`、`timed_out`、`duration_ms`、`stdout`、`stderr`、`error`
+Call this tool **only when the user explicitly asks to trigger a plugin hook and specifies the plugin id**. Do not call it proactively, infer the request from setup or configuration steps, or choose a plugin on the user's behalf.
 
-参数 `plugin` 可以是插件 manifest 的 `[plugin].id`，也可以是服务端插件目录名。
+- `plugin`: the plugin's manifest id (`[plugin].id`) or its server plugin directory name
+- Returns one result per executed hook: `command`, `ok`, `exit_code`, `timed_out`, `duration_ms`, `stdout`, `stderr`, and `error`

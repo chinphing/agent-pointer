@@ -140,6 +140,11 @@ struct ServerSection {
     /// `POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL`. Default false.
     #[serde(default)]
     forbid_session_user_id_in_terminal: Option<bool>,
+    /// When true, register the `trigger_plugin_hooks` tool and inject its
+    /// prompt. Default false (the tool is hidden from the model). Maps to
+    /// `POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED`.
+    #[serde(default)]
+    trigger_plugin_hooks_enabled: Option<bool>,
     /// Browser CORS origins. Empty (default) disables the CORS layer
     /// (same-origin only). `["*"]` mirrors any request Origin and allows
     /// credentials. Other values are an exact-match allowlist.
@@ -1105,6 +1110,12 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
             if enabled { "true" } else { "false" }.to_string(),
         ));
     }
+    if let Some(enabled) = parsed.server.trigger_plugin_hooks_enabled {
+        pairs.push((
+            "POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED".to_string(),
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
+    }
     if !parsed.server.cors_origins.is_empty() {
         let joined = parsed
             .server
@@ -1295,6 +1306,14 @@ pub fn sse_padding_interval_ms() -> u64 {
 /// Server-only (`pointer-server.toml` / env). Defaults to `false` (desktop never sets this).
 pub fn forbid_session_user_id_in_terminal() -> bool {
     std::env::var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+/// Whether to register the `trigger_plugin_hooks` tool and inject its prompt.
+/// Server-only (`pointer-server.toml` / env). Defaults to `false`.
+pub fn trigger_plugin_hooks_enabled() -> bool {
+    std::env::var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
 }
@@ -2049,6 +2068,39 @@ forbid_session_user_id_in_terminal = true
         std::env::set_var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL", "false");
         assert!(!forbid_session_user_id_in_terminal());
         std::env::remove_var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL");
+    }
+
+    #[test]
+    fn toml_maps_trigger_plugin_hooks_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[server]
+trigger_plugin_hooks_enabled = true
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let map: HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn trigger_plugin_hooks_enabled_defaults_off() {
+        let _guard = env_guard();
+        std::env::remove_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED");
+        assert!(!trigger_plugin_hooks_enabled());
+        std::env::set_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED", "true");
+        assert!(trigger_plugin_hooks_enabled());
+        std::env::set_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED", "false");
+        assert!(!trigger_plugin_hooks_enabled());
+        std::env::remove_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED");
     }
 
     #[test]

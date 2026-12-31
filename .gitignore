@@ -49,6 +49,10 @@ cases/
 # Scratch UI crops from debugging sessions.
 .tmp-ui/
 
+# 本地调试与 E2E 临时产物（截图、抓包、临时脚本）
+.e2e/
+.tmp/
+
 # locate_fixture 的本地 API key（模板是 env.example，见 README）
 crates/pointer-core/tests/locate_fixture/.env
 

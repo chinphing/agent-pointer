@@ -300,7 +300,7 @@ let extensions = Arc::new(registry);
 {
   "hooks": {
     "PostUserLogin": [
-      { "command": "bin/on-login.sh", "timeout_ms": 15000 }
+      { "command": "bin/on-login.sh", "timeout_ms": 15000, "ondemand": true }
     ]
   }
 }
@@ -308,6 +308,8 @@ let extensions = Arc::new(registry);
 
 - `command`：相对插件根目录（或绝对路径）。脚本必须存在；unix 下还要求可执行。
 - `timeout_ms`：单次执行超时，缺省 30s。
+- `ondemand`：默认 `false`；为 `true` 时除登录后正常派发外，还允许模型调用
+  `trigger_plugin_hooks` 主动触发（仅 server scope 的 `PostUserLogin` 条目生效）。
 - `matcher` / `fail_closed` 沿用同一结构，但对登录后钩子无意义（登录不是工具调用，
   没有「阻断」这个结果）。
 - **用户级 / 工作区级插件声明了 `PostUserLogin` 会被忽略并 warn**：登录发生在任何
@@ -363,5 +365,16 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
 
 所以管理员设 `SESSION_USER_ID=fanwei1` 后，钩子用 `fanwei1` 的身份登录外部系统，但 token
 仍写进管理员自己的容器（`local-admin` 的工作区）——写进被覆盖者的树，管理员读不到。
+
+### 12.6 主动触发 `trigger_plugin_hooks`
+
+模型可调用内置工具 `trigger_plugin_hooks`，参数 `{"plugin":"<id 或目录名>"}`：
+
+- 只扫描 `server_dir` 下的 server scope 插件；按 manifest `[plugin].id` 或目录名匹配。
+- 只执行 `PostUserLogin` 中 `ondemand: true` 的条目；没有则返回错误。
+- 执行环境与登录后钩子一致：宿主进程、用户默认工作区、`POINTER_*` 环境变量、
+  `--user-id/--workspace` 参数与 `timeout_ms`。
+- 返回每条 hook 的 `exit_code` / `timed_out` / `duration_ms` / `stdout` / `stderr` / `error`。
+- 工具为 high risk、需要审批，且只对显式加入 `allowTools` 的 agent 可见（内置 general 已加入）。
 覆盖生效时打一条 INFO：`login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
 effective=fanwei1（工作区仍用 local-admin）`。

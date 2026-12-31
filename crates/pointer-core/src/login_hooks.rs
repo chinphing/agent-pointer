@@ -60,6 +60,19 @@ impl LoginHookOutcome {
     }
 }
 
+/// 主动触发（`trigger_plugin_hooks`）的单条 hook 执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginHookOutcome {
+    pub plugin_id: String,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u128,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // 派发
 // ---------------------------------------------------------------------------
@@ -202,7 +215,16 @@ struct LoginHookJob {
     env: Vec<(String, String)>,
 }
 
-async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
+struct HookRunResult {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    duration_ms: u128,
+    stdout: String,
+    stderr: String,
+    error: Option<String>,
+}
+
+async fn run_hook_job(job: &LoginHookJob) -> Option<HookRunResult> {
     let semaphore = login_hook_semaphore();
     // 信号量只在进程退出时关闭，拿不到许可意味着运行时正在收尾。
     let Ok(_permit) = semaphore.acquire().await else {
@@ -228,69 +250,201 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
     })
     .await;
     let duration_ms = started.elapsed().as_millis();
+    Some(match result {
+        Ok(out) => HookRunResult {
+            exit_code: out.code,
+            timed_out: out.timed_out,
+            duration_ms,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            error: None,
+        },
+        Err(error) => HookRunResult {
+            exit_code: None,
+            timed_out: false,
+            duration_ms,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: Some(format!("{error:#}")),
+        },
+    })
+}
+
+async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
+    let run = run_hook_job(&job).await?;
     // 日志里两个身份同时出现：真实登录用户决定工作区，effective 只是登录身份。
     let login_user = job.login_user_id.as_str();
     let effective_user = job.user_id.as_str();
-    match result {
-        Ok(out) => {
-            let stdout = out.stdout.trim();
-            let stderr = out.stderr.trim();
-            if !stdout.is_empty() {
-                log::info!(
-                    "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} stdout: {stdout}",
-                    job.plugin_id
-                );
-            }
-            if !stderr.is_empty() {
+    let stdout = run.stdout.trim();
+    let stderr = run.stderr.trim();
+    if !stdout.is_empty() {
+        log::info!(
+            "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} stdout: {stdout}",
+            job.plugin_id
+        );
+    }
+    if !stderr.is_empty() {
+        log::warn!(
+            "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} stderr: {stderr}",
+            job.plugin_id
+        );
+    }
+    if let Some(error) = &run.error {
+        log::warn!(
+            "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} 执行失败（不影响登录）: {error}",
+            job.plugin_id
+        );
+    }
+    let outcome = LoginHookOutcome {
+        plugin_id: job.plugin_id.clone(),
+        command: job.command.clone(),
+        exit_code: run.exit_code,
+        timed_out: run.timed_out,
+        duration_ms: run.duration_ms,
+    };
+    if outcome.failed() {
+        log::warn!(
+            "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} 失败（不影响登录）exit={:?} timed_out={} duration_ms={}",
+            job.plugin_id,
+            run.exit_code,
+            run.timed_out,
+            run.duration_ms
+        );
+    }
+    // 审计：每次执行一条（两个身份 / 插件 / 退出码 / 耗时）。
+    log::info!(
+        "login_hooks: audit login_user={login_user} effective_user={effective_user} plugin={} command={} exit={:?} timed_out={} duration_ms={}",
+        job.plugin_id,
+        job.command,
+        run.exit_code,
+        run.timed_out,
+        run.duration_ms
+    );
+    Some(outcome)
+}
+
+async fn execute_ondemand_hook(job: LoginHookJob) -> Option<PluginHookOutcome> {
+    let run = run_hook_job(&job).await?;
+    let login_user = job.login_user_id.as_str();
+    let effective_user = job.user_id.as_str();
+    if let Some(error) = &run.error {
+        log::warn!(
+            "trigger_plugin_hooks: plugin={} login_user={login_user} effective_user={effective_user} 执行失败: {error}",
+            job.plugin_id
+        );
+    }
+    log::info!(
+        "trigger_plugin_hooks: audit login_user={login_user} effective_user={effective_user} plugin={} command={} exit={:?} timed_out={} duration_ms={}",
+        job.plugin_id,
+        job.command,
+        run.exit_code,
+        run.timed_out,
+        run.duration_ms
+    );
+    Some(PluginHookOutcome {
+        plugin_id: job.plugin_id,
+        command: job.command,
+        exit_code: run.exit_code,
+        timed_out: run.timed_out,
+        duration_ms: run.duration_ms,
+        stdout: run.stdout,
+        stderr: run.stderr,
+        error: run.error,
+    })
+}
+
+/// 通过 `trigger_plugin_hooks` 主动触发服务端插件中 `ondemand: true` 的
+/// `PostUserLogin` hook。只匹配 server scope，按 manifest id 或目录名匹配。
+pub async fn trigger_plugin_hooks(
+    plugin: &str,
+    login_user_id: &str,
+) -> Result<Vec<PluginHookOutcome>> {
+    let server_dir = crate::plugins::server_plugins_dir()?;
+    trigger_plugin_hooks_in(&server_dir, plugin, login_user_id).await
+}
+
+/// [`trigger_plugin_hooks`] 的可注入目录版本（单测用）。
+pub async fn trigger_plugin_hooks_in(
+    server_dir: &Path,
+    plugin: &str,
+    login_user_id: &str,
+) -> Result<Vec<PluginHookOutcome>> {
+    let plugin = plugin.trim();
+    if plugin.is_empty() {
+        bail!("插件名不能为空");
+    }
+    let login_user = login_user_id.trim().to_string();
+    if login_user.is_empty() {
+        bail!("当前会话没有用户身份，无法触发服务端插件 hook");
+    }
+
+    let host = crate::env::process_io();
+    let mut matches: Vec<(PathBuf, String)> = Vec::new();
+    for dir in crate::plugins::discover_server_plugin_dirs(server_dir)? {
+        let dir_name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let manifest = match crate::plugins::load_manifest(host.as_ref(), &dir) {
+            Ok((manifest, _)) => manifest,
+            Err(error) => {
                 log::warn!(
-                    "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} stderr: {stderr}",
-                    job.plugin_id
+                    "trigger_plugin_hooks: 跳过解析失败的插件 {}: {error:#}",
+                    dir.display()
                 );
+                continue;
             }
-            let outcome = LoginHookOutcome {
-                plugin_id: job.plugin_id.clone(),
-                command: job.command.clone(),
-                exit_code: out.code,
-                timed_out: out.timed_out,
-                duration_ms,
-            };
-            if outcome.failed() {
-                log::warn!(
-                    "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} 失败（不影响登录）exit={:?} timed_out={} duration_ms={duration_ms}",
-                    job.plugin_id,
-                    out.code,
-                    out.timed_out
-                );
-            }
-            // 审计：每次执行一条（两个身份 / 插件 / 退出码 / 耗时）。
-            log::info!(
-                "login_hooks: audit login_user={login_user} effective_user={effective_user} plugin={} command={} exit={:?} timed_out={} duration_ms={duration_ms}",
-                job.plugin_id,
-                job.command,
-                out.code,
-                out.timed_out
-            );
-            Some(outcome)
-        }
-        Err(error) => {
-            log::warn!(
-                "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} 执行失败（不影响登录）: {error:#}",
-                job.plugin_id
-            );
-            log::info!(
-                "login_hooks: audit login_user={login_user} effective_user={effective_user} plugin={} command={} exit=None timed_out=false duration_ms={duration_ms}",
-                job.plugin_id,
-                job.command
-            );
-            Some(LoginHookOutcome {
-                plugin_id: job.plugin_id,
-                command: job.command,
-                exit_code: None,
-                timed_out: false,
-                duration_ms,
-            })
+        };
+        if dir_name == plugin || manifest.plugin.id == plugin {
+            matches.push((dir, manifest.plugin.id));
         }
     }
+    if matches.is_empty() {
+        bail!("未找到服务端插件 `{plugin}`（仅支持 server scope 插件）");
+    }
+    if matches.len() > 1 {
+        let ids: Vec<String> = matches.iter().map(|(_, id)| id.clone()).collect();
+        bail!("插件名 `{plugin}` 匹配到多个服务端插件: {}", ids.join(", "));
+    }
+    let (plugin_dir, plugin_id) = matches.remove(0);
+    let entries: Vec<HookEntry> = cached_login_hooks(&plugin_dir)
+        .into_iter()
+        .filter(|entry| entry.ondemand)
+        .collect();
+    if entries.is_empty() {
+        bail!(
+            "服务端插件 `{plugin_id}` 没有允许主动触发的 hook（PostUserLogin 条目需设置 ondemand: true）"
+        );
+    }
+
+    let user_id = effective_session_user_id(&login_user);
+    let workspace = default_user_workspace(&login_user)?;
+    let env = hook_env(&user_id, &login_user, &workspace);
+    let workspace_arg = workspace.to_string_lossy().to_string();
+    let mut outcomes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let job = LoginHookJob {
+            plugin_id: plugin_id.clone(),
+            command: entry.command.clone(),
+            plugin_dir: plugin_dir.clone(),
+            timeout_ms: entry.timeout(),
+            login_user_id: login_user.clone(),
+            user_id: user_id.clone(),
+            args: vec![
+                "--user-id".to_string(),
+                user_id.clone(),
+                "--workspace".to_string(),
+                workspace_arg.clone(),
+            ],
+            cwd: workspace.clone(),
+            env: env.clone(),
+        };
+        if let Some(outcome) = execute_ondemand_hook(job).await {
+            outcomes.push(outcome);
+        }
+    }
+    Ok(outcomes)
 }
 
 fn login_hook_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
@@ -1239,6 +1393,94 @@ mod tests {
             format!("{err:#}").contains("missing.sh"),
             "错误应点明缺失的脚本: {err:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trigger_plugin_hooks_runs_only_ondemand_entries_with_login_env() {
+        let _iso = isolate();
+        let root = tempfile::tempdir().unwrap();
+        let plugin = write_plugin(
+            root.path(),
+            "cwpt-login",
+            r#"{"hooks":{"PostUserLogin":[
+                {"command":"bin/ondemand.sh","ondemand":true},
+                {"command":"bin/login-only.sh"}
+            ]}}"#,
+        );
+        write_script(
+            &plugin,
+            "bin/ondemand.sh",
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$POINTER_USER_ID\" \"$POINTER_USER_KEY\" \"$POINTER_WORKSPACE\" \"$1\" > \"$POINTER_WORKSPACE/ondemand.txt\"\necho ondemand-ok\n",
+        );
+        write_script(
+            &plugin,
+            "bin/login-only.sh",
+            "#!/bin/sh\necho bad > \"$POINTER_WORKSPACE/login-only.txt\"\n",
+        );
+
+        let outcomes = trigger_plugin_hooks_in(root.path(), "cwpt-login", "user-1")
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].plugin_id, "cwpt-login");
+        assert_eq!(outcomes[0].command, "bin/ondemand.sh");
+        assert_eq!(outcomes[0].exit_code, Some(0));
+        assert!(!outcomes[0].timed_out);
+        assert!(outcomes[0].stdout.contains("ondemand-ok"));
+
+        let workspace = default_user_workspace("user-1").unwrap();
+        let content = fs::read_to_string(workspace.join("ondemand.txt")).unwrap();
+        assert!(content.contains("user-1"), "content={content}");
+        assert!(content.contains("--user-id"), "content={content}");
+        assert!(!workspace.join("login-only.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trigger_plugin_hooks_rejects_plugin_without_ondemand() {
+        let _iso = isolate();
+        let root = tempfile::tempdir().unwrap();
+        let plugin = write_plugin(
+            root.path(),
+            "cwpt-login",
+            r#"{"hooks":{"PostUserLogin":[{"command":"bin/login.sh"}]}}"#,
+        );
+        write_script(&plugin, "bin/login.sh", "#!/bin/sh\necho ok\n");
+
+        let err = trigger_plugin_hooks_in(root.path(), "cwpt-login", "user-1")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ondemand"),
+            "错误应提示需要 ondemand: true: {err:#}"
+        );
+
+        let err = trigger_plugin_hooks_in(root.path(), "missing", "user-1")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("未找到服务端插件"),
+            "错误应提示插件不存在: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_user_login_still_runs_ondemand_entries() {
+        let _iso = isolate();
+        let root = tempfile::tempdir().unwrap();
+        let plugin = write_plugin(
+            root.path(),
+            "cwpt-login",
+            r#"{"hooks":{"PostUserLogin":[{"command":"bin/run.sh","ondemand":true}]}}"#,
+        );
+        write_script(&plugin, "bin/run.sh", "#!/bin/sh\necho login-ok\n");
+
+        let outcomes = run_post_user_login_hooks(root.path(), "user-1").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].command, "bin/run.sh");
+        assert_eq!(outcomes[0].exit_code, Some(0));
     }
 }
 

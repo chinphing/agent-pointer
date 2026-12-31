@@ -52,7 +52,7 @@ my-plugin/
 └── .mcp.json                  # 可选：MCP 声明（Claude 约定，P2）
 ```
 
-插件 id 是**反向域名**（`com.example.demo`）。
+插件 id 是**简单 slug**（`cwpt-login`）或**反向域名**（`com.example.demo`）。
 自行导入的插件落在用户目录
 `.pointer/plugins/user/<id>/`（沙箱 guest：`/home/pointer/.pointer/plugins/user/<id>/`）；
 企业下发物化到 `.pointer/plugins/org/<id>/`；系统拷贝在 `.pointer/plugins/system/`。
@@ -64,7 +64,7 @@ my-plugin/
 ```toml
 # ── 必填段 ──────────────────────────────────────────────
 [plugin]
-id = "com.example.demo"        # 反向域名，全局唯一，仅小写字母/数字/连字符/点
+id = "com.example.demo"        # 简单 slug 或反向域名，全局唯一，仅小写字母/数字/连字符/点
 name = "示例插件"               # 必填
 version = "1.0.0"              # 必填
 api_version = "v1"             # 可选，默认 v1（当前仅支持 v1）
@@ -126,7 +126,7 @@ original = "…"
 
 ### 校验规则（不符合会被标记 `rejected`，无法启用）
 
-- `[plugin].id` 必须是反向域名，非空；
+- `[plugin].id` 必须是简单 slug（如 `cwpt-login`）或反向域名，非空；
 - `name` / `version` 非空；`api_version` 仅支持 `v1`；
 - `[[tools.tool]]` **必须有 `exec`**（sidecar 或 mcp server 二选一）；
 - `exec.transport` 仅 `sidecar` | `mcp`；`mcp` 时必须指定 `exec.server`（引用 `[[mcp_servers.server]].name`）；
@@ -140,7 +140,7 @@ original = "…"
 # 1. 建目录
 mkdir -p ~/dev/my-plugin/{skills/hello,agents/worker,rules,bin}
 
-# 2. 写清单（见上节，id 用反向域名）
+# 2. 写清单（见上节，id 用简单 slug 或反向域名）
 cat > ~/dev/my-plugin/pointer-plugin.toml <<'EOF'
 [plugin]
 id = "com.example.demo"
@@ -275,7 +275,7 @@ enabled → uninstall（卸载：删目录 + 清授权 + 移除技能）
 禁用插件不清理启用列表，重新启用即恢复；卸载会清理。
 
 **Q: 为什么我的插件被标记 rejected？**
-最常见：`[plugin].id` 不是反向域名、工具缺 `exec`、`exec.transport` 不是 `sidecar`/`mcp`、`risk_level` 非法。
+最常见：`[plugin].id` 不是简单 slug/反向域名、工具缺 `exec`、`exec.transport` 不是 `sidecar`/`mcp`、`risk_level` 非法。
 导入报告会给出具体原因。
 
 **Q: 我的技能目录为什么没生效？**

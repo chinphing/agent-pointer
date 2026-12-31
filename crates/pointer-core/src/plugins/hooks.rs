@@ -84,6 +84,10 @@ pub(crate) struct HookEntry {
     /// 单次执行超时（毫秒）。缺省 [`DEFAULT_HOOK_TIMEOUT_MS`]。
     #[serde(default)]
     pub(crate) timeout_ms: Option<u64>,
+    /// 是否允许通过 `trigger_plugin_hooks` 主动触发；默认 false。
+    /// 仅 server scope 的 `PostUserLogin` 条目生效，不改变登录后正常派发。
+    #[serde(default)]
+    pub(crate) ondemand: bool,
 }
 
 impl HookEntry {
@@ -1023,6 +1027,21 @@ path = "hooks/"
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn parse_ondemand_defaults_false_and_reads_true() {
+        let without: HooksFile = serde_json::from_str(
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.py"}]}}"#,
+        )
+        .unwrap();
+        assert!(!without.hooks.PostUserLogin[0].ondemand);
+
+        let with: HooksFile = serde_json::from_str(
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.py","ondemand":true}]}}"#,
+        )
+        .unwrap();
+        assert!(with.hooks.PostUserLogin[0].ondemand);
     }
 
     #[test]

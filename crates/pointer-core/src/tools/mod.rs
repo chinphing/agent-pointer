@@ -18,6 +18,7 @@ pub mod run_subagent;
 pub mod skill;
 pub mod terminal;
 pub mod tool_search;
+pub mod trigger_plugin_hooks;
 mod terminal_askpass;
 mod terminal_elevated;
 pub mod terminal_prompt;

@@ -44,7 +44,8 @@ pub const SERVER_PLUGINS_DIR_NAME: &str = "server-plugins";
 /// - [`PluginScope::Workspace`]：`<workspace>/.pointer/plugins`，属于某个工作区。
 /// - [`PluginScope::Server`]：`{app_data}/server-plugins`，属于**服务进程**。
 ///   不进任何用户树、不进挂载表、不参与用户级扫描；普通用户的插件列表里看不到，
-///   管理员只读可见；唯一对外行为是 [`crate::login_hooks`] 的 `PostUserLogin`。
+///   管理员只读可见；对外行为是 [`crate::login_hooks`] 的 `PostUserLogin`（登录派发与
+///   `ondemand: true` 的 `trigger_plugin_hooks` 主动触发）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PluginScope {
     User,

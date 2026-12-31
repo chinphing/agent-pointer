@@ -53,6 +53,9 @@ cases/
 .e2e/
 .tmp/
 
+# 本地部署插件脚本，不入库
+/deploy/
+
 # locate_fixture 的本地 API key（模板是 env.example，见 README）
 crates/pointer-core/tests/locate_fixture/.env
 

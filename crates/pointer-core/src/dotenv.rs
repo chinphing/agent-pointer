@@ -210,15 +210,17 @@ pub fn sandbox_terminal_env_overlays(
     out
 }
 
-/// Apply settings `terminalEnvOverrides` last (after process, `.env`, and session vars).
-/// Independent of debug menus: closing debug keeps injection; values stay session-memory only.
-fn apply_terminal_env_overrides(env: &mut HashMap<String, String>, uid: Option<&str>) {
+/// 读取并校验某个用户设置里的 `terminalEnvOverrides`。
+///
+/// `terminal` 子进程与 server 插件 hook 共用同一套键校验 / 敏感键过滤规则；
+/// 调用方决定这些覆盖在最终环境里的顺序（hook 里 `POINTER_*` 仍由宿主强制写入）。
+pub fn terminal_env_overrides_for(uid: Option<&str>) -> Vec<(String, String)> {
     let settings = crate::platform_config::effective_settings_global_for(uid);
     let overrides = settings.terminal_env_overrides;
     if overrides.is_empty() {
-        return;
+        return Vec::new();
     }
-    let mut applied = 0usize;
+    let mut out = Vec::with_capacity(overrides.len());
     for (k, v) in overrides {
         let key = k.trim();
         if key.is_empty() || !is_valid_env_key(key) {
@@ -230,8 +232,18 @@ fn apply_terminal_env_overrides(env: &mut HashMap<String, String>, uid: Option<&
             continue;
         }
         let applied_value = env_value_for_child(key, v.trim());
-        env.insert(key.to_string(), applied_value);
-        applied += 1;
+        out.push((key.to_string(), applied_value));
+    }
+    out
+}
+
+/// Apply settings `terminalEnvOverrides` last (after process, `.env`, and session vars).
+/// Independent of debug menus: closing debug keeps injection; values stay session-memory only.
+fn apply_terminal_env_overrides(env: &mut HashMap<String, String>, uid: Option<&str>) {
+    let overrides = terminal_env_overrides_for(uid);
+    let applied = overrides.len();
+    for (key, value) in overrides {
+        env.insert(key, value);
     }
     if applied > 0 {
         info!("terminalEnvOverrides: applied {applied} key(s) to terminal child env");

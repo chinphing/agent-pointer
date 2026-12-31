@@ -300,7 +300,7 @@ let extensions = Arc::new(registry);
 {
   "hooks": {
     "PostUserLogin": [
-      { "command": "bin/on-login.sh", "timeout_ms": 15000, "ondemand": true }
+      { "command": "bin/on-login.sh", "timeout_ms": 15000, "ondemand": true, "requires_approval": true }
     ]
   }
 }
@@ -310,6 +310,9 @@ let extensions = Arc::new(registry);
 - `timeout_ms`：单次执行超时，缺省 30s。
 - `ondemand`：默认 `false`；为 `true` 时除登录后正常派发外，还允许模型调用
   `trigger_plugin_hooks` 主动触发（仅 server scope 的 `PostUserLogin` 条目生效）。
+- `requires_approval`：默认 `false`；仅对 `ondemand: true` 的条目生效。同一插件任一
+  ondemand 条目为 `true` 时，本次 `trigger_plugin_hooks` 调用需要用户审批（auto / manual
+  模式都会弹）；全部为 `false` 时不审批。登录后的自动派发不受该字段影响。
 - `matcher` / `fail_closed` 沿用同一结构，但对登录后钩子无意义（登录不是工具调用，
   没有「阻断」这个结果）。
 - **用户级 / 工作区级插件声明了 `PostUserLogin` 会被忽略并 warn**：登录发生在任何
@@ -352,9 +355,17 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
 
 ### 12.5 调试：`SESSION_USER_ID` 覆盖
 
-环境变量 `SESSION_USER_ID` 存在且**当前登录用户是管理员**（`[auth] admins` 名单 / 本地
-运维会话）时，用它替换本次登录的 session user id（只影响派发与该次用户树解析）。
-非管理员读到该变量固定忽略并 warn——一个环境变量不该把所有人的用户树指到同一个人。
+`SESSION_USER_ID` 是**用户级**身份，不是进程级全局环境变量。登录后 hook 的覆盖只来自
+当前用户自己在客户端设置界面的「环境变量」（`terminalEnvOverrides`），且**仅对管理员生效**
+（`[auth] admins` 名单 / 本地运维会话）：用它替换本次登录的 session user id，只影响派发
+与该次用户树解析。非管理员的设置环境变量不会进入 hook，其身份固定为自己。
+
+宿主进程环境里的 `SESSION_USER_ID` 不会被全局加载，也不会继承进 hook 子进程；hook 子进程
+只会收到该用户设置里的值。设置里的其他环境变量会一并下发（敏感键仍按 terminal 规则过滤，
+`POINTER_*` 由宿主最后写入，不能被覆盖）。
+
+覆盖生效时打一条 INFO：`login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
+effective=fanwei1（工作区仍用 local-admin）`。
 
 **覆盖只改「登录外部系统用的身份」**，不改钩子写到哪个工作区：
 
@@ -372,9 +383,9 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
 
 - 只扫描 `server_dir` 下的 server scope 插件；按 manifest `[plugin].id` 或目录名匹配。
 - 只执行 `PostUserLogin` 中 `ondemand: true` 的条目；没有则返回错误。
+- 审批由目标插件的 ondemand 条目自己决定：任一条目 `requires_approval: true` 则本次调用
+  弹一次审批，全部为 `false` / 未配置则不审批；`trigger_plugin_hooks` 工具本身不设审批。
 - 执行环境与登录后钩子一致：宿主进程、用户默认工作区、`POINTER_*` 环境变量、
-  `--user-id/--workspace` 参数与 `timeout_ms`。
+  管理员设置界面 `terminalEnvOverrides`、`--user-id/--workspace` 参数与 `timeout_ms`。
 - 返回每条 hook 的 `exit_code` / `timed_out` / `duration_ms` / `stdout` / `stderr` / `error`。
-- 工具为 high risk、需要审批，且只对显式加入 `allowTools` 的 agent 可见（内置 general 已加入）。
-覆盖生效时打一条 INFO：`login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
-effective=fanwei1（工作区仍用 local-admin）`。
+- 工具为 high risk，且只对显式加入 `allowTools` 的 agent 可见（内置 general 已加入）。

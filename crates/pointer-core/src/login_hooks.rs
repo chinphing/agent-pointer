@@ -363,21 +363,32 @@ pub async fn trigger_plugin_hooks(
     trigger_plugin_hooks_in(&server_dir, plugin, login_user_id).await
 }
 
-/// [`trigger_plugin_hooks`] 的可注入目录版本（单测用）。
-pub async fn trigger_plugin_hooks_in(
+/// 主动触发审批判定：目标插件的 ondemand 条目里只要有一条
+/// `requires_approval: true` 就需要审批；解析失败 / 插件不存在返回 false，
+/// 交给实际工具调用返回正常错误。
+pub fn plugin_ondemand_requires_approval(plugin: &str) -> bool {
+    let Ok(server_dir) = crate::plugins::server_plugins_dir() else {
+        return false;
+    };
+    plugin_ondemand_requires_approval_in(&server_dir, plugin)
+}
+
+/// [`plugin_ondemand_requires_approval`] 的可注入目录版本（单测用）。
+pub fn plugin_ondemand_requires_approval_in(server_dir: &Path, plugin: &str) -> bool {
+    match resolve_ondemand_plugin(server_dir, plugin) {
+        Ok((_, _, entries)) => entries.iter().any(|entry| entry.requires_approval),
+        Err(_) => false,
+    }
+}
+
+fn resolve_ondemand_plugin(
     server_dir: &Path,
     plugin: &str,
-    login_user_id: &str,
-) -> Result<Vec<PluginHookOutcome>> {
+) -> Result<(PathBuf, String, Vec<HookEntry>)> {
     let plugin = plugin.trim();
     if plugin.is_empty() {
         bail!("插件名不能为空");
     }
-    let login_user = login_user_id.trim().to_string();
-    if login_user.is_empty() {
-        bail!("当前会话没有用户身份，无法触发服务端插件 hook");
-    }
-
     let host = crate::env::process_io();
     let mut matches: Vec<(PathBuf, String)> = Vec::new();
     for dir in crate::plugins::discover_server_plugin_dirs(server_dir)? {
@@ -417,6 +428,25 @@ pub async fn trigger_plugin_hooks_in(
             "服务端插件 `{plugin_id}` 没有允许主动触发的 hook（PostUserLogin 条目需设置 ondemand: true）"
         );
     }
+    Ok((plugin_dir, plugin_id, entries))
+}
+
+/// [`trigger_plugin_hooks`] 的可注入目录版本（单测用）。
+pub async fn trigger_plugin_hooks_in(
+    server_dir: &Path,
+    plugin: &str,
+    login_user_id: &str,
+) -> Result<Vec<PluginHookOutcome>> {
+    let plugin = plugin.trim();
+    if plugin.is_empty() {
+        bail!("插件名不能为空");
+    }
+    let login_user = login_user_id.trim().to_string();
+    if login_user.is_empty() {
+        bail!("当前会话没有用户身份，无法触发服务端插件 hook");
+    }
+
+    let (plugin_dir, plugin_id, entries) = resolve_ondemand_plugin(server_dir, plugin)?;
 
     let user_id = effective_session_user_id(&login_user);
     let workspace = default_user_workspace(&login_user)?;
@@ -508,13 +538,26 @@ mod probe {
 
 /// 生效的会话用户 id：`SESSION_USER_ID` 覆盖**只对管理员生效**。
 ///
-/// 非管理员读到该变量时固定忽略（记 warn），避免一个环境变量把所有人的
-/// 用户树都指到同一个人身上。
+/// 覆盖来源只有该用户自己在设置界面的 `terminalEnvOverrides`（用户级）；
+/// 不读取宿主进程环境变量。非管理员固定忽略。
 pub fn effective_session_user_id(login_user_id: &str) -> String {
-    let raw = std::env::var(SESSION_USER_ID_ENV).ok();
-    let override_uid = raw.as_deref().map(str::trim).filter(|v| !v.is_empty());
     let admin = is_admin_user(login_user_id);
-    resolve_session_user_id(login_user_id, override_uid, admin)
+    // 覆盖只来自该用户自己的设置（用户级），不读取宿主进程环境里的
+    // `SESSION_USER_ID`：它是按会话/用户注入的，不能变成进程级全局状态。
+    let override_uid = if admin {
+        session_user_id_from_settings(login_user_id)
+    } else {
+        None
+    };
+    resolve_session_user_id(login_user_id, override_uid.as_deref(), admin)
+}
+
+fn session_user_id_from_settings(login_user_id: &str) -> Option<String> {
+    crate::dotenv::terminal_env_overrides_for(Some(login_user_id))
+        .into_iter()
+        .find(|(key, _)| key == SESSION_USER_ID_ENV)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// [`effective_session_user_id`] 的纯函数形态（便于矩阵单测）。
@@ -570,20 +613,23 @@ fn hook_env(
     login_user_id: &str,
     workspace: &Path,
 ) -> Vec<(String, String)> {
-    vec![
-        (
-            "POINTER_USER_ID".to_string(),
-            effective_user_id.to_string(),
-        ),
-        (
-            "POINTER_USER_KEY".to_string(),
-            crate::user_key::user_key(login_user_id),
-        ),
-        (
-            "POINTER_WORKSPACE".to_string(),
-            workspace.to_string_lossy().to_string(),
-        ),
-    ]
+    // 管理员在设置界面配置的环境变量（terminalEnvOverrides）同样适用于服务端
+    // 插件 hook；`POINTER_*` 由宿主覆盖在最后，插件不能伪造这三个身份变量。
+    let mut env = if is_admin_user(login_user_id) {
+        crate::dotenv::terminal_env_overrides_for(Some(login_user_id))
+    } else {
+        Vec::new()
+    };
+    env.push(("POINTER_USER_ID".to_string(), effective_user_id.to_string()));
+    env.push((
+        "POINTER_USER_KEY".to_string(),
+        crate::user_key::user_key(login_user_id),
+    ));
+    env.push((
+        "POINTER_WORKSPACE".to_string(),
+        workspace.to_string_lossy().to_string(),
+    ));
+    env
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,7 +1181,7 @@ mod tests {
 
     /// 钩子把「看到的身份」写进 `$POINTER_WORKSPACE/identity.txt`：
     /// 三个 `POINTER_*` + `--user-id` / `--workspace` 参数 + cwd。
-    const IDENTITY_SCRIPT: &str = "#!/bin/sh\n{\n  echo \"user_id=$POINTER_USER_ID\"\n  echo \"user_key=$POINTER_USER_KEY\"\n  echo \"workspace=$POINTER_WORKSPACE\"\n  echo \"arg1=$1\"\n  echo \"arg2=$2\"\n  echo \"arg3=$3\"\n  echo \"arg4=$4\"\n  echo \"cwd=$(pwd)\"\n} > \"$POINTER_WORKSPACE/identity.txt\"\n";
+    const IDENTITY_SCRIPT: &str = "#!/bin/sh\n{\n  echo \"user_id=$POINTER_USER_ID\"\n  echo \"user_key=$POINTER_USER_KEY\"\n  echo \"workspace=$POINTER_WORKSPACE\"\n  echo \"session_user_id=${SESSION_USER_ID-}\"\n  echo \"test_flag=${CWPT_TEST_FLAG-}\"\n  echo \"arg1=$1\"\n  echo \"arg2=$2\"\n  echo \"arg3=$3\"\n  echo \"arg4=$4\"\n  echo \"cwd=$(pwd)\"\n} > \"$POINTER_WORKSPACE/identity.txt\"\n";
 
     fn identity_plugin_root() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
@@ -1166,7 +1212,7 @@ mod tests {
             .unwrap_or_else(|| panic!("identity.txt 缺少 {key}: {identity:?}"))
     }
 
-    /// 管理员 + `SESSION_USER_ID`：覆盖只改登录身份。
+    /// 管理员 + 用户级 `SESSION_USER_ID`：覆盖只改登录身份。
     ///
     /// `POINTER_USER_ID` / `--user-id` 是覆盖值；`POINTER_USER_KEY` /
     /// `POINTER_WORKSPACE` / `--workspace` / cwd 仍是真实登录用户（`local-admin`）
@@ -1174,14 +1220,26 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_user_id_override_keeps_login_user_workspace() {
+        let _settings = crate::platform_config::settings_test_lock();
         let _iso = isolate();
         // 「钩子写进谁的树」只有在 per-user 树（容器档位）下才可区分：
         // local 档位按单机单用户共用宿主目录，被覆盖者与登录者是同一棵。
         let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        // 同时设置进程级环境变量，验证它不会被全局加载/覆盖用户级设置。
         let _env = EnvGuard::set(&[
             ("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin"),
-            (SESSION_USER_ID_ENV, "fanwei1"),
+            (SESSION_USER_ID_ENV, "global-uid"),
         ]);
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(SESSION_USER_ID_ENV.to_string(), "fanwei1".to_string());
+        crate::storage::save_user_runtime_overlay(
+            "local-admin",
+            &crate::models::UserRuntimeOverlay {
+                terminal_env_overrides: Some(overrides),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let root = identity_plugin_root();
 
         let outcomes = run_post_user_login_hooks(root.path(), "local-admin").await;
@@ -1193,6 +1251,11 @@ mod tests {
         let identity = read_identity(&login_ws.join("identity.txt"));
 
         assert_eq!(field(&identity, "user_id"), "fanwei1", "登录身份应被覆盖");
+        assert_eq!(
+            field(&identity, "session_user_id"),
+            "fanwei1",
+            "hook 子进程只拿到该用户自己的 SESSION_USER_ID"
+        );
         assert_eq!(
             field(&identity, "user_key"),
             "local-admin",
@@ -1226,30 +1289,109 @@ mod tests {
         );
     }
 
-    /// 非管理员 + `SESSION_USER_ID`：覆盖完全忽略，三项都是自己的。
+    /// 进程级 `SESSION_USER_ID` 不是全局加载：管理员没有用户级设置时也不生效，
+    /// 且不会通过宿主环境泄漏进 hook 子进程。
     #[cfg(unix)]
     #[tokio::test]
-    async fn session_user_id_override_ignored_for_non_admin_hook() {
+    async fn process_session_user_id_env_is_not_loaded_globally() {
+        let _settings = crate::platform_config::settings_test_lock();
         let _iso = isolate();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let _env = EnvGuard::set(&[
             ("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin"),
             (SESSION_USER_ID_ENV, "fanwei1"),
         ]);
         let root = identity_plugin_root();
 
+        let outcomes = run_post_user_login_hooks(root.path(), "local-admin").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].exit_code, Some(0));
+
+        let own_ws = default_user_workspace("local-admin").unwrap();
+        let own_ws_str = own_ws.to_string_lossy().to_string();
+        let identity = read_identity(&own_ws.join("identity.txt"));
+
+        assert_eq!(field(&identity, "user_id"), "local-admin");
+        assert_eq!(field(&identity, "session_user_id"), "");
+        assert_eq!(field(&identity, "user_key"), "local-admin");
+        assert_eq!(field(&identity, "workspace"), own_ws_str);
+        assert_eq!(field(&identity, "arg2"), "local-admin");
+        assert_eq!(field(&identity, "arg4"), own_ws_str);
+    }
+
+    /// 管理员在设置界面配置的 `terminalEnvOverrides` 会进入 hook：
+    /// `SESSION_USER_ID` 生效为登录身份，其他键也下发给插件脚本。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_terminal_env_applies_to_admin_hook() {
+        let _settings = crate::platform_config::settings_test_lock();
+        let _iso = isolate();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let _env = EnvGuard::set(&[("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin")]);
+        let _unset = EnvGuard::unset(&[SESSION_USER_ID_ENV]);
+
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(SESSION_USER_ID_ENV.to_string(), "fanwei1".to_string());
+        overrides.insert("CWPT_TEST_FLAG".to_string(), "from-settings".to_string());
+        crate::storage::save_user_runtime_overlay(
+            "local-admin",
+            &crate::models::UserRuntimeOverlay {
+                terminal_env_overrides: Some(overrides),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let root = identity_plugin_root();
+        let outcomes = run_post_user_login_hooks(root.path(), "local-admin").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].exit_code, Some(0));
+
+        let login_ws = default_user_workspace("local-admin").unwrap();
+        let login_ws_str = login_ws.to_string_lossy().to_string();
+        let identity = read_identity(&login_ws.join("identity.txt"));
+        assert_eq!(field(&identity, "user_id"), "fanwei1");
+        assert_eq!(field(&identity, "session_user_id"), "fanwei1");
+        assert_eq!(field(&identity, "test_flag"), "from-settings");
+        assert_eq!(field(&identity, "user_key"), "local-admin");
+        assert_eq!(field(&identity, "workspace"), login_ws_str);
+        assert_eq!(field(&identity, "arg2"), "fanwei1");
+    }
+
+    /// 非管理员即使设置文件里写了 `SESSION_USER_ID`，hook 也固定使用自己的身份，
+    /// 且不会把管理员环境变量带进 hook。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_terminal_env_ignored_for_non_admin_hook() {
+        let _settings = crate::platform_config::settings_test_lock();
+        let _iso = isolate();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let _env = EnvGuard::set(&[("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin")]);
+        let _unset = EnvGuard::unset(&[SESSION_USER_ID_ENV]);
+
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(SESSION_USER_ID_ENV.to_string(), "fanwei1".to_string());
+        overrides.insert("CWPT_TEST_FLAG".to_string(), "from-settings".to_string());
+        crate::storage::save_user_runtime_overlay(
+            "plain-user",
+            &crate::models::UserRuntimeOverlay {
+                terminal_env_overrides: Some(overrides),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let root = identity_plugin_root();
         let outcomes = run_post_user_login_hooks(root.path(), "plain-user").await;
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].exit_code, Some(0));
 
         let own_ws = default_user_workspace("plain-user").unwrap();
-        let own_ws_str = own_ws.to_string_lossy().to_string();
         let identity = read_identity(&own_ws.join("identity.txt"));
-
         assert_eq!(field(&identity, "user_id"), "plain-user");
+        assert_eq!(field(&identity, "session_user_id"), "");
+        assert_eq!(field(&identity, "test_flag"), "");
         assert_eq!(field(&identity, "user_key"), "plain-user");
-        assert_eq!(field(&identity, "workspace"), own_ws_str);
-        assert_eq!(field(&identity, "arg2"), "plain-user");
-        assert_eq!(field(&identity, "arg4"), own_ws_str);
     }
 
     /// 没设覆盖：三项都是真实登录用户自己的（与改动前行为一致）。
@@ -1335,26 +1477,44 @@ mod tests {
         assert_eq!(resolve_session_user_id("plain-uid", None, true), "plain-uid");
     }
 
-    /// `SESSION_USER_ID` 环境变量接线：非管理员固定忽略。
+    /// `SESSION_USER_ID` 覆盖是用户级设置：只影响配置它的管理员本人，不影响其他管理员；
+    /// 非管理员的设置固定忽略；进程级环境变量不参与。
     #[test]
-    fn session_user_id_env_ignored_for_non_admin() {
+    fn session_user_id_override_is_user_scoped_settings() {
+        let _settings = crate::platform_config::settings_test_lock();
         let _iso = isolate();
-        let prev_admin = std::env::var("POINTER_SERVER_ADMIN_ACCOUNTS").ok();
-        let prev_session = std::env::var(SESSION_USER_ID_ENV).ok();
-        std::env::set_var("POINTER_SERVER_ADMIN_ACCOUNTS", "admin-uid");
-        std::env::set_var(SESSION_USER_ID_ENV, "other-uid");
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let _env = EnvGuard::set(&[
+            ("POINTER_SERVER_ADMIN_ACCOUNTS", "admin-uid,admin2-uid"),
+            (SESSION_USER_ID_ENV, "global-uid"),
+        ]);
+
+        let mut admin_overrides = std::collections::HashMap::new();
+        admin_overrides.insert(SESSION_USER_ID_ENV.to_string(), "other-uid".to_string());
+        crate::storage::save_user_runtime_overlay(
+            "admin-uid",
+            &crate::models::UserRuntimeOverlay {
+                terminal_env_overrides: Some(admin_overrides.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::storage::save_user_runtime_overlay(
+            "plain-uid",
+            &crate::models::UserRuntimeOverlay {
+                terminal_env_overrides: Some(admin_overrides),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         assert_eq!(effective_session_user_id("admin-uid"), "other-uid");
+        assert_eq!(
+            effective_session_user_id("admin2-uid"),
+            "admin2-uid",
+            "其他管理员不能读到 admin-uid 的用户级设置"
+        );
         assert_eq!(effective_session_user_id("plain-uid"), "plain-uid");
-
-        match prev_admin {
-            Some(value) => std::env::set_var("POINTER_SERVER_ADMIN_ACCOUNTS", value),
-            None => std::env::remove_var("POINTER_SERVER_ADMIN_ACCOUNTS"),
-        }
-        match prev_session {
-            Some(value) => std::env::set_var(SESSION_USER_ID_ENV, value),
-            None => std::env::remove_var(SESSION_USER_ID_ENV),
-        }
     }
 
     /// `server_dir` 落在用户树内 / 不是绝对路径 → 启动校验失败。
@@ -1463,6 +1623,38 @@ mod tests {
             format!("{err:#}").contains("未找到服务端插件"),
             "错误应提示插件不存在: {err:#}"
         );
+    }
+
+    #[test]
+    fn plugin_ondemand_requires_approval_reads_only_ondemand_entries() {
+        let _iso = isolate();
+        let root = tempfile::tempdir().unwrap();
+        write_plugin(
+            root.path(),
+            "cwpt-login",
+            r#"{"hooks":{"PostUserLogin":[
+                {"command":"bin/on.sh","ondemand":true,"requires_approval":true},
+                {"command":"bin/login.sh","requires_approval":true}
+            ]}}"#,
+        );
+        assert!(plugin_ondemand_requires_approval_in(
+            root.path(),
+            "cwpt-login"
+        ));
+
+        write_plugin(
+            root.path(),
+            "safe-plugin",
+            r#"{"hooks":{"PostUserLogin":[{"command":"bin/on.sh","ondemand":true}]}}"#,
+        );
+        assert!(!plugin_ondemand_requires_approval_in(
+            root.path(),
+            "safe-plugin"
+        ));
+        assert!(!plugin_ondemand_requires_approval_in(
+            root.path(),
+            "missing"
+        ));
     }
 
     #[cfg(unix)]

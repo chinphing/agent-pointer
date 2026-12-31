@@ -19,12 +19,16 @@ pub fn register_all(reg: &ToolRegistry) {
             "trigger_plugin_hooks",
             DOC_SOURCE,
             "high",
-            true,
+            false,
             DOC.trim(),
             handler,
         )
         .with_description("Trigger an on-demand hook of a server-scope plugin")
-        .with_force_approval(true)
+        .with_invocation_forces_approval(|args| {
+            args.get("plugin")
+                .and_then(Value::as_str)
+                .is_some_and(crate::login_hooks::plugin_ondemand_requires_approval)
+        })
         .with_subagent_inheritance(false),
     );
 }
@@ -93,7 +97,7 @@ mod tests {
     use std::sync::MutexGuard;
 
     #[test]
-    fn registers_tool_with_schema_and_approval() {
+    fn registers_tool_with_schema_without_approval() {
         let reg = ToolRegistry::new();
         register_all(&reg);
         assert!(reg.get_def("trigger_plugin_hooks").is_some());
@@ -101,8 +105,56 @@ mod tests {
             reg.tool_risk_level("trigger_plugin_hooks").as_deref(),
             Some("high")
         );
-        assert!(reg.tool_requires_approval("trigger_plugin_hooks"));
-        assert!(reg.tool_forces_approval("trigger_plugin_hooks"));
+        assert!(!reg.tool_requires_approval("trigger_plugin_hooks"));
+        assert!(!reg.tool_forces_approval("trigger_plugin_hooks"));
+    }
+
+    #[test]
+    fn invocation_forces_approval_follows_plugin_entry() {
+        let _data_lock: MutexGuard<'static, ()> = crate::storage::test_app_data_dir_lock();
+        let app_data = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app_data.path().to_path_buf());
+        let home_tmp = tempfile::tempdir().unwrap();
+        let _home = crate::storage::TestPointerHome::set(home_tmp.path().join(".pointer"));
+
+        let write = |dir: &str, hooks: &str| {
+            let plugin = app_data.path().join("server-plugins").join(dir);
+            fs::create_dir_all(plugin.join("hooks")).unwrap();
+            fs::write(
+                plugin.join("pointer-plugin.toml"),
+                format!(
+                    "[plugin]\nid = \"{dir}\"\nname = \"{dir}\"\nversion = \"1.0.0\"\napi_version = \"v1\"\n"
+                ),
+            )
+            .unwrap();
+            fs::write(plugin.join("hooks/hooks.json"), hooks).unwrap();
+        };
+        write(
+            "needs-approval",
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.sh","ondemand":true,"requires_approval":true}]}}"#,
+        );
+        write(
+            "no-approval",
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.sh","ondemand":true}]}}"#,
+        );
+
+        let reg = ToolRegistry::new();
+        register_all(&reg);
+        assert!(!reg.tool_requires_approval("trigger_plugin_hooks"));
+        assert!(!reg.tool_forces_approval("trigger_plugin_hooks"));
+        assert!(reg.tool_invocation_forces_approval(
+            "trigger_plugin_hooks",
+            &json!({"plugin": "needs-approval"})
+        ));
+        assert!(!reg.tool_invocation_forces_approval(
+            "trigger_plugin_hooks",
+            &json!({"plugin": "no-approval"})
+        ));
+        assert!(!reg.tool_invocation_forces_approval(
+            "trigger_plugin_hooks",
+            &json!({"plugin": "missing"})
+        ));
+        assert!(!reg.tool_invocation_forces_approval("trigger_plugin_hooks", &json!({})));
     }
 
     #[test]

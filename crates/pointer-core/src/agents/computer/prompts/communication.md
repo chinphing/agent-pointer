@@ -21,13 +21,13 @@
 ## Tool call shape
 
 Every desktop tool call takes **`action`** — one clause naming what this call is
-for, in the user's language. It is the card title the user reads, and the anchor
+for, in the user's language. It is the card title on the tool row, and the anchor
 verify judges the before/after frames against.
 Optional **`wait`** (1–5 s) holds the next step back; use the standalone
 **`wait`** tool when you need longer.
 
-`action` is the card title the user reads. `target_desc` is compared against what
-the screen shows, so it uses the screen's language:
+The user reads your replies in assistant **`content`**. `target_desc` is compared
+against what the screen shows, so it uses the screen's language:
 
 | Field | Language | Why |
 | --- | --- | --- |

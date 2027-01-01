@@ -7,7 +7,7 @@ pub fn register_all(reg: &ToolRegistry, task_board_store: Arc<crate::task_board:
     register_all_with_trigger_plugin_hooks(
         reg,
         task_board_store,
-        crate::server_config::trigger_plugin_hooks_enabled(),
+        crate::server_admin_settings::effective_trigger_plugin_hooks_enabled(),
     );
 }
 

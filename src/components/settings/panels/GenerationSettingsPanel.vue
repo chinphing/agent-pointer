@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SettingsDialogForm } from '../../../composables/useSettingsDialogForm'
 import type { LaneQueueView, RunQueueSnapshot } from '../../../types/automation'
@@ -7,6 +7,7 @@ import { ChevronRight, CircleHelp, Monitor, Users, Wrench, X } from 'lucide-vue-
 import { getDispatcherQueueSnapshot } from '../../../lib/api'
 import { laneQueueLabel, shortId, triggerSourceLabel } from '../../../lib/dispatcherQueueLabels'
 import { clampComputerMouseFluctuationPercent } from '../../../stores/settings'
+import { useServerAdminSettingsStore } from '../../../stores/serverAdminSettings'
 
 const { t } = useI18n()
 
@@ -133,6 +134,23 @@ const queueStatusTitle = computed(() => {
 onUnmounted(() => {
   if (queuePollTimer) clearInterval(queuePollTimer)
 })
+
+const serverAdminSettings = useServerAdminSettingsStore()
+const pluginHooksBusy = computed(
+  () => serverAdminSettings.loading || serverAdminSettings.updating
+)
+
+onMounted(() => {
+  void serverAdminSettings.load(true)
+})
+
+async function togglePluginHooks(enabled: boolean) {
+  try {
+    await serverAdminSettings.updateTriggerPluginHooks(enabled)
+  } catch {
+    // 错误由 store 回滚并暴露在卡片下方。
+  }
+}
 </script>
 
 <template>
@@ -746,6 +764,37 @@ onUnmounted(() => {
             <span class="mt-1 block text-[11px] text-muted">{{ t('settings.toolPerm.manualHint') }}</span>
           </label>
         </div>
+      </div>
+
+      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-2">
+        <div class="flex items-start justify-between gap-4">
+          <div class="min-w-0 space-y-1">
+            <h4 class="text-sm font-medium text-foreground flex items-center gap-2">
+              {{ t('settings.pluginHooks.title') }}
+              <span class="rounded-full border border-border px-1.5 py-0.5 text-[10px] leading-none text-muted">
+                {{ t('settings.pluginHooks.scope') }}
+              </span>
+            </h4>
+            <p class="text-[11px] text-muted">{{ t('settings.pluginHooks.hint') }}</p>
+          </div>
+          <label
+            class="relative inline-flex items-center shrink-0 mt-0.5"
+            :class="pluginHooksBusy ? 'opacity-60 cursor-wait' : 'cursor-pointer'"
+          >
+            <input
+              type="checkbox"
+              class="sr-only peer"
+              :checked="serverAdminSettings.triggerPluginHooksEnabled"
+              :disabled="pluginHooksBusy"
+              :aria-label="t('settings.pluginHooks.title')"
+              @change="togglePluginHooks(($event.target as HTMLInputElement).checked)"
+            />
+            <div class="settings-toggle-track" />
+          </label>
+        </div>
+        <p v-if="serverAdminSettings.error" class="text-[11px] text-red-500">
+          {{ serverAdminSettings.error }}
+        </p>
       </div>
     </section>
 

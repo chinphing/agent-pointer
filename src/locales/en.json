@@ -812,6 +812,11 @@
       "manual": "Confirm sensitive actions",
       "manualHint": "Ask before file, command, and similar actions"
     },
+    "pluginHooks": {
+      "title": "Plugin hooks tool",
+      "scope": "Deployment",
+      "hint": "Allow AI to trigger on-demand hooks of server plugins (trigger_plugin_hooks). Applies to all users."
+    },
     "queue": {
       "loading": "Loading queue…",
       "summary": "{pending} pending, {waiting} waiting",

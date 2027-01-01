@@ -49,6 +49,7 @@ mod captcha_glyphs;
 mod channels;
 mod client_ip;
 mod sandbox_desktop;
+mod system_settings;
 mod web_session;
 
 use web_session::WebSessionStore;
@@ -60,6 +61,9 @@ use channels::{
     update_channel_global_settings, update_channels, weixin_login_status,
 };
 use serde::Deserialize;
+use system_settings::{
+    get_trigger_plugin_hooks_enabled, set_trigger_plugin_hooks_enabled,
+};
 use tower_http::{
     compression::{
         predicate::{NotForContentType, Predicate, SizeAbove},
@@ -1315,6 +1319,10 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/api/channels/global-settings",
             get(get_channel_global_settings).put(update_channel_global_settings),
+        )
+        .route(
+            "/api/system/trigger-plugin-hooks",
+            get(get_trigger_plugin_hooks_enabled).put(set_trigger_plugin_hooks_enabled),
         )
         .route("/api/channels/config", get(get_channels_config))
         .route(

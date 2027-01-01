@@ -812,6 +812,11 @@
       "manual": "敏感操作确认",
       "manualHint": "涉及文件、命令等操作时需要你确认"
     },
+    "pluginHooks": {
+      "title": "插件钩子工具",
+      "scope": "部署级",
+      "hint": "允许 AI 主动触发服务端插件的按需 Hook（trigger_plugin_hooks），修改后对所有用户生效。"
+    },
     "queue": {
       "loading": "队列加载中",
       "summary": "{pending} 个待执行，{waiting} 个在排队",

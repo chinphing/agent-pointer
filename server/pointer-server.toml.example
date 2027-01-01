@@ -140,7 +140,9 @@ skills_dir = "skills"
 #
 # Enable the built-in `trigger_plugin_hooks` tool (on-demand server plugin
 # hooks). Default off: the tool is not registered and its prompt is not
-# injected into the model.
+# injected into the model. This is the startup default; an admin toggle in the
+# client (persisted to server_admin_settings.json under app_data_dir) overrides
+# it and takes effect immediately.
 # trigger_plugin_hooks_enabled = true
 # Env override: POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED
 #

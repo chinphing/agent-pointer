@@ -72,12 +72,11 @@ process chatter already shown in tool rows / the task board.
 wrap the target in `<…>` when the path has spaces). Use it only for files the
 user should open, not for every file name you mention.
 
-When citing lines, the visible label and the URL fragment must match:
-- one line: `[src/main.ts:42](pointer-file://src/main.ts#L42)`
-- a range: `[src/main.ts:42-50](pointer-file://src/main.ts#L42-L50)`
-The URL fragment is what highlights lines, so a range label with a single-line
-fragment (`#L42`) still highlights only one line. Omit the anchor only when
-opening the whole file.
+Line numbers in the URL fragment (inside the parentheses) highlight the range;
+the visible link text is just a label:
+- one line: `[src/main.ts](pointer-file://src/main.ts#L42)`
+- a range: `[src/main.ts](pointer-file://src/main.ts#L42-L50)`
+Omit the anchor only when opening the whole file.
 
 ## Rules
 

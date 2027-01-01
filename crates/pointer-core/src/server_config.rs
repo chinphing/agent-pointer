@@ -80,6 +80,11 @@ struct ServerSection {
     /// Maps to `POINTER_SERVER_COMPOSER_PLACEHOLDER`. Empty → `告诉我你想做什么`.
     #[serde(default)]
     composer_placeholder: String,
+    /// Whether the Web composer `+` button opens the add menu (skills / experts /
+    /// connectors). Maps to `POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED`. Default true.
+    /// When false, `+` directly opens the attachment picker.
+    #[serde(default)]
+    composer_add_menu_enabled: Option<bool>,
     /// Empty-conversation welcome tip title (Web UI). Maps to
     /// `POINTER_SERVER_WELCOME_TIP_TITLE`. Empty → no tip banner.
     #[serde(default)]
@@ -135,6 +140,11 @@ struct ServerSection {
     /// `POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL`. Default false.
     #[serde(default)]
     forbid_session_user_id_in_terminal: Option<bool>,
+    /// When true, register the `trigger_plugin_hooks` tool and inject its
+    /// prompt. Default false (the tool is hidden from the model). Maps to
+    /// `POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED`.
+    #[serde(default)]
+    trigger_plugin_hooks_enabled: Option<bool>,
     /// Browser CORS origins. Empty (default) disables the CORS layer
     /// (same-origin only). `["*"]` mirrors any request Origin and allows
     /// credentials. Other values are an exact-match allowlist.
@@ -1015,6 +1025,12 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         base_dir,
         false,
     );
+    if let Some(enabled) = parsed.server.composer_add_menu_enabled {
+        pairs.push((
+            "POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED".to_string(),
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
+    }
     push_mapped(
         &mut pairs,
         "POINTER_SERVER_WELCOME_TIP_TITLE",
@@ -1103,6 +1119,12 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
     if let Some(enabled) = parsed.server.forbid_session_user_id_in_terminal {
         pairs.push((
             "POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL".to_string(),
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
+    }
+    if let Some(enabled) = parsed.server.trigger_plugin_hooks_enabled {
+        pairs.push((
+            "POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED".to_string(),
             if enabled { "true" } else { "false" }.to_string(),
         ));
     }
@@ -1296,6 +1318,14 @@ pub fn sse_padding_interval_ms() -> u64 {
 /// Server-only (`pointer-server.toml` / env). Defaults to `false` (desktop never sets this).
 pub fn forbid_session_user_id_in_terminal() -> bool {
     std::env::var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+/// Whether to register the `trigger_plugin_hooks` tool and inject its prompt.
+/// Server-only (`pointer-server.toml` / env). Defaults to `false`.
+pub fn trigger_plugin_hooks_enabled() -> bool {
+    std::env::var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
 }
@@ -1574,14 +1604,21 @@ fn apply_config_pairs(pairs: &[(String, String)]) -> (Vec<(String, String)>, Vec
 }
 
 #[cfg(test)]
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 串行化会读写服务端配置环境变量的测试（跨模块共享）。
+#[cfg(test)]
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::MutexGuard;
 
     fn env_guard() -> MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        env_test_lock()
     }
 
     #[test]
@@ -1608,6 +1645,27 @@ require_allowed_users = true
             map.get("POINTER_SERVER_REQUIRE_ALLOWED_USERS")
                 .map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn toml_maps_composer_add_menu_enabled_to_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[server]
+composer_add_menu_enabled = false
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let map: HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED")
+                .map(String::as_str),
+            Some("false")
         );
     }
 
@@ -2029,6 +2087,39 @@ forbid_session_user_id_in_terminal = true
         std::env::set_var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL", "false");
         assert!(!forbid_session_user_id_in_terminal());
         std::env::remove_var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL");
+    }
+
+    #[test]
+    fn toml_maps_trigger_plugin_hooks_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[server]
+trigger_plugin_hooks_enabled = true
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let map: HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn trigger_plugin_hooks_enabled_defaults_off() {
+        let _guard = env_guard();
+        std::env::remove_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED");
+        assert!(!trigger_plugin_hooks_enabled());
+        std::env::set_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED", "true");
+        assert!(trigger_plugin_hooks_enabled());
+        std::env::set_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED", "false");
+        assert!(!trigger_plugin_hooks_enabled());
+        std::env::remove_var("POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED");
     }
 
     #[test]

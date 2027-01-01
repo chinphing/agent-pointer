@@ -77,6 +77,19 @@ function workspaceRelativePath(workspaceRoot: string, absolutePath: string): str
   return normalizedPath.slice(normalizedRoot.length + 1)
 }
 
+/** 助手正文里约定的工作区文件链接 scheme（见 `_shared/COMMUNICATION_PUBLIC.md`）。 */
+export const WORKSPACE_FILE_LINK_SCHEME = 'pointer-file:'
+
+function classifyFilesystemReference(
+  workspaceRoot: string,
+  absolutePath: string
+): WorkspaceMarkdownReference {
+  const relative = workspaceRelativePath(workspaceRoot, absolutePath)
+  return relative === null
+    ? { kind: 'local', path: absolutePath }
+    : { kind: 'workspace', path: relative }
+}
+
 export function resolveWorkspaceMarkdownReference(
   workspaceRoot: string,
   sourcePath: string,
@@ -84,38 +97,92 @@ export function resolveWorkspaceMarkdownReference(
 ): WorkspaceMarkdownReference {
   const trimmed = href.trim()
   if (!trimmed) return { kind: 'unsupported', label: href }
-  const decodedPathPart = decodeReferencePath(trimmed.split('#', 1)[0]!.split('?', 1)[0]!)
+  let decodedPathPart = decodeReferencePath(trimmed.split('#', 1)[0]!.split('?', 1)[0]!)
 
-  // A Windows drive path is parsed as a URL with a one-letter protocol, so
-  // filesystem absolutes must be classified before URL handling.
-  if (isAbsoluteFilesystemPath(decodedPathPart)) {
-    const relative = workspaceRelativePath(workspaceRoot, decodedPathPart)
-    return relative === null
-      ? { kind: 'local', path: decodedPathPart }
-      : { kind: 'workspace', path: relative }
-  }
-
-  try {
-    const url = new URL(trimmed)
-    if (url.protocol === 'http:' || url.protocol === 'https:') {
-      return { kind: 'external', url: trimmed }
+  // `pointer-file://…` 不走 URL 解析：`pointer-file://a/b.md` 会把首段 `a`
+  // 当成 host 吃掉，只能按字符串剥 scheme。
+  const fileLink = /^pointer-file:(.*)$/i.exec(decodedPathPart)
+  if (fileLink) {
+    // `pointer-file://a/b.md` 是相对路径，`pointer-file:///abs/b.md` 是绝对路径：
+    // 先去掉 scheme 的 `//`，剩下还带前导斜杠才算绝对。
+    const remainder = fileLink[1]!
+    let target = remainder.startsWith('//') ? remainder.slice(2) : remainder.replace(/^[\\/]+/, '')
+    if (!target) return { kind: 'unsupported', label: href }
+    if (/^\/[A-Za-z]:\//.test(target)) target = target.slice(1)
+    if (isAbsoluteFilesystemPath(target)) return classifyFilesystemReference(workspaceRoot, target)
+    // 该 scheme 的约定是工作区相对路径，与链接所在文件无关。
+    return resolveRelativeReference(workspaceRoot, '', target)
+  } else if (isAbsoluteFilesystemPath(decodedPathPart)) {
+    // A Windows drive path is parsed as a URL with a one-letter protocol, so
+    // filesystem absolutes must be classified before URL handling.
+    return classifyFilesystemReference(workspaceRoot, decodedPathPart)
+  } else if (!isAbsoluteFilesystemPath(decodedPathPart)) {
+    try {
+      const url = new URL(trimmed)
+      if (url.protocol === 'http:' || url.protocol === 'https:') {
+        return { kind: 'external', url: trimmed }
+      }
+      if (url.protocol === 'file:') {
+        let localPath = decodeReferencePath(url.pathname)
+        if (/^\/[A-Za-z]:\//.test(localPath)) localPath = localPath.slice(1)
+        return classifyFilesystemReference(workspaceRoot, localPath)
+      }
+      return { kind: 'unsupported', label: trimmed }
+    } catch {
+      // Relative and absolute filesystem references are handled below.
     }
-    if (url.protocol === 'file:') {
-      let localPath = decodeReferencePath(url.pathname)
-      if (/^\/[A-Za-z]:\//.test(localPath)) localPath = localPath.slice(1)
-      const relative = workspaceRelativePath(workspaceRoot, localPath)
-      return relative === null
-        ? { kind: 'local', path: localPath }
-        : { kind: 'workspace', path: relative }
-    }
-    return { kind: 'unsupported', label: trimmed }
-  } catch {
-    // Relative and absolute filesystem references are handled below.
   }
 
   const pathPart = decodedPathPart
   if (!pathPart) return { kind: 'unsupported', label: trimmed }
+  return resolveRelativeReference(workspaceRoot, sourcePath, pathPart)
+}
 
+/** 相对路径引用：以 `sourcePath` 所在目录为基准（`sourcePath` 为空时即工作区根）。 */
+export function workspaceFileLinkPath(workspaceRoot: string, href: string): string | null {
+  if (!/^pointer-file:/i.test(href.trim())) return null
+  const reference = resolveWorkspaceMarkdownReference(workspaceRoot, '', href)
+  return reference.kind === 'workspace' ? reference.path : null
+}
+
+export type WorkspaceFileLinkTarget = {
+  path: string
+  /** 1-based 起始行（`#L42`）。 */
+  line?: number
+  /** 1-based 结束行（`#L42-L50`），缺省表示只高亮 `line` 一行。 */
+  endLine?: number
+}
+
+/** 解析链接 fragment 里的行号锚点：`#L42` / `#L42-L50`。 */
+function parseLineFragment(href: string): { line: number; endLine?: number } | null {
+  const hashIndex = href.indexOf('#')
+  if (hashIndex < 0) return null
+  const fragment = href.slice(hashIndex + 1).split('?', 1)[0]!.trim()
+  const match = /^L(\d+)(?:-L?(\d+))?$/i.exec(fragment)
+  if (!match) return null
+  const line = Number(match[1])
+  if (!Number.isFinite(line) || line < 1) return null
+  const endLine = match[2] ? Number(match[2]) : undefined
+  return endLine && endLine > line ? { line, endLine } : { line }
+}
+
+/**
+ * `pointer-file:` 链接的完整目标：工作区相对路径 + 可选行号锚点。
+ * 非该 scheme、或解析不到工作区路径时返回 null；行号锚点非法时只丢锚点，文件照常打开。
+ */
+export function workspaceFileLinkTarget(
+  workspaceRoot: string,
+  href: string
+): WorkspaceFileLinkTarget | null {
+  const path = workspaceFileLinkPath(workspaceRoot, href)
+  if (!path) return null
+  return { path, ...(parseLineFragment(href.trim()) ?? {}) }
+}
+function resolveRelativeReference(
+  workspaceRoot: string,
+  sourcePath: string,
+  pathPart: string
+): WorkspaceMarkdownReference {
   const sourceDirectory = sourcePath.replace(/\\/g, '/').split('/').slice(0, -1)
   const parts = [...sourceDirectory]
   let escapedWorkspace = false

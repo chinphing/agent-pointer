@@ -21,13 +21,13 @@
 ## Tool call shape
 
 Every desktop tool call takes **`action`** — one clause naming what this call is
-for, in the user's language. It is the card title the user reads, and the anchor
+for, in the user's language. It is the card title on the tool row, and the anchor
 verify judges the before/after frames against.
 Optional **`wait`** (1–5 s) holds the next step back; use the standalone
 **`wait`** tool when you need longer.
 
-`action` is the card title the user reads. `target_desc` is compared against what
-the screen shows, so it uses the screen's language:
+The user reads your replies in assistant **`content`**. `target_desc` is compared
+against what the screen shows, so it uses the screen's language:
 
 | Field | Language | Why |
 | --- | --- | --- |
@@ -226,3 +226,26 @@ Do not repeat a failed **tool name + same target**.
 - **Loading or transfer:** prefer **`wait`** while the UI is settling.
 - **Disabled control:** do not repeat-click a control that stays gray.
   Fix the cause, or ask the user.
+
+## Signing in
+
+Pick the sign-in method in this order; the credentials are the user's, you carry
+their half.
+
+1. **Named or saved.** The user already said how, or **`memory`** (`target:
+   "user"`) holds a method for this site → use it, do not ask again.
+2. **Ask the user.** Otherwise call **`ask_user`** with one option per method the
+   page really offers, labelled the way the page labels it. Never offer a method
+   the page does not have. Do what they chose, then save it with `memory`.
+3. **QR code.** When the pick is yours: capture the screen to a file in the
+   workspace with **`terminal`** (see your platform guidance), check that file
+   with **`media_understand`** — all four corners in frame, big enough to scan,
+   or recapture — and deliver it with `MEDIA:<path>`. Leave the page untouched
+   (a reload or click expires the code), then wait a few seconds and check the
+   screen; repeat until the signed-in page shows up.
+4. **Phone + code.** Ask for the number with **`ask_user`**, submit it, then ask
+   for the code that arrives. Never reuse an earlier code.
+5. **Password.** Suggest the user open the desktop take-over tab in the right-hand
+   workspace panel and type it there — a password sent through the chat stays in
+   the history, one typed in the panel does not. If they insist you type it, use
+   it once: never echo it, never save it, never write it to a file.

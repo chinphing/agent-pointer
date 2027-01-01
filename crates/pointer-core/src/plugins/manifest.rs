@@ -12,7 +12,7 @@ use std::collections::HashMap;
 /// 插件元信息段 `[plugin]`。
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginMeta {
-    /// 反向域名，全局唯一（如 `com.example.demo`）。
+    /// 简单 slug（如 `cwpt-login`）或反向域名（如 `com.example.demo`），全局唯一。
     pub id: String,
     pub name: String,
     pub version: String,
@@ -215,7 +215,7 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
-    /// 校验插件 id 是否为反向域名（`[a-z0-9-]+(\.[a-z0-9-]+)+`）。
+    /// 校验插件 id 是否为简单 slug 或反向域名。
     pub fn validate(&self) -> Result<()> {
         let meta = &self.plugin;
         if meta.id.trim().is_empty() {
@@ -223,9 +223,9 @@ impl PluginManifest {
                 "[plugin].id 不能为空（建议反向域名，如 com.example.demo）"
             ));
         }
-        if !is_reverse_domain(&meta.id) {
+        if !is_valid_plugin_id(&meta.id) {
             return Err(anyhow!(
-                "[plugin].id `{}` 必须是反向域名（如 com.example.demo，仅小写字母/数字/连字符/点）",
+                "[plugin].id `{}` 必须是简单 slug（如 cwpt-login）或反向域名（如 com.example.demo，仅小写字母/数字/连字符/点）",
                 meta.id
             ));
         }
@@ -316,6 +316,25 @@ fn is_reverse_domain(value: &str) -> bool {
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         })
+}
+
+/// 插件 id：反向域名或简单 slug（`cwpt-login`）。
+fn is_valid_plugin_id(value: &str) -> bool {
+    is_reverse_domain(value) || is_simple_slug(value)
+}
+
+fn is_simple_slug(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// 解析 `pointer-plugin.toml` 文本并校验。
@@ -507,5 +526,23 @@ enabled = false
         assert!(!is_reverse_domain(".com.example"));
         assert!(!is_reverse_domain("com..example"));
         assert!(!is_reverse_domain("Com.Example"));
+    }
+
+    #[test]
+    fn plugin_id_validation_accepts_slug_and_reverse_domain() {
+        assert!(is_valid_plugin_id("cwpt-login"));
+        assert!(is_valid_plugin_id("com.example.demo"));
+        assert!(!is_valid_plugin_id("-cwpt-login"));
+        assert!(!is_valid_plugin_id("cwpt-login-"));
+        assert!(!is_valid_plugin_id("CWPT-login"));
+        assert!(!is_valid_plugin_id("cwpt_login"));
+        assert!(!is_valid_plugin_id(""));
+    }
+
+    #[test]
+    fn parse_accepts_simple_plugin_id() {
+        let raw = VALID.replace("com.example.demo", "cwpt-login");
+        let manifest = parse(&raw).unwrap();
+        assert_eq!(manifest.plugin.id, "cwpt-login");
     }
 }

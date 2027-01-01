@@ -51,6 +51,7 @@ pub mod process_entry;
 pub mod run_activity;
 pub mod scheduler;
 pub mod server_access;
+pub mod server_admin_settings;
 pub mod server_config;
 pub mod server_workspace;
 pub(crate) mod scoped_env_slot;

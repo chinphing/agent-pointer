@@ -651,6 +651,12 @@ pub fn default_display_for(raw_name: &str, args: &Value, locale: UiLocale) -> To
                 .unwrap_or_default(),
         ),
         "read_lints" => (t(locale, "tools.readLints"), file_summary(args, "read")),
+        "trigger_plugin_hooks" => (
+            t(locale, "tools.triggerPluginHooks"),
+            str_field(args, &["plugin"])
+                .map(|s| truncate(&s, SUMMARY_MAX))
+                .unwrap_or_default(),
+        ),
         n if n.starts_with("task_board") => {
             let m = if method.is_empty() {
                 "patch"

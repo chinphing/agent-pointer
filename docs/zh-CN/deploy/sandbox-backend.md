@@ -165,6 +165,9 @@ POINTER_SANDBOX_LANG=zh_CN.UTF-8 ./docker/build.sh        # 固定中文
 POINTER_SANDBOX_LANG=en_US.UTF-8 ./docker/build.sh        # 固定英文
 # 多语言：逗号分隔，第一个是默认语言（LANG / LC_ALL / Chrome 界面），其余一并生成 locale
 POINTER_SANDBOX_LANG=zh_CN.UTF-8,en_US.UTF-8 ./docker/build.sh
+
+# 镜像默认时区（构建时定死进镜像；不指定时取构建机宿主时区，解析不出则 UTC）
+POINTER_SANDBOX_TZ=Asia/Shanghai ./docker/build.sh
 ```
 
 镜像里默认生成中文（`zh_CN.UTF-8`）和英文（`en_US.UTF-8`）两门 locale。用
@@ -173,6 +176,11 @@ ENV（`LANG` / `LC_ALL` / `LANGUAGE` / `POINTER_UI_LANG`）；不指定时取构
 宿主语言（macOS 看 `AppleLocale`，其余看 `LC_ALL` / `LC_MESSAGES` / `LANG`），
 解析不出（`C` / `POSIX`）就固定中文。建容器（`docker run`）时不传任何语言
 变量，容器语言就是镜像里的默认语言；改了语言要重新构建镜像并重建容器。
+
+时区同理：`POINTER_SANDBOX_TZ` 指定 IANA 时区名（如 `Asia/Shanghai`），不指定时
+取构建机宿主时区（读 `/etc/localtime` → `/etc/timezone`），解析不出就固定 `UTC`。
+构建时会写进镜像的 `/etc/localtime`、`/etc/timezone` 和 `TZ`；建容器时不传时区
+变量。改了时区要重新构建 base 层（`./docker/build.sh base` 或 `all`）并重建容器。
 
 | 镜像 | 体积 | 内容 |
 |---|---|---|

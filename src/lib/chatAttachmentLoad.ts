@@ -31,16 +31,35 @@ export async function resolveImagePreviewDataUrl(
   // through the session environment. `localAbsPath` is a HOST absolute path —
   // inside a sandbox it points at a file the environment cannot see, so using
   // it first made sandboxed images fall back to a file chip.
-  let preview
-  if (att.storageRelPath) {
-    preview = await previewChatMedia(att.storageRelPath, conversationId)
-  } else if (att.localAbsPath) {
-    preview = await previewMediaRef(att.localAbsPath, conversationId)
-  } else if (att.mediaRef) {
-    preview = await previewMediaRef(att.mediaRef, conversationId)
-  } else {
-    return null
+  // A locator failing is not fatal while another one may still resolve the
+  // same file (e.g. the storage env lookup fails but the host path works).
+  const loaders: Array<() => Promise<Awaited<ReturnType<typeof previewChatMedia>>>> = []
+  const seenLocators = new Set<string>()
+  const addLoader = (
+    locator: string | undefined,
+    load: (value: string) => Promise<Awaited<ReturnType<typeof previewChatMedia>>>
+  ) => {
+    const value = locator?.trim()
+    if (!value || seenLocators.has(value)) return
+    seenLocators.add(value)
+    loaders.push(() => load(value))
   }
+  addLoader(att.storageRelPath, rel => previewChatMedia(rel, conversationId))
+  addLoader(att.localAbsPath, ref => previewMediaRef(ref, conversationId))
+  addLoader(att.mediaRef, ref => previewMediaRef(ref, conversationId))
+  if (!loaders.length) return null
+
+  let preview: Awaited<ReturnType<typeof previewChatMedia>> | undefined
+  let lastError: unknown
+  for (const load of loaders) {
+    try {
+      preview = await load()
+      break
+    } catch (e) {
+      lastError = e
+    }
+  }
+  if (!preview) throw lastError
 
   const mime =
     preview.mimeType && preview.mimeType !== 'application/octet-stream'

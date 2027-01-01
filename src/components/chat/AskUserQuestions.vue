@@ -28,7 +28,9 @@ import { parseMarkdown } from '../../lib/markdownConfig'
 import {
   DEFAULT_CONTROL_EM,
   controlEmFromCardWidth,
-  isInlineQuestion
+  isInlineQuestion,
+  labelCostEm,
+  rowEmFromCardWidth
 } from '../../lib/askUserLayout'
 import { useMarkdownCodeCopy } from '../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../composables/useMarkdownCharts'
@@ -330,6 +332,7 @@ let cardObserver: ResizeObserver | null = null
 const controlEm = computed(
   () => controlEmFromCardWidth(cardWidth.value) ?? DEFAULT_CONTROL_EM
 )
+const rowWidthEm = computed(() => rowEmFromCardWidth(cardWidth.value) ?? undefined)
 
 onMounted(() => {
   const el = cardRef.value
@@ -349,10 +352,16 @@ onBeforeUnmount(() => {
   cardObserver = null
 })
 
-/** One line when the whole set fits the control column, otherwise stacked rows. */
+/** One line when both the label and the control set fit, otherwise stacked rows. */
 function isInline(question: AskUserQuestion): boolean {
   return isInlineQuestion(question, {
     controlEm: controlEm.value,
+    rowWidthEm: rowWidthEm.value,
+    labelEm: labelCostEm({
+      id: questions.value.length > 1 ? question.id : null,
+      title: question.title,
+      detailLabel: question.detail ? t('chat.askUserDetailShow') : null
+    }),
     completedLabels: isCompleted.value ? completedList(question).map(item => item.label) : null
   })
 }

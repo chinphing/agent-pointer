@@ -99,3 +99,10 @@ Do **not** use the application search overlay, menu, or panel for that case whil
 - Session home is `~`; list it before assuming a folder exists.
 - File manager location bar: `ctrl+l` → path → Enter
 - Search in folder: `ctrl+f`; enable “search subfolders” / recursive when listing nested files
+
+### Capturing the screen to a file
+
+Only for an image the user must see — a QR code to scan, an error they asked to
+look at. `scrot <path>` (or ImageMagick's `import -window root <path>`) writes the
+whole X desktop as PNG to `<path>` inside the workspace; `DISPLAY` is already set
+for you. Deliver it with `MEDIA:<path>`.

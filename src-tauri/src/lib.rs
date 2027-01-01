@@ -1,4 +1,5 @@
 mod channel_commands;
+mod server_admin_commands;
 mod channel_monitor;
 mod cloud_commands;
 mod commands;
@@ -715,6 +716,8 @@ pub fn run() {
             channel_commands::get_channel_webhook_url,
             channel_commands::get_channel_global_settings,
             channel_commands::update_channel_global_settings,
+            server_admin_commands::get_trigger_plugin_hooks_enabled,
+            server_admin_commands::set_trigger_plugin_hooks_enabled,
             channel_commands::start_weixin_login,
             channel_commands::get_weixin_login_status,
             channel_commands::has_weixin_credentials,

@@ -98,7 +98,7 @@ import ComposerSlashMenu from './ComposerSlashMenu.vue'
 import SummonChip from './SummonChip.vue'
 import MacosComputerPermissionsModal from './MacosComputerPermissionsModal.vue'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
-import { resolveComposerPlaceholder } from '../../lib/webBranding'
+import { resolveComposerAddMenuEnabled, resolveComposerPlaceholder } from '../../lib/webBranding'
 import { randomUuid } from '../../lib/randomUuid'
 import {
   COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
@@ -393,6 +393,7 @@ async function stopAndSendNow() {
 
 // ── 输入框加号菜单：技能 / 专家召唤 ──
 
+const composerAddMenuEnabled = resolveComposerAddMenuEnabled()
 const showAddMenu = ref(false)
 const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
 const addMenuUsage = ref<SummonUsage>(readSummonUsage())
@@ -575,6 +576,10 @@ function openAddMenu() {
 }
 
 function toggleAddMenu() {
+  if (!composerAddMenuEnabled) {
+    onAddMenuUploadFile()
+    return
+  }
   if (showAddMenu.value) showAddMenu.value = false
   else openAddMenu()
 }
@@ -2644,8 +2649,8 @@ onUnmounted(() => {
             type="button"
             data-composer-add-root
             class="composer-agent-trigger mb-0.5 shrink-0 self-end cursor-pointer md:hidden"
-            :title="t('chat.composerAdd')"
-            :aria-expanded="showAddMenu"
+            :title="composerAddMenuEnabled ? t('chat.composerAdd') : t('chat.addMenuUploadFile')"
+            :aria-expanded="composerAddMenuEnabled && showAddMenu"
             @click="toggleAddMenu"
           >
             <Plus class="w-4 h-4 shrink-0 text-muted" />
@@ -2668,8 +2673,8 @@ onUnmounted(() => {
                 type="button"
                 data-composer-add-root
                 class="composer-agent-trigger cursor-pointer"
-                :title="t('chat.composerAdd')"
-                :aria-expanded="showAddMenu"
+                :title="composerAddMenuEnabled ? t('chat.composerAdd') : t('chat.addMenuUploadFile')"
+                :aria-expanded="composerAddMenuEnabled && showAddMenu"
                 @click="toggleAddMenu"
               >
                 <Plus class="w-4 h-4 shrink-0 text-muted" />

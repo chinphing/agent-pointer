@@ -142,11 +142,13 @@ vi.mock('../../stores/chat', () => ({
 
 const workspacePanelStoreMock = vi.hoisted(() => {
   const { reactive } = require('vue') as typeof import('vue')
-  return reactive({
+  const store = reactive({
     pendingTurnDiff: null as unknown,
     pendingTurnChanges: null as unknown,
+    pendingWorkspaceFile: null as unknown,
     consumePendingTurnDiff: () => null as unknown,
     consumePendingTurnChanges: vi.fn(() => null as unknown),
+    consumePendingWorkspaceFile: vi.fn(() => null as unknown),
     setOpen: vi.fn(),
     toggleOpen: vi.fn(),
     readConversationTabs: vi.fn((_id: string): { activeView: string; docTabs: unknown[] } | null => null),
@@ -154,6 +156,12 @@ const workspacePanelStoreMock = vi.hoisted(() => {
     setGitBranch: vi.fn(),
     gitBranchFor: vi.fn(() => '')
   })
+  store.consumePendingWorkspaceFile = vi.fn(() => {
+    const next = store.pendingWorkspaceFile
+    store.pendingWorkspaceFile = null
+    return next
+  })
+  return store
 })
 
 const consoleState = vi.hoisted(() => {
@@ -246,6 +254,7 @@ beforeEach(() => {
   workspacePanelStoreMock.pendingTurnDiff = null
   workspacePanelStoreMock.pendingTurnChanges = null
   workspacePanelStoreMock.consumePendingTurnChanges.mockReturnValue(null)
+  workspacePanelStoreMock.pendingWorkspaceFile = null
   apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
   apiMocks.getWorkspaceGitDiff.mockResolvedValue({
     path: '',
@@ -704,6 +713,57 @@ describe('WorkspacePanel Markdown references', () => {
       expect.objectContaining({ path: 'docs/missing.md' })
     )
     warn.mockRestore()
+  })
+
+  it('reuses the open tab and moves the highlight when a pointer-file line request repeats', async () => {
+    apiMocks.readWorkspaceFile.mockImplementation(async (_root: string, path: string) => ({
+      path,
+      content: 'line1\nline2\nline3\nline4\nline5',
+      sizeBytes: 30,
+      truncated: false,
+      binary: false
+    }))
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    workspacePanelStoreMock.pendingWorkspaceFile = { conversationId: '', path: 'src/main.ts', line: 2 }
+    await settle()
+    workspacePanelStoreMock.pendingWorkspaceFile = { conversationId: '', path: 'src/main.ts', line: 4 }
+    await settle()
+
+    expect(host.querySelectorAll('.workspace-preview-tab')).toHaveLength(1)
+    expect(apiMocks.readWorkspaceFile).toHaveBeenCalledTimes(1)
+    const highlighted = host.querySelectorAll('.file-preview-row.is-target-line')
+    expect(highlighted).toHaveLength(1)
+    expect(highlighted[0]?.getAttribute('data-line')).toBe('4')
+  })
+
+  it('clears the line highlight after switching to another file and back', async () => {
+    apiMocks.readWorkspaceFile.mockImplementation(async (_root: string, path: string) => ({
+      path,
+      content: 'line1\nline2\nline3\nline4\nline5',
+      sizeBytes: 30,
+      truncated: false,
+      binary: false
+    }))
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    workspacePanelStoreMock.pendingWorkspaceFile = { conversationId: '', path: 'src/main.ts', line: 4 }
+    await settle()
+    expect(host.querySelectorAll('.file-preview-row.is-target-line')).toHaveLength(1)
+
+    // 切到别的文件：旧文件的高亮随之清掉（tab 还挂着，只是不亮）。
+    workspacePanelStoreMock.pendingWorkspaceFile = { conversationId: '', path: 'src/other.ts' }
+    await settle()
+    expect(host.querySelectorAll('.file-preview-row.is-target-line')).toHaveLength(0)
+
+    // 再切回原文件也不会重新亮起来。
+    const mainTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-preview-tab')]
+      .find(tab => tab.textContent?.includes('main.ts'))!
+    mainTab.click()
+    await settle()
+    expect(host.querySelectorAll('.file-preview-row.is-target-line')).toHaveLength(0)
   })
 
   it('covers the panel while dragging the resize handle', async () => {

@@ -383,6 +383,7 @@ skills_dir = "skills"
 # --- Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）---
 # page_title = "Acme · AI 助手"                 # env POINTER_SERVER_PAGE_TITLE
 # composer_placeholder = "有什么可以帮你？"      # env POINTER_SERVER_COMPOSER_PLACEHOLDER
+# composer_add_menu_enabled = false              # env POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED（false 时 + 直接选附件）
 # welcome_tip_title = "我是 Acme AI 助手"        # env POINTER_SERVER_WELCOME_TIP_TITLE
 # welcome_tip_body = "提交附件后我会自动处理…"    # env POINTER_SERVER_WELCOME_TIP_BODY
 # turn_elapsed_active = "任务处理中"             # env POINTER_SERVER_TURN_ELAPSED_ACTIVE
@@ -406,6 +407,8 @@ skills_dir = "skills"
 # require_allowed_users = false               # env POINTER_SERVER_REQUIRE_ALLOWED_USERS
 # 禁止 Agent 终端里出现 SESSION_USER_ID 字面量（默认 false）
 # forbid_session_user_id_in_terminal = false  # env POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL
+# 启用内置工具 trigger_plugin_hooks（默认 false；关闭时不注册工具、不注入提示词）
+# trigger_plugin_hooks_enabled = false       # env POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED
 
 # Webhook 入站鉴权（未设时 /api/webhooks/:src 一律 401）
 [webhooks]
@@ -445,6 +448,7 @@ skills_dir = "skills"
 | `sse_padding_periodic_bytes` | `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | 定时 padding 字节数（不设置时复用 `sse_padding_bytes`） | 同首帧字节数 |
 | `sse_padding_interval_ms` | `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | 定时 padding 间隔（毫秒，`0` 关闭定时补发） | `3000` |
 | `cors_origins` | `POINTER_SERVER_CORS_ORIGINS` | 浏览器 CORS 允许的 Origin | 关闭（仅同源） |
+| `trigger_plugin_hooks_enabled` | `POINTER_SERVER_TRIGGER_PLUGIN_HOOKS_ENABLED` | 注册内置工具 `trigger_plugin_hooks` 并注入提示词 | `false`（不注册、不注入） |
 
 行为与前端约定见 [`../ui/web-branding-welcome-elapsed.md`](../ui/web-branding-welcome-elapsed.md)。本地 Vite 联调可用同名 `VITE_*` 覆盖 meta（空 `VITE_WEB_API_BASE` 走 `/api` 同源代理，避免跨站丢 cookie）。
 

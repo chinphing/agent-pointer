@@ -155,7 +155,7 @@ Pointer 已有插件、技能、agent、MCP、hooks、子智能体、媒体生�
 
 **实测**：
 
-- 只支持 `PreToolUse/PostToolUse/SessionStart/SessionEnd/PostUserLogin`（`crates/pointer-core/src/plugins/hooks.rs:48-67`）；`HookEntry` 只有 `matcher/command/fail_closed/timeout_ms`（`:76-87`）。
+- 只支持 `PreToolUse/PostToolUse/SessionStart/SessionEnd/PostUserLogin`（`crates/pointer-core/src/plugins/hooks.rs:48-67`）；`HookEntry` 只有 `matcher/command/fail_closed/timeout_ms/ondemand/requires_approval`（`:76-95`）。
 - 缺 `UserPromptSubmit`、`SubagentStop`、`Interrupt`；缺 `type: "mcp_tool"`；缺插件根环境变量注入。
 - `SessionStart` 在 Pointer 是 Run 级（`hooks.rs:54-58`），与参考实现的会话级语义不同。
 - 实际样例：`long-manuscript-expert` 用 `UserPromptSubmit` + `SessionEnd`，命令依赖插件根变量和托管 Python。

@@ -2350,6 +2350,10 @@ mod builtin_agent_tests {
             agent.system_prompt.contains("## Positioning"),
             "communication should state positioning scenes"
         );
+        assert!(
+            agent.system_prompt.contains("## Signing in"),
+            "communication should carry the sign-in chapter"
+        );
         // There is no `*_index` tool in `mouse.schema.yaml`; every pointing tool
         // is `*_at`. A "label index" route would point at a tool that cannot be
         // called.
@@ -2594,20 +2598,24 @@ mod builtin_agent_tests {
             "COMMUNICATION_PUBLIC should define workspace purpose"
         );
         assert!(
-            s.contains("Mid-run `content`"),
-            "COMMUNICATION_PUBLIC should constrain mid-run assistant content"
-        );
-        assert!(
-            s.contains("tool rows and the task board"),
-            "COMMUNICATION_PUBLIC should send process progress to tools and the board"
-        );
-        assert!(
             s.contains("User-visible delivery"),
             "COMMUNICATION_PUBLIC should state that only content is user-visible delivery"
         );
         assert!(
             s.contains("not a substitute for the reply"),
             "COMMUNICATION_PUBLIC should warn tool results are not the reply surface"
+        );
+        assert!(
+            s.contains("pointer-file://"),
+            "COMMUNICATION_PUBLIC should document the workspace file link scheme"
+        );
+        assert!(
+            s.contains("#L42"),
+            "COMMUNICATION_PUBLIC should document line anchors on workspace file links"
+        );
+        assert!(
+            s.contains("#L42-L50"),
+            "COMMUNICATION_PUBLIC should document line range anchors on workspace file links"
         );
         assert!(
             !s.contains("macro milestone"),

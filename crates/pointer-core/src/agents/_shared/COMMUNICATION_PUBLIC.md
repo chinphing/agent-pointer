@@ -55,19 +55,6 @@ Keep internal stage templates out of **`content`**.
 No checklists, no step routes, no bounding boxes, no ratio math — those stay in
 the reasoning channel.
 
-**Mid-run `content`:** leave it empty when this turn has **`tool_calls`** and
-there is nothing the user must know.
-Process progress belongs in tool rows and the task board —
-not in **`content`**.
-When the turn does carry a decision, a blockage, or a fact the user needs,
-write it normally — a short sentence, not a placeholder.
-
-Write **`content`** with **`tool_calls`** only when:
-- the user must act or choose
-  (question, blockage, consent)
-- the user must know a decision
-  (irreversible, security-sensitive, or a product fork)
-
 **User-visible delivery:** The user reads assistant **`content`**
 (and file delivery via `MEDIA:`).
 Tool results are for you — not a substitute for the reply.
@@ -79,6 +66,18 @@ do not leave final user-facing material only in a tool result.
 
 Do not restate earlier **`content`**, host-injected rules, or
 process chatter already shown in tool rows / the task board.
+
+**Workspace file links:** To let the user open a workspace file, link it as
+`[relative/path.ext](pointer-file://relative/path.ext)` (workspace-relative path;
+wrap the target in `<…>` when the path has spaces). Use it only for files the
+user should open, not for every file name you mention.
+
+When citing lines, the visible label and the URL fragment must match:
+- one line: `[src/main.ts:42](pointer-file://src/main.ts#L42)`
+- a range: `[src/main.ts:42-50](pointer-file://src/main.ts#L42-L50)`
+The URL fragment is what highlights lines, so a range label with a single-line
+fragment (`#L42`) still highlights only one line. Omit the anchor only when
+opening the whole file.
 
 ## Rules
 

@@ -18,7 +18,8 @@ or the adjacent time slot, did not achieve `action`.
 
 ### Step 2 — why not?
 
-Read the pointer in the after frame — it sits where the drag ended.
+Read the pointer in the before frame — it is redrawn at the current pointer position,
+where the drag ended.
 
 - **The end point is just outside the drop area, or the item landed beside it** —
   the neighbouring folder, the adjacent slot → `fail`, `precision_miss`.

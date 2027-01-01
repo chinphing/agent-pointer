@@ -165,7 +165,13 @@ Session mounts are primarily two volumes: `{users}/{key}/home` → `/home/pointe
 ```bash
 ./docker/build.sh desktop    # 产出 pointer-sandbox-desktop:<ver>，同时打 pointer-sandbox-desktop:latest 别名
 ./docker/build.sh            # 全部：base → headless → desktop
+POINTER_SANDBOX_TZ=Asia/Shanghai ./docker/build.sh  # 固定镜像时区；不指定时取构建机宿主时区
 ```
+
+The image timezone is baked in at build time (`/etc/localtime`, `/etc/timezone`, `TZ`).
+Set `POINTER_SANDBOX_TZ` to an IANA name (e.g. `Asia/Shanghai`) to override it;
+otherwise it is read from the build host and falls back to `UTC`. Changing it
+requires rebuilding the base layer and recreating containers.
 
 > **The server package ships the build context**: the unzipped `pointer-server-*.zip`
 > contains a `docker/` directory (two Dockerfiles, browser entry, desktop menu, entrypoint;

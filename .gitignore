@@ -1,13 +1,55 @@
+# 依赖与构建产物
 node_modules
 dist
 dist-ssr
+target
+src-tauri/gen
+
+# vite / vitest writes a compiled config next to vite.config.ts
+vite.config.ts.timestamp-*.mjs
+
+# 编辑器与系统文件
 .DS_Store
-*.local
 .vscode/*
 !.vscode/extensions.json
-target
 .codebuddy
-src-tauri/gen
+
+# 本地配置、密钥与数据库（绝不入库）
+*.local
+pointer.local.env
+signing/macos/signing.env
+signing/macos/*.p12
+signing/macos/*.p8
+scripts/signing/macos/signing.env
+crates/pointer-core/tests/locate_fixture/.env
+admin/*.db
+admin/*.db-shm
+admin/*.db-wal
+# CWPT 技能测试的残留：token.txt 含真实会话 cookie，绝不能进仓库
+token.txt
+
+# 本地运行缓存与日志
+logs/
+*.log
+.cache/
+**/*/__pycache__
+*.pyc
+
+# 本地调试、测试与部署现场（截图、临时脚本、测试数据、部署插件）
+# P0 harness output (screenshots, crops, results.json) — regenerate, do not commit.
+cases/
+# Scratch UI crops from debugging sessions.
+.tmp-ui/
+.quick-deploy/
+.dev-sandbox/
+react-check/
+.e2e/
+.tmp/
+/tmp/
+/deploy/
+
+# 评测数据与脚本分仓维护：脚本在 ../pointer-eval/，数据在 ../pointer-eval-data/。
+# 旧的内嵌 benchmark 仓库已迁出，这里不再需要 ignore 规则。
 
 # Win7 离线版安装包内置的 WebView2 109 固定版运行时（约 200MB，见
 # docs/zh-CN/deploy/windows-7.md 6.5）。CI 现下现用，不入库。
@@ -17,66 +59,3 @@ src-tauri/webview2-fixed/
 src-tauri/ucrt-x64/
 # 离线包在 CI 里的暂存目录，避免本地试跑时把 200MB 安装包带进 git status。
 win7-offline/
-
-# Per-developer control-plane defaults (see pointer.local.env.example).
-pointer.local.env
-
-# quick-deploy local state: pids, logs, data dirs, generated standalone password
-.quick-deploy/
-
-# macOS signing: only signing.env.example / README.md are committed;
-# real secrets and cert material stay local.
-signing/macos/signing.env
-signing/macos/*.p12
-signing/macos/*.p8
-scripts/signing/macos/signing.env
-
-# local runtime logs (do not commit)
-logs/
-*.log
-
-**/*/__pycache__
-*.pyc
-
-# local test/debug scratch (scripts, logs, phoenix.db, venv)
-react-check/
-
-# 本地控制面 dev 库：里面存着加密后的服务商密钥，绝不入库
-admin/*.db
-admin/*.db-shm
-admin/*.db-wal
-
-# vite / vitest writes a compiled config next to vite.config.ts
-vite.config.ts.timestamp-*.mjs
-
-# 评测数据与脚本分仓维护：脚本在 ../pointer-eval/，数据在 ../pointer-eval-data/。
-# 旧的内嵌 benchmark 仓库已迁出，这里不再需要 ignore 规则。
-
-# P0 harness output (screenshots, crops, results.json) — regenerate, do not commit.
-cases/
-
-# Scratch UI crops from debugging sessions.
-.tmp-ui/
-
-# locate_fixture 的本地 API key（模板是 env.example，见 README）
-crates/pointer-core/tests/locate_fixture/.env
-
-# CWPT 技能测试的残留：token.txt 含真实会话 cookie，绝不能进仓库
-token.txt
-.cache/
-
-# 本地 E2B 沙箱开发环境（scripts/dev-sandbox.sh 产物）
-.dev-sandbox/
-
-# 本地登录联调产物（含测试密钥/口令，勿提交）
-/tmp/l1-auth/
-/tmp/l2-auth/
-/tmp/l3-rate/
-/tmp/l3-rl.toml
-/tmp/mg/
-/tmp/portal-doc/
-/tmp/login-design/
-/tmp/e2e-shots/
-
-# 本地测试现场（双账号服务器数据、浏览器 profile、venv）
-/tmp/

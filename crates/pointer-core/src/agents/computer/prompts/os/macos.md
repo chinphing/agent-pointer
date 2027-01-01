@@ -90,3 +90,9 @@ Do **not** use Spotlight, Dock clicks, or Finder for that case while **`launch_a
 - Installed apps: `/Applications`
 - **Go to Folder** in Finder or open/save dialogs: `command+shift+g` → path → Enter
 - **Search in Finder**: `command+f`; scope to the current folder when listing subfolders
+
+### Capturing the screen to a file
+
+Only for an image the user must see — a QR code to scan, an error they asked to
+look at. `screencapture -x <path>` writes the whole screen as PNG to `<path>`
+inside the workspace, with no shutter sound. Deliver it with `MEDIA:<path>`.

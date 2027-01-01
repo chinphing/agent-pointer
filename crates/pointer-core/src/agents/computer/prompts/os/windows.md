@@ -104,3 +104,18 @@ Do **not** use Start search, the Start menu, or taskbar clicks for that case whi
 - Session home is `~`; list it before assuming a folder exists.
 - In File Explorer or open/upload dialogs: focus the path bar, paste the folder path, Enter
 - Search within a folder: `ctrl+f` in Explorer or the dialog
+
+### Capturing the screen to a file
+
+Only for an image the user must see — a QR code to scan, an error they asked to
+look at. PowerShell saves the primary screen to `<path>` inside the workspace:
+
+```powershell
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+[System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+$bmp.Save('<path>')
+```
+
+Deliver it with `MEDIA:<path>`.

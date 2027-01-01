@@ -87,6 +87,7 @@ entries! {
     "tools.delegate" => "委派子任务", "Delegate subtask",
     "tools.runSubagent" => "委派子任务", "Delegate subtask",
     "tools.readLints" => "代码检查", "Lint check",
+    "tools.triggerPluginHooks" => "触发插件钩子", "Trigger plugin hooks",
     "tools.listApps" => "列出应用", "List apps",
     "tools.launchApp" => "启动应用", "Launch app",
     "tools.useScreen" => "切换屏幕", "Switch display",

@@ -19,7 +19,8 @@ neighbouring icon did not achieve `action`.
 
 ### Step 2 — why not?
 
-Read the pointer in the after frame — it sits where the hover was aimed.
+Read the pointer in the before frame — it is redrawn at the current pointer position,
+where the hover was aimed.
 
 - **The pointer is on the neighbouring element, or that element reacted** —
   the adjacent icon, the item above or below → `fail`, `precision_miss`.

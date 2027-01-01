@@ -18,6 +18,7 @@ pub mod run_subagent;
 pub mod skill;
 pub mod terminal;
 pub mod tool_search;
+pub mod trigger_plugin_hooks;
 mod terminal_askpass;
 mod terminal_elevated;
 pub mod terminal_prompt;
@@ -53,6 +54,9 @@ use std::sync::Arc;
 /// 拿不到上下文就报错，不按部署档位回落宿主。
 pub type ToolHandler =
     Arc<dyn Fn(&crate::session_ctx::SessionCtx, serde_json::Value) -> Result<String> + Send + Sync>;
+
+/// 按本次调用参数判定是否需要强制审批（例如 ondemand 插件条目自己声明）。
+pub type ToolApprovalFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
 /// 不需要会话上下文的处理器（工具自检 / 纯计算 / 已有自己的宿主状态）。
 ///
@@ -628,6 +632,8 @@ pub struct ToolEntry {
     /// When true, the tool requires user approval even when global `tool_approval_mode`
     /// is `auto` (e.g. MCP per-tool `approval_mode=prompt`).
     pub force_approval: bool,
+    /// Per-invocation forced approval; overrides static `force_approval` when set.
+    pub invocation_forces_approval: Option<ToolApprovalFn>,
 }
 
 impl ToolEntry {
@@ -699,6 +705,7 @@ impl ToolEntry {
             plugin_id: None,
             description: None,
             force_approval: false,
+            invocation_forces_approval: None,
         }
     }
 
@@ -757,6 +764,15 @@ impl ToolEntry {
     /// Force approval for this tool regardless of global `tool_approval_mode`.
     pub fn with_force_approval(mut self, force: bool) -> Self {
         self.force_approval = force;
+        self
+    }
+
+    /// Decide forced approval from the concrete invocation arguments.
+    pub fn with_invocation_forces_approval<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&Value) -> bool + Send + Sync + 'static,
+    {
+        self.invocation_forces_approval = Some(Arc::new(predicate));
         self
     }
 }
@@ -1597,6 +1613,20 @@ impl ToolRegistry {
             .read()
             .get(&key)
             .is_some_and(|e| e.force_approval)
+    }
+
+    /// Whether this concrete invocation forces approval even in auto mode.
+    /// Static `force_approval` wins; otherwise the per-invocation predicate runs.
+    pub fn tool_invocation_forces_approval(&self, name: &str, args: &Value) -> bool {
+        let key = self.resolve_lookup_name(name);
+        let guard = self.inner.read();
+        guard.get(&key).is_some_and(|entry| {
+            entry.force_approval
+                || entry
+                    .invocation_forces_approval
+                    .as_ref()
+                    .is_some_and(|predicate| predicate(args))
+        })
     }
 
     /// For merged `file` tool, only `write` and `edit` need approval; other tools use registry flag.

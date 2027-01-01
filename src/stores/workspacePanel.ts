@@ -18,6 +18,16 @@ export type WorkspaceTurnChangesRequest = {
   conversationId: string
 }
 
+/** 从聊天区打开某个工作区文件（`pointer-file://` 链接）。 */
+export type WorkspaceFileRequest = {
+  conversationId: string
+  path: string
+  /** 1-based 起始行（链接里的 `#L42`），缺省表示只打开文件不定位。 */
+  line?: number
+  /** 1-based 结束行（`#L42-L50`）。 */
+  endLine?: number
+}
+
 const OPEN_STORAGE_KEY = 'pointer.workspacePanel.open'
 
 function readStoredOpen(): boolean {
@@ -33,6 +43,7 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
   const open = ref(readStoredOpen())
   const pendingTurnDiff = ref<WorkspaceTurnDiffRequest | null>(null)
   const pendingTurnChanges = ref<WorkspaceTurnChangesRequest | null>(null)
+  const pendingWorkspaceFile = ref<WorkspaceFileRequest | null>(null)
   /** Per-conversation active view + open doc tabs (newest last). */
   const conversationTabs = ref<Record<string, WorkspaceConversationTabsState>>(readStoredTabs())
   /** 当前分支缓存（key = workspaceRoot + conversationId，worktree 会话按会话解析目录）；由常驻的 WorkspacePanel 写入。 */
@@ -112,10 +123,23 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
     return next
   }
 
+  /** 打开工作区面板并定位到某个工作区文件。 */
+  function openWorkspaceFile(request: WorkspaceFileRequest) {
+    pendingWorkspaceFile.value = request
+    setOpen(true)
+  }
+
+  function consumePendingWorkspaceFile(): WorkspaceFileRequest | null {
+    const next = pendingWorkspaceFile.value
+    pendingWorkspaceFile.value = null
+    return next
+  }
+
   return {
     open,
     pendingTurnDiff,
     pendingTurnChanges,
+    pendingWorkspaceFile,
     conversationTabs,
     gitBranches,
     setGitBranch,
@@ -127,6 +151,8 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
     openTurnDiff,
     consumePendingTurnDiff,
     openTurnChanges,
-    consumePendingTurnChanges
+    consumePendingTurnChanges,
+    openWorkspaceFile,
+    consumePendingWorkspaceFile
   }
 })

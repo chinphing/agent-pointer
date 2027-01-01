@@ -49,6 +49,7 @@ mod captcha_glyphs;
 mod channels;
 mod client_ip;
 mod sandbox_desktop;
+mod system_settings;
 mod web_session;
 
 use web_session::WebSessionStore;
@@ -60,6 +61,9 @@ use channels::{
     update_channel_global_settings, update_channels, weixin_login_status,
 };
 use serde::Deserialize;
+use system_settings::{
+    get_trigger_plugin_hooks_enabled, set_trigger_plugin_hooks_enabled,
+};
 use tower_http::{
     compression::{
         predicate::{NotForContentType, Predicate, SizeAbove},
@@ -1315,6 +1319,10 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/api/channels/global-settings",
             get(get_channel_global_settings).put(update_channel_global_settings),
+        )
+        .route(
+            "/api/system/trigger-plugin-hooks",
+            get(get_trigger_plugin_hooks_enabled).put(set_trigger_plugin_hooks_enabled),
         )
         .route("/api/channels/config", get(get_channels_config))
         .route(
@@ -2693,13 +2701,24 @@ async fn preview_media_ref(
 ) -> Result<Json<ChatMediaPreview>, ApiError> {
     require_platform_access(&state)?;
     require_media_ref_access(&state, &q.media_ref)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let conversation_id = q
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let env = media_ref_env(&state, conversation_id.as_deref())?;
     let media_ref = q.media_ref.clone();
     // 媒体守卫要求显式操作者（库内不再静默放行）：归属已在
     // `require_media_ref_access` 里判过，这里把同一个身份带进阻塞闭包。
     let media_actor = platform_session_user_id(&state);
     // 远端后端的读取走网络（阻塞），丢到阻塞线程池，别卡住 tokio worker。
     let preview = tokio::task::spawn_blocking(move || {
+        // 绝对路径解析读的是线程绑定的会话；阻塞线程默认没有绑定，按会话
+        // 重放缓存环境（与桌面端 `preview_media_ref` 同一口径）。
+        let _session = conversation_id
+            .as_deref()
+            .and_then(pointer_core::env::session_env::bind_cached);
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::read_media_ref_preview_in_env(&media_ref, env.as_deref())
     })
@@ -2715,10 +2734,20 @@ async fn download_media_ref(
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
     require_media_ref_access(&state, &q.media_ref)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let conversation_id = q
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let env = media_ref_env(&state, conversation_id.as_deref())?;
     let media_ref = q.media_ref.clone();
     let media_actor = platform_session_user_id(&state);
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        // 同 `preview_media_ref`：阻塞线程按会话重放缓存环境，绝对路径才解析得动。
+        let _session = conversation_id
+            .as_deref()
+            .and_then(pointer_core::env::session_env::bind_cached);
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::media_ref_body_in_env(
             &media_ref,
@@ -4112,6 +4141,32 @@ mod conversation_access_tests {
             assert!(
                 body.contains("chat_media_user_id(&state"),
                 "{name} 必须按会话 owner 解析媒体 actor"
+            );
+        }
+    }
+
+    /// media-ref 预览/下载的阻塞线程必须按会话重放缓存环境。
+    ///
+    /// 回归背景：`preview_media_ref` 的绝对路径解析走 `resolve_local_media_path`
+    /// → `accept_host_media_path`，读的是线程绑定的会话。桌面端命令已补
+    /// `bind_cached`，Web 端当时漏了，刷新后的图片附件退化成文件胶囊。
+    #[test]
+    fn media_ref_handlers_bind_cached_conversation_env() {
+        let source = include_str!("main.rs");
+        for name in ["preview_media_ref", "download_media_ref"] {
+            let start = source
+                .find(&format!("async fn {name}("))
+                .unwrap_or_else(|| panic!("{name} 不在 main.rs 里了"));
+            let body = &source[start..];
+            let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+            let body = &body[..end];
+            let spawn = body
+                .find("tokio::task::spawn_blocking(move ||")
+                .unwrap_or_else(|| panic!("{name} 找不到阻塞闭包"));
+            let blocking = &body[spawn..];
+            assert!(
+                blocking.contains("bind_cached"),
+                "{name} 必须在阻塞闭包内按会话重放缓存环境（bind_cached）"
             );
         }
     }
@@ -7142,6 +7197,7 @@ async fn serve_static_file(path: &std::path::Path) -> Result<Response, StatusCod
 const DEFAULT_WEB_PAGE_TITLE: &str = "Pointer · AI 工作台";
 const DEFAULT_COMPOSER_PLACEHOLDER: &str = "告诉我你想做什么";
 const COMPOSER_PLACEHOLDER_META: &str = "pointer-composer-placeholder";
+const COMPOSER_ADD_MENU_ENABLED_META: &str = "pointer-composer-add-menu-enabled";
 const WELCOME_TIP_TITLE_META: &str = "pointer-welcome-tip-title";
 const WELCOME_TIP_BODY_META: &str = "pointer-welcome-tip-body";
 const TURN_ELAPSED_ACTIVE_META: &str = "pointer-turn-elapsed-active";
@@ -7276,6 +7332,11 @@ fn apply_web_branding(html_bytes: &[u8]) -> String {
     );
     out = maybe_inject_optional_meta(
         &out,
+        "POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED",
+        COMPOSER_ADD_MENU_ENABLED_META,
+    );
+    out = maybe_inject_optional_meta(
+        &out,
         "POINTER_SERVER_WELCOME_TIP_TITLE",
         WELCOME_TIP_TITLE_META,
     );
@@ -7400,6 +7461,7 @@ mod page_title_tests {
     fn clear_branding_env() {
         std::env::remove_var("POINTER_SERVER_PAGE_TITLE");
         std::env::remove_var("POINTER_SERVER_COMPOSER_PLACEHOLDER");
+        std::env::remove_var("POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED");
         std::env::remove_var("POINTER_SERVER_WELCOME_TIP_TITLE");
         std::env::remove_var("POINTER_SERVER_WELCOME_TIP_BODY");
         std::env::remove_var("POINTER_SERVER_TURN_ELAPSED_ACTIVE");
@@ -7456,6 +7518,20 @@ mod page_title_tests {
             "{out}"
         );
         assert!(!out.contains("告诉我你想做什么"), "{out}");
+        clear_branding_env();
+    }
+
+    #[test]
+    fn injects_composer_add_menu_enabled_meta() {
+        let _guard = env_guard();
+        clear_branding_env();
+        std::env::set_var("POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED", "false");
+        let html = "<head><title>t</title></head>";
+        let out = apply_web_branding(html.as_bytes());
+        assert!(
+            out.contains(r#"name="pointer-composer-add-menu-enabled" content="false""#),
+            "{out}"
+        );
         clear_branding_env();
     }
 

@@ -5,6 +5,8 @@ import {
   chipCost,
   controlEmFromCardWidth,
   isInlineQuestion,
+  labelCostEm,
+  rowEmFromCardWidth,
   textEm
 } from './askUserLayout'
 
@@ -69,6 +71,25 @@ describe('controlEmFromCardWidth', () => {
     // Narrower than the row padding: nothing left to lay out in.
     expect(controlEmFromCardWidth(20)).toBe(0)
   })
+
+  it('derives the full row width from the measured card', () => {
+    expect(rowEmFromCardWidth(672)).toBeCloseTo(640 / 11.5, 2)
+    expect(rowEmFromCardWidth(0)).toBeNull()
+  })
+})
+
+describe('labelCostEm', () => {
+  it('scales the title from its 12.5px font into chip em', () => {
+    expect(labelCostEm({ title: '中文' })).toBeCloseTo((2 * 12.5) / 11.5, 2)
+  })
+
+  it('includes id, detail and their gaps', () => {
+    const cost = labelCostEm({ id: 'Q1', title: '中文', detailLabel: '详情' })
+    expect(cost).toBeCloseTo(
+      textEm('Q1') * (10 / 11.5) + (2 * 12.5) / 11.5 + (2 * 11) / 11.5 + (2 * 8) / 11.5,
+      2
+    )
+  })
 })
 
 describe('isInlineQuestion', () => {
@@ -107,6 +128,37 @@ describe('isInlineQuestion', () => {
     const narrow = isInlineQuestion(q, { controlEm: controlEmFromCardWidth(360)!, completedLabels: null })
     expect(wide).toBe(true)
     expect(narrow).toBe(false)
+  })
+
+  it('stacks the controls when a long title + detail would be squeezed', () => {
+    const q = question({
+      title: '住宿发票：石嘉伟、彭钊、李康、庄国兵、彭苗苗 2026-12-16—2026-12-17',
+      detail: '查看明细',
+      options: [{ label: '上传住宿发票' }, { label: '没有发票的原因' }]
+    })
+    expect(
+      isInlineQuestion(q, {
+        controlEm: controlEmFromCardWidth(672)!,
+        rowWidthEm: rowEmFromCardWidth(672)!,
+        labelEm: labelCostEm({ id: 'Q1', title: q.title, detailLabel: '详情' }),
+        completedLabels: null
+      })
+    ).toBe(false)
+  })
+
+  it('keeps short title + short options inline when both columns fit', () => {
+    const q = question({
+      title: '补贴申请',
+      options: [{ label: '申请' }, { label: '不申请' }]
+    })
+    expect(
+      isInlineQuestion(q, {
+        controlEm: controlEmFromCardWidth(672)!,
+        rowWidthEm: rowEmFromCardWidth(672)!,
+        labelEm: labelCostEm({ id: 'Q1', title: q.title, detailLabel: '详情' }),
+        completedLabels: null
+      })
+    ).toBe(true)
   })
 
   it('always inlines non-enum kinds, which have a single fixed control', () => {

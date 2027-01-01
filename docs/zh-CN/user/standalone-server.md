@@ -327,6 +327,7 @@ top_p = 0.9
 | `POINTER_SERVER_PUBLIC_URL` | 服务公网地址 | 自动推断 |
 | `POINTER_SERVER_PAGE_TITLE` | 浏览器标签页标题（`index.html` `<title>`） | `Pointer · AI 工作台` |
 | `POINTER_SERVER_COMPOSER_PLACEHOLDER` | 输入框默认提示文案（写入 `pointer-composer-placeholder` meta） | `告诉我你想做什么` |
+| `POINTER_SERVER_COMPOSER_ADD_MENU_ENABLED` | 输入框 `+` 是否打开加号扩展菜单；`false` 时 `+` 直接打开附件选择器（仅 Web） | `true` |
 | `POINTER_SERVER_WELCOME_TIP_TITLE` | 全新空会话欢迎 tip 标题（可选） | （不展示 tip） |
 | `POINTER_SERVER_WELCOME_TIP_BODY` | 全新空会话欢迎 tip 正文（可选） | （不展示 tip） |
 | `POINTER_SERVER_TURN_ELAPSED_ACTIVE` | 进行中回合耗时前缀（可选） | `工作` |

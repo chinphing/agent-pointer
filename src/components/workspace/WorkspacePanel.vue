@@ -43,7 +43,7 @@ import { writeClipboardText } from '../../lib/clipboardText'
 import { nextPollDelayMs } from '../../lib/pollBackoff'
 import { useChatStore } from '../../stores/chat'
 import { useConsoleStore } from '../../stores/console'
-import { useWorkspacePanelStore } from '../../stores/workspacePanel'
+import { useWorkspacePanelStore, type WorkspaceFileRequest } from '../../stores/workspacePanel'
 import { workspaceRelativeDisplayPath, type FileChangeSummary } from '../../lib/toolCallDisplay'
 import {
   clampContextMenuPosition,
@@ -108,6 +108,11 @@ type BasePreviewTab = {
 type FilePreviewTab = BasePreviewTab & {
   kind: 'file'
   preview: WorkspaceFilePreviewData | null
+  /** 待定位的 1-based 行区间（`pointer-file://…/x.ts#L42-L50`）。 */
+  targetLine?: number
+  targetEndLine?: number
+  /** 每次行号请求自增，让已打开的 tab 也能再次触发滚动（同一行连点两次）。 */
+  lineSeq?: number
 }
 type DiffPreviewTab = BasePreviewTab & {
   kind: 'diff'
@@ -1113,11 +1118,20 @@ function selectFile(node: Pick<TreeNode, 'kind' | 'name' | 'path'> & { sizeBytes
   void loadFileTab(reactiveTab)
 }
 
-async function openWorkspaceReference(path: string) {
+async function openWorkspaceReference(
+  path: string,
+  target?: { line?: number; endLine?: number }
+) {
   const id = workspacePreviewTabId('file', path)
   const existing = previewTabs.value.find(item => item.id === id)
   if (existing) {
     activeView.value = id
+    // 已打开的 tab 也要吃下行号：递增 lineSeq 才能让同一行连点两次也重新滚动。
+    if (existing.kind === 'file' && target?.line) {
+      existing.targetLine = target.line
+      existing.targetEndLine = target.endLine
+      existing.lineSeq = (existing.lineSeq ?? 0) + 1
+    }
     return
   }
 
@@ -1140,7 +1154,8 @@ async function openWorkspaceReference(path: string) {
             binary: false
           }
         : preview,
-      sizeBytes: preview.sizeBytes
+      sizeBytes: preview.sizeBytes,
+      ...(target?.line ? { targetLine: target.line, targetEndLine: target.endLine, lineSeq: 1 } : {})
     }
     previewTabs.value.push(tabItem)
     activeView.value = id
@@ -1942,6 +1957,25 @@ watch(
   }
 )
 
+/** 聊天区 `pointer-file://` 链接：定位到该工作区文件（切会话后丢弃过期请求）。 */
+function applyPendingWorkspaceFile(request: WorkspaceFileRequest | null) {
+  if (!request) return
+  const currentId = props.conversationId ?? chat.current?.id ?? ''
+  if (request.conversationId && currentId && request.conversationId !== currentId) {
+    console.warn('[WorkspacePanel] ignore workspace file request from another conversation', request)
+    return
+  }
+  void openWorkspaceReference(request.path, { line: request.line, endLine: request.endLine })
+}
+
+watch(
+  () => workspacePanelStore.pendingWorkspaceFile,
+  (request) => {
+    if (!request) return
+    applyPendingWorkspaceFile(workspacePanelStore.consumePendingWorkspaceFile())
+  }
+)
+
 watch(treeSearchQuery, query => {
   if (!treeSearchOpen.value) return
   scheduleTreeSearch(query)
@@ -1949,6 +1983,15 @@ watch(treeSearchQuery, query => {
 
 watch(activeView, view => {
   if (view !== 'files' && treeSearchOpen.value) closeTreeSearch()
+})
+
+// 行号高亮常驻在正在看的那个文件上：切走 tab 就把它的定位请求清掉，回来不再亮。
+// tab 用 v-show 常驻不卸载，所以清的是 tab 上的 targetLine，预览侧 watch 到后清高亮。
+watch(activeView, (view, previous) => {
+  const left = previewTabs.value.find(tab => tab.id === previous)
+  if (!left || left.kind !== 'file' || left.id === view) return
+  left.targetLine = undefined
+  left.targetEndLine = undefined
 })
 
 // 变更审阅：切分段 / 换轮次 / 进入变更视图时，回到流顶部并重置高亮。
@@ -2069,6 +2112,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onDocumentVisibilityRefresh)
   const pending = workspacePanelStore.consumePendingTurnDiff()
   if (pending) void openTurnDiff(pending.conversationId, pending.turnId, pending.path)
+  applyPendingWorkspaceFile(workspacePanelStore.consumePendingWorkspaceFile())
 })
 
 onBeforeUnmount(() => {
@@ -2486,6 +2530,9 @@ onBeforeUnmount(() => {
             :workspace-root="workspaceRoot"
             :relative-path="previewTab.path"
             :conversation-id="conversationId"
+            :target-line="previewTab.targetLine"
+            :target-end-line="previewTab.targetEndLine"
+            :line-seq="previewTab.lineSeq"
             @open-reference="openMarkdownReference"
           />
           <div v-else class="workspace-empty">{{ t('workspace.cannotShowFile') }}</div>

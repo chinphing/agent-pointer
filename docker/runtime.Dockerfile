@@ -38,7 +38,9 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
         python3 \
         python3-venv \
         python3-pip \
+        fontconfig \
         fonts-noto-cjk \
+        fonts-noto-color-emoji \
         libreoffice \
         pandoc \
         ffmpeg \
@@ -47,6 +49,12 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
         poppler-utils \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -V && command -v python3
+
+# 字体回退：拉丁保持 DejaVu，中文缺字落到简体 SC，避免选中 TTC 的 JP face。
+COPY docker/fonts.conf /etc/fonts/local.conf
+RUN fc-cache -f \
+ && fc-match 'sans-serif:charset=4e2d' | grep -qi 'Noto Sans CJK SC' \
+ && fc-list | grep -qi 'Noto Color Emoji'
 
 # Ubuntu 24.04 的 pip 是 externally-managed：直接 `pip install` 会被拒。
 # 技能一律走自己的 venv（`python3 -m venv`），不受影响；需要装到系统环境时加

@@ -84,6 +84,14 @@ pub(crate) struct HookEntry {
     /// 单次执行超时（毫秒）。缺省 [`DEFAULT_HOOK_TIMEOUT_MS`]。
     #[serde(default)]
     pub(crate) timeout_ms: Option<u64>,
+    /// 是否允许通过 `trigger_plugin_hooks` 主动触发；默认 false。
+    /// 仅 server scope 的 `PostUserLogin` 条目生效，不改变登录后正常派发。
+    #[serde(default)]
+    pub(crate) ondemand: bool,
+    /// 主动触发该条目时是否需要用户审批；默认 false。
+    /// 同一插件任一 ondemand 条目为 true，`trigger_plugin_hooks` 本次调用即弹审批。
+    #[serde(default)]
+    pub(crate) requires_approval: bool,
 }
 
 impl HookEntry {
@@ -742,6 +750,9 @@ pub(crate) async fn run_script_with_timeout(spec: ScriptRunSpec<'_>) -> Result<S
     if let Some(cwd) = spec.cwd {
         cmd.current_dir(cwd);
     }
+    // `SESSION_USER_ID` 是用户级身份，不能从宿主进程的全局环境继承；需要时由调用方
+    // 通过 `spec.env` 注入该用户自己的值。
+    cmd.env_remove("SESSION_USER_ID");
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
@@ -1023,6 +1034,28 @@ path = "hooks/"
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn parse_ondemand_defaults_false_and_reads_true() {
+        let without: HooksFile = serde_json::from_str(
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.py"}]}}"#,
+        )
+        .unwrap();
+        assert!(!without.hooks.PostUserLogin[0].ondemand);
+
+        let with: HooksFile = serde_json::from_str(
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.py","ondemand":true}]}}"#,
+        )
+        .unwrap();
+        assert!(with.hooks.PostUserLogin[0].ondemand);
+        assert!(!with.hooks.PostUserLogin[0].requires_approval);
+
+        let with_approval: HooksFile = serde_json::from_str(
+            r#"{"hooks":{"PostUserLogin":[{"command":"hooks/a.py","ondemand":true,"requires_approval":true}]}}"#,
+        )
+        .unwrap();
+        assert!(with_approval.hooks.PostUserLogin[0].requires_approval);
     }
 
     #[test]

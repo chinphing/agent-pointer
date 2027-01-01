@@ -21,7 +21,7 @@ pub(super) fn tool_requires_user_approval(
         tool_id == "terminal" && crate::tools::terminal::terminal_requests_elevation(args_value);
     elevated_terminal
         || tool_id == "video_generate"
-        || tools.tool_forces_approval(tool_id)
+        || tools.tool_invocation_forces_approval(tool_id, args_value)
         || (tool_approval_mode == "manual"
             && tools.tool_invocation_needs_approval(tool_id, args_value))
 }
@@ -183,6 +183,39 @@ mod tests {
             &reg,
             "builtin_tool",
             &json!({}),
+            "manual"
+        ));
+    }
+
+    #[test]
+    fn invocation_predicate_decides_approval_in_auto_and_manual_modes() {
+        let reg = ToolRegistry::new();
+        reg.register(
+            entry("dynamic_tool", false, false)
+                .with_invocation_forces_approval(|args| args["plugin"] == "needs"),
+        );
+        assert!(tool_requires_user_approval(
+            &reg,
+            "dynamic_tool",
+            &json!({"plugin": "needs"}),
+            "auto"
+        ));
+        assert!(!tool_requires_user_approval(
+            &reg,
+            "dynamic_tool",
+            &json!({"plugin": "safe"}),
+            "auto"
+        ));
+        assert!(tool_requires_user_approval(
+            &reg,
+            "dynamic_tool",
+            &json!({"plugin": "needs"}),
+            "manual"
+        ));
+        assert!(!tool_requires_user_approval(
+            &reg,
+            "dynamic_tool",
+            &json!({"plugin": "safe"}),
             "manual"
         ));
     }

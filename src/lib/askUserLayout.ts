@@ -34,6 +34,15 @@ const ROW_PADDING_PX = 32
 /** The control column is `max-w-[52%]` of the row's content width. */
 const CONTROL_RATIO = 0.52
 
+/** `gap-4` between the label column and the control column = 16px. */
+const ROW_GAP_EM = 16 / CHIP_FONT_PX
+
+/** Label typography / spacing, in the chip font's em. */
+const TITLE_FONT_PX = 12.5
+const DETAIL_FONT_PX = 11
+const ID_FONT_PX = 10
+const LABEL_GAP_PX = 8
+
 /**
  * Fallback used before the first measurement lands (and in test environments
  * that do not lay out, where `clientWidth` stays 0). Matches the value this
@@ -75,24 +84,64 @@ export function chipCost(options: AskUserOption[], allowOther = false): number {
 }
 
 /**
+ * Row content width in `em` for a measured card, or `null` when the card has
+ * no usable width yet (first frame, hidden tab, layout-less test env).
+ */
+export function rowEmFromCardWidth(cardWidthPx: number): number | null {
+  if (!Number.isFinite(cardWidthPx) || cardWidthPx <= 0) return null
+  const rowWidth = Math.max(0, cardWidthPx - ROW_PADDING_PX)
+  return rowWidth / CHIP_FONT_PX
+}
+
+/**
  * Control-column width in `em` for a measured card, or `null` when the card has
  * no usable width yet (first frame, hidden tab, layout-less test env).
  */
 export function controlEmFromCardWidth(cardWidthPx: number): number | null {
-  if (!Number.isFinite(cardWidthPx) || cardWidthPx <= 0) return null
-  const rowWidth = Math.max(0, cardWidthPx - ROW_PADDING_PX)
-  return (rowWidth * CONTROL_RATIO) / CHIP_FONT_PX
+  const rowEm = rowEmFromCardWidth(cardWidthPx)
+  return rowEm === null ? null : rowEm * CONTROL_RATIO
+}
+
+export interface QuestionLabel {
+  title: string
+  id?: string | null
+  detailLabel?: string | null
+}
+
+/**
+ * Single-line width of the left label column (id + title + detail toggle), in
+ * chip-font `em`. The label uses its own font sizes, so each part is scaled
+ * from `textEm` (which is based on the 11.5px chip font).
+ */
+export function labelCostEm(label: QuestionLabel): number {
+  const parts: number[] = []
+  if (label.id) parts.push(textEm(label.id) * (ID_FONT_PX / CHIP_FONT_PX))
+  parts.push(textEm(label.title) * (TITLE_FONT_PX / CHIP_FONT_PX))
+  if (label.detailLabel) {
+    parts.push(textEm(label.detailLabel) * (DETAIL_FONT_PX / CHIP_FONT_PX))
+  }
+  const gaps = (LABEL_GAP_PX / CHIP_FONT_PX) * Math.max(0, parts.length - 1)
+  return parts.reduce((sum, part) => sum + part, 0) + gaps
 }
 
 export interface InlineContext {
   /** Available control-column width in `em`. */
   controlEm: number
+  /** Row content width in `em`; enables the label-side budget check. */
+  rowWidthEm?: number
+  /** Width needed by the question label in `em` (see `labelCostEm`). */
+  labelEm?: number
   /**
    * Labels of the recorded answers when the card is read-only, or `null` while
    * it is still editable. A read-only answer never truncates, so a long one
    * drops to its own row.
    */
   completedLabels: string[] | null
+}
+
+function labelFitsInline(ctx: InlineContext, controlCost: number): boolean {
+  if (ctx.rowWidthEm === undefined || ctx.labelEm === undefined) return true
+  return ctx.labelEm + ROW_GAP_EM + controlCost <= ctx.rowWidthEm
 }
 
 /** One line when the whole control set fits the column, otherwise stacked rows. */
@@ -103,9 +152,11 @@ export function isInlineQuestion(question: AskUserQuestion, ctx: InlineContext):
       (sum, label) => sum + textEm(label) + CHIP_PADDING_EM,
       0
     )
-    return cost <= ctx.controlEm / 2
+    if (cost > ctx.controlEm / 2) return false
+    return labelFitsInline(ctx, cost)
   }
-  if (question.kind === 'boolean') return true
-  if (question.kind !== 'enum') return true
-  return chipCost(question.options, question.allowOther) <= ctx.controlEm
+  if (question.kind !== 'enum' && question.kind !== 'boolean') return true
+  const cost = chipCost(question.options, question.allowOther)
+  if (cost > ctx.controlEm) return false
+  return labelFitsInline(ctx, cost)
 }

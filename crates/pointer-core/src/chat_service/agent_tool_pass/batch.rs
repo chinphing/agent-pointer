@@ -245,9 +245,12 @@ pub fn batch_needs_serial_for_approval(
     tool_ids: &[String],
     parsed_args: &[Value],
 ) -> bool {
-    let any_forced = tool_ids
-        .iter()
-        .any(|id| registry.tool_forces_approval(id));
+    let any_forced = tool_ids.iter().enumerate().any(|(i, id)| {
+        registry.tool_forces_approval(id)
+            || parsed_args
+                .get(i)
+                .is_some_and(|args| registry.tool_invocation_forces_approval(id, args))
+    });
     if tool_approval_mode != "manual" {
         return any_forced;
     }

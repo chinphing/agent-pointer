@@ -42,6 +42,7 @@ accessPolicy:
     - cron_job
     - im_send
     - ask_user
+    - trigger_plugin_hooks
   denyTools: []
 ui:
   userSelectable: true

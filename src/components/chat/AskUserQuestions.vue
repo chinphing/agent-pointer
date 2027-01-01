@@ -122,6 +122,9 @@ const fieldValues = ref<Record<string, string>>({})
 const submitting = ref(false)
 const submitted = ref(false)
 const error = ref('')
+/** True while an IME is composing in a free-text input; guards Enter submit. */
+const inputComposing = ref(false)
+let inputCompositionTimer: ReturnType<typeof setTimeout> | null = null
 
 /** Files attached to each question, keyed by question id. */
 const filesByQuestion = ref<Record<string, AskUserFile[]>>({})
@@ -350,6 +353,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   cardObserver?.disconnect()
   cardObserver = null
+  if (inputCompositionTimer) {
+    clearTimeout(inputCompositionTimer)
+    inputCompositionTimer = null
+  }
 })
 
 /** One line when both the label and the control set fit, otherwise stacked rows. */
@@ -749,8 +756,51 @@ const fieldsPending = computed(() => {
   return activeFields(questions.value[0]).length > 0
 })
 
+/**
+ * A lone single-select prefilled from `default` already shows an answer; keep
+ * the submit button so that answer can be confirmed without knowing that a
+ * second click on the picked row also submits.
+ */
+const defaultPending = computed(() => {
+  if (!autoSubmits.value) return false
+  return defaultValues(questions.value[0]).length > 0
+})
+
 /** The button is only dead weight when the question can submit on its own. */
-const showSubmit = computed(() => !autoSubmits.value || otherPending.value || fieldsPending.value)
+const showSubmit = computed(
+  () => !autoSubmits.value || otherPending.value || fieldsPending.value || defaultPending.value
+)
+
+/**
+ * Enter inside a lone question's input submits it, just like clicking the
+ * button. Multi-question cards stay out of this: an accidental Enter there
+ * would send a partial answer while the user is still filling the rest.
+ */
+function onInputEnter(event: KeyboardEvent) {
+  if (event.isComposing || inputComposing.value) return
+  if (!isLone.value || !canSubmit.value) return
+  event.preventDefault()
+  void submit()
+}
+
+function onInputCompositionStart() {
+  if (inputCompositionTimer) {
+    clearTimeout(inputCompositionTimer)
+    inputCompositionTimer = null
+  }
+  inputComposing.value = true
+}
+
+/**
+ * Keep guarding a short window after compositionend: some IMEs deliver the
+ * confirming Enter after `isComposing` has already flipped back to false.
+ */
+function onInputCompositionEnd() {
+  inputCompositionTimer = setTimeout(() => {
+    inputComposing.value = false
+    inputCompositionTimer = null
+  }, 50)
+}
 
 /** Keep the footer when either the button or the hint still says something. */
 const showFooter = computed(
@@ -1035,6 +1085,9 @@ async function submit() {
               :placeholder="otherHint(question)"
               :disabled="submitting || isCompleted"
               @input="setOther(question, ($event.target as HTMLInputElement).value)"
+              @keydown.enter="onInputEnter"
+              @compositionstart="onInputCompositionStart"
+              @compositionend="onInputCompositionEnd"
             >
             <!-- Fallback entry: this question has no option that opens the picker. -->
             <button
@@ -1056,6 +1109,7 @@ async function submit() {
               :value="valueOf(question)"
               :disabled="submitting || isCompleted"
               @input="setValue(question, ($event.target as HTMLInputElement).value)"
+              @keydown.enter="onInputEnter"
             >
           </template>
 
@@ -1068,6 +1122,9 @@ async function submit() {
                 :placeholder="hintFor(question, t('chat.askUserInputPlaceholder'))"
                 :disabled="submitting || isCompleted"
                 @input="setValue(question, ($event.target as HTMLInputElement).value)"
+                @keydown.enter="onInputEnter"
+                @compositionstart="onInputCompositionStart"
+                @compositionend="onInputCompositionEnd"
               >
               <span
                 v-if="question.unit"
@@ -1271,6 +1328,9 @@ async function submit() {
                 :placeholder="otherHint(question)"
                 :disabled="submitting || isCompleted"
                 @input="setOther(question, ($event.target as HTMLInputElement).value)"
+                @keydown.enter="onInputEnter"
+                @compositionstart="onInputCompositionStart"
+                @compositionend="onInputCompositionEnd"
               >
             </label>
           </div>

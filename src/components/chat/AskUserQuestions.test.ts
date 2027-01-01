@@ -748,6 +748,47 @@ describe('ask_user lone-question chrome', () => {
     expect(submitButton(host)).toBeUndefined()
   })
 
+  it('keeps the submit button when a lone enum is prefilled from default', async () => {
+    const host = mount(
+      solo({
+        id: 'PAYER',
+        title: '付款方式',
+        kind: 'enum',
+        options: [{ label: '公务卡' }, { label: '个人垫付' }],
+        default: '公务卡'
+      })
+    )
+    await flush()
+
+    const button = submitButton(host)
+    expect(button).toBeTruthy()
+    button!.click()
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['PAYER=公务卡'])
+  })
+
+  it('keeps the submit button when a lone boolean is prefilled from default', async () => {
+    const host = mount(
+      solo({
+        id: 'CONFIRM',
+        title: '确认继续？',
+        kind: 'boolean',
+        default: true
+      })
+    )
+    await flush()
+
+    const button = submitButton(host)
+    expect(button).toBeTruthy()
+    button!.click()
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['CONFIRM=是'])
+  })
+
   it('keeps the button for a lone input question, which cannot submit itself', async () => {
     const host = mount(
       solo({ id: 'DAILY_LIMIT', title: '每日标准', kind: 'number', unit: '元/天' })
@@ -830,6 +871,124 @@ describe('ask_user lone-question chrome', () => {
     // The hint is the only thing telling the user what a pick will do now.
     expect(host.textContent).toContain('已超时')
     expect(submitButton(host)).toBeUndefined()
+  })
+})
+
+describe('ask_user enter to submit', () => {
+  const solo = (question: Record<string, unknown>) =>
+    toolCall({
+      arguments: JSON.stringify({ timeout_secs: 0, questions: [question] })
+    } as Partial<ToolCall>)
+
+  const pressEnter = (input: HTMLElement) => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  }
+
+  const typeInto = async (input: HTMLInputElement, value: string) => {
+    input.value = value
+    input.dispatchEvent(new Event('input'))
+    await flush()
+  }
+
+  it('submits a lone text question on Enter', async () => {
+    const host = mount(solo({ id: 'NOTE', title: '备注', kind: 'text' }))
+    await flush()
+
+    const input = host.querySelector('input[type="text"]') as HTMLInputElement
+    await typeInto(input, '明天')
+    pressEnter(input)
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['NOTE=明天'])
+  })
+
+  it('submits a lone number question on Enter', async () => {
+    const host = mount(solo({ id: 'DAILY_LIMIT', title: '每日标准', kind: 'number' }))
+    await flush()
+
+    const input = host.querySelector('input[type="number"]') as HTMLInputElement
+    await typeInto(input, '120')
+    pressEnter(input)
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['DAILY_LIMIT=120'])
+  })
+
+  it('submits a lone date question on Enter', async () => {
+    const host = mount(solo({ id: 'DAY', title: '日期', kind: 'date' }))
+    await flush()
+
+    const input = host.querySelector('input[type="date"]') as HTMLInputElement
+    await typeInto(input, '2027-01-03')
+    pressEnter(input)
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['DAY=2027-01-03'])
+  })
+
+  it('submits a lone enum "other" answer on Enter', async () => {
+    const host = mount(
+      solo({
+        id: 'G',
+        title: '按上面方案执行？',
+        kind: 'enum',
+        allow_other: true,
+        options: [{ label: '就这么办' }, { label: '先别改' }]
+      })
+    )
+    await flush()
+
+    const input = host.querySelector('input[type="text"]') as HTMLInputElement
+    await typeInto(input, '改成明天')
+    pressEnter(input)
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['G=改成明天'])
+  })
+
+  it('ignores Enter on an empty lone input', async () => {
+    const host = mount(solo({ id: 'NOTE', title: '备注', kind: 'text' }))
+    await flush()
+
+    const input = host.querySelector('input[type="text"]') as HTMLInputElement
+    pressEnter(input)
+    await flush()
+
+    expect(hoisted.submit).not.toHaveBeenCalled()
+  })
+
+  it('ignores Enter while an IME is composing', async () => {
+    const host = mount(solo({ id: 'NOTE', title: '备注', kind: 'text' }))
+    await flush()
+
+    const input = host.querySelector('input[type="text"]') as HTMLInputElement
+    await typeInto(input, '测试')
+    input.dispatchEvent(new Event('compositionstart'))
+    pressEnter(input)
+    await flush()
+    expect(hoisted.submit).not.toHaveBeenCalled()
+
+    // Some IMEs deliver the confirming Enter right after compositionend.
+    input.dispatchEvent(new Event('compositionend'))
+    pressEnter(input)
+    await flush()
+    expect(hoisted.submit).not.toHaveBeenCalled()
+  })
+
+  it('ignores Enter in a multi-question card', async () => {
+    const host = mount(toolCall())
+    await flush()
+
+    const input = host.querySelector('input[type="number"]') as HTMLInputElement
+    await typeInto(input, '120')
+    pressEnter(input)
+    await flush()
+
+    expect(hoisted.submit).not.toHaveBeenCalled()
   })
 })
 

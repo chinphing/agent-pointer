@@ -32,6 +32,7 @@ its body and prepends `communication`. There is no per-tier prompt directory —
 | `action` / `target_desc` field rules (what to write, which language, who reads it) | `communication.md` → `## Tool call shape` |
 | How to write `target_desc` (three parts, optional anchor, UI language) | `AGENT.md` → `### Writing target_desc` |
 | Scenes, rules, verify gating | `communication.md` |
+| Sign-in method order (named/saved → ask user → QR → SMS code → password) | `communication.md` → `## Signing in` |
 | OS-specific hints | `os/*.md` |
 | Disabled UI controls | `ui_disabled_controls.md` |
 | Host verify LLM (internal) | `modules/verify/*.md` |

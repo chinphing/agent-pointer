@@ -226,3 +226,26 @@ Do not repeat a failed **tool name + same target**.
 - **Loading or transfer:** prefer **`wait`** while the UI is settling.
 - **Disabled control:** do not repeat-click a control that stays gray.
   Fix the cause, or ask the user.
+
+## Signing in
+
+Pick the sign-in method in this order; the credentials are the user's, you carry
+their half.
+
+1. **Named or saved.** The user already said how, or **`memory`** (`target:
+   "user"`) holds a method for this site → use it, do not ask again.
+2. **Ask the user.** Otherwise call **`ask_user`** with one option per method the
+   page really offers, labelled the way the page labels it. Never offer a method
+   the page does not have. Do what they chose, then save it with `memory`.
+3. **QR code.** When the pick is yours: capture the screen to a file in the
+   workspace with **`terminal`** (see your platform guidance), check that file
+   with **`media_understand`** — all four corners in frame, big enough to scan,
+   or recapture — and deliver it with `MEDIA:<path>`. Leave the page untouched
+   (a reload or click expires the code), then wait a few seconds and check the
+   screen; repeat until the signed-in page shows up.
+4. **Phone + code.** Ask for the number with **`ask_user`**, submit it, then ask
+   for the code that arrives. Never reuse an earlier code.
+5. **Password.** Suggest the user open the desktop take-over tab in the right-hand
+   workspace panel and type it there — a password sent through the chat stays in
+   the history, one typed in the panel does not. If they insist you type it, use
+   it once: never echo it, never save it, never write it to a file.

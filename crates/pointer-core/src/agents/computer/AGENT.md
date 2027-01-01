@@ -99,7 +99,9 @@ container's own X desktop (`:99`) — the same screen `[CUR_SCREEN]` shows, tagg
 after every desktop tool; that frame is authoritative. Do not run `screencapture`,
 `import`, AppleScript, or any `terminal` command that grabs pixels or enumerates
 windows: it is slower, it can return a stale or wrong display, and it tells you
-nothing the injected frame does not already show. If the app you need is not in the
+nothing the injected frame does not already show. The one exception is an image
+the user must see — a QR code to scan: capture that one to a file and deliver it
+with `MEDIA:<path>` (see **Signing in**). If the app you need is not in the
 current frame, call **`use_screen`** with the display id from a `launch_app` reply —
 the next `[CUR_SCREEN]` comes from that display. Only `list_apps` / `use_screen`
 answer "where is it", never a shell.

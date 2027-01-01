@@ -2350,6 +2350,10 @@ mod builtin_agent_tests {
             agent.system_prompt.contains("## Positioning"),
             "communication should state positioning scenes"
         );
+        assert!(
+            agent.system_prompt.contains("## Signing in"),
+            "communication should carry the sign-in chapter"
+        );
         // There is no `*_index` tool in `mouse.schema.yaml`; every pointing tool
         // is `*_at`. A "label index" route would point at a tool that cannot be
         // called.

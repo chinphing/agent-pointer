@@ -10,8 +10,7 @@ use super::mouse_path::{
     DEFAULT_FLUCTUATION_RATIO,
 };
 use super::timing::{
-    MOUSE_MOVE_DEFAULT_POINT_COUNT, MOUSE_MOVE_TOTAL_DURATION_MAX_SECS,
-    MOUSE_MOVE_TOTAL_DURATION_MIN_SECS, MOUSE_MOVE_TOTAL_DURATION_SECS,
+    mouse_move_duration_secs, MOUSE_MOVE_DEFAULT_POINT_COUNT, MOUSE_MOVE_DURATION_MIN_SECS,
 };
 use log::debug;
 use rand::Rng;
@@ -105,12 +104,11 @@ impl Default for MouseMovePathConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct MouseMoveTimingConfig {
     pub duration_mode: DurationMode,
-    /// Used when [`Self::use_random_total_duration`] is false.
+    /// Total seconds used when [`Self::use_distance_duration`] is false.
     pub total_duration_secs: f64,
-    /// When true, each move samples [`Self::total_duration_min_secs`]..=[`Self::total_duration_max_secs`].
-    pub use_random_total_duration: bool,
-    pub total_duration_min_secs: f64,
-    pub total_duration_max_secs: f64,
+    /// When true, the total comes from the straight-line distance between start
+    /// and target ([`super::timing::mouse_move_duration_secs`]).
+    pub use_distance_duration: bool,
     pub step_duration_secs: f64,
     pub ease_in_out: bool,
     pub interval_perturb_factor: f64,
@@ -120,10 +118,8 @@ impl Default for MouseMoveTimingConfig {
     fn default() -> Self {
         Self {
             duration_mode: DurationMode::Total,
-            total_duration_secs: MOUSE_MOVE_TOTAL_DURATION_SECS,
-            use_random_total_duration: true,
-            total_duration_min_secs: MOUSE_MOVE_TOTAL_DURATION_MIN_SECS,
-            total_duration_max_secs: MOUSE_MOVE_TOTAL_DURATION_MAX_SECS,
+            total_duration_secs: MOUSE_MOVE_DURATION_MIN_SECS,
+            use_distance_duration: true,
             step_duration_secs: 0.03,
             ease_in_out: false,
             interval_perturb_factor: DEFAULT_INTERVAL_PERTURB_FACTOR,
@@ -170,7 +166,8 @@ pub struct MouseMoveProfile {
 }
 
 impl MouseMoveProfile {
-    /// Default when `human_like` is off: straight line, 10 waypoints, 0.5–1.5s ease-out (no jitter).
+    /// Default when `human_like` is off: straight line, 10 waypoints, duration from
+    /// distance (0.1–2s) with ease-out, no jitter.
     pub fn standard() -> Self {
         Self {
             path: MouseMovePathConfig::default(),
@@ -239,7 +236,7 @@ impl MouseMoveProfile {
             timing: MouseMoveTimingConfig {
                 duration_mode: DurationMode::Total,
                 total_duration_secs: 0.35,
-                use_random_total_duration: false,
+                use_distance_duration: false,
                 ease_in_out: true,
                 ..Default::default()
             },
@@ -280,7 +277,7 @@ impl MouseMoveProfile {
                 timing: MouseMoveTimingConfig {
                     duration_mode: DurationMode::Total,
                     total_duration_secs: 0.18,
-                    use_random_total_duration: false,
+                    use_distance_duration: false,
                     ease_in_out: false,
                     ..Default::default()
                 },
@@ -336,9 +333,14 @@ impl MouseMoveTimingPlanner {
         Self { config }
     }
 
-    pub fn plan(&self, num_steps: usize, rng: &mut impl Rng) -> MouseMoveTimingPlan {
-        let total_secs = if self.config.use_random_total_duration {
-            rng.gen_range(self.config.total_duration_min_secs..=self.config.total_duration_max_secs)
+    pub fn plan(
+        &self,
+        num_steps: usize,
+        distance_px: f64,
+        rng: &mut impl Rng,
+    ) -> MouseMoveTimingPlan {
+        let total_secs = if self.config.use_distance_duration {
+            mouse_move_duration_secs(distance_px)
         } else {
             self.config.total_duration_secs
         };
@@ -386,7 +388,9 @@ impl MouseMovePlanner {
         if self.exec.path_jitter && !path.points.is_empty() {
             path.points = add_path_jitter(&path.points, self.exec.path_jitter_max_px, rng);
         }
-        let timing = self.timing.plan(path.points.len(), rng);
+        let timing = self
+            .timing
+            .plan(path.points.len(), straight_line_distance_px(from, to), rng);
         MouseMovePlan { path, timing }
     }
 }
@@ -412,6 +416,13 @@ pub struct MouseMoveSchedule {
     pub pre_delay_secs: f64,
     pub steps: Vec<MouseMoveStep>,
     pub drag_release_pause_secs: f64,
+}
+
+/// Straight-line distance between two screen points, in pixels.
+fn straight_line_distance_px(from: (i32, i32), to: (i32, i32)) -> f64 {
+    let dx = (to.0 - from.0) as f64;
+    let dy = (to.1 - from.1) as f64;
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn positive_or_zero(secs: f64) -> f64 {
@@ -884,8 +895,27 @@ mod tests {
         let plan = planner.plan((0, 0), (100, 0), &mut rng);
         assert_eq!(plan.path.points.len(), MOUSE_MOVE_DEFAULT_POINT_COUNT);
         let sum: f64 = plan.timing.step_intervals_secs.iter().sum();
-        assert!(sum >= MOUSE_MOVE_TOTAL_DURATION_MIN_SECS - 1e-6);
-        assert!(sum <= MOUSE_MOVE_TOTAL_DURATION_MAX_SECS + 1e-6);
+        // 100px 直线 → 0.2s（2s / 1000px 等比）。
+        assert!((sum - 0.2).abs() < 1e-6, "{sum}");
+    }
+
+    #[test]
+    fn move_duration_scales_with_straight_line_distance_and_clamps() {
+        // 距离按起终点直线算，与路径弧度无关。
+        let mut rng = StdRng::seed_from_u64(7);
+        let planner = MouseMovePlanner::from_profile(MouseMoveProfile::standard());
+        let total = |from: (i32, i32), to: (i32, i32), rng: &mut StdRng| {
+            let plan = planner.plan(from, to, rng);
+            plan.timing.step_intervals_secs.iter().sum::<f64>()
+        };
+        assert!((total((0, 0), (300, 400), &mut rng) - 1.0).abs() < 1e-6, "500px → 1.0s");
+        assert!((total((0, 0), (1000, 0), &mut rng) - 2.0).abs() < 1e-6, "1000px → 2.0s");
+        assert!((total((0, 0), (5000, 0), &mut rng) - 2.0).abs() < 1e-6, "超长触顶 2.0s");
+        assert!((total((0, 0), (10, 0), &mut rng) - 0.1).abs() < 1e-6, "短距触底 0.1s");
+        assert!(
+            (total((0, 0), (250, 0), &mut rng) - 0.5).abs() < 1e-6,
+            "250px → 0.5s"
+        );
     }
 
     #[test]
@@ -915,7 +945,7 @@ mod tests {
     #[test]
     fn human_like_profile_starts_and_ends_slow() {
         let mut profile = MouseMoveProfile::human_like();
-        profile.timing.use_random_total_duration = false;
+        profile.timing.use_distance_duration = false;
         profile.timing.total_duration_secs = 1.0;
         let mut rng = StdRng::seed_from_u64(99);
         let planner = MouseMovePlanner::from_profile(profile);

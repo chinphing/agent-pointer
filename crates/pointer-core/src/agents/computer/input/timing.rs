@@ -97,12 +97,24 @@ pub const SCROLL_EVENT_GAP_MS: u64 = 20;
 /// Default waypoint count for cursor path planning (aligned with Python `MouseMove` ~10 points).
 pub const MOUSE_MOVE_DEFAULT_POINT_COUNT: usize = 10;
 
-/// Default total cursor move duration range (seconds) when using eased total-time mode.
-pub const MOUSE_MOVE_TOTAL_DURATION_MIN_SECS: f64 = 0.5;
-pub const MOUSE_MOVE_TOTAL_DURATION_MAX_SECS: f64 = 1.5;
+/// Cursor move duration scales with the straight-line distance between the start
+/// and the target: [`MOUSE_MOVE_DURATION_SECS_PER_SPAN`] per [`MOUSE_MOVE_DURATION_SPAN_PX`],
+/// clamped to [`MOUSE_MOVE_DURATION_MIN_SECS`]..=[`MOUSE_MOVE_DURATION_MAX_SECS`].
+pub const MOUSE_MOVE_DURATION_SPAN_PX: f64 = 1000.0;
+pub const MOUSE_MOVE_DURATION_SECS_PER_SPAN: f64 = 2.0;
+pub const MOUSE_MOVE_DURATION_MIN_SECS: f64 = 0.1;
+pub const MOUSE_MOVE_DURATION_MAX_SECS: f64 = 2.0;
 
-/// Midpoint of [`MOUSE_MOVE_TOTAL_DURATION_MIN_SECS`]..=[`MOUSE_MOVE_TOTAL_DURATION_MAX_SECS`].
-pub const MOUSE_MOVE_TOTAL_DURATION_SECS: f64 = MOUSE_MOVE_TOTAL_DURATION_MIN_SECS;
+/// Total move duration (seconds) for a straight-line distance of `distance_px`.
+pub fn mouse_move_duration_secs(distance_px: f64) -> f64 {
+    let distance_px = if distance_px.is_finite() && distance_px > 0.0 {
+        distance_px
+    } else {
+        0.0
+    };
+    let secs = distance_px / MOUSE_MOVE_DURATION_SPAN_PX * MOUSE_MOVE_DURATION_SECS_PER_SPAN;
+    secs.clamp(MOUSE_MOVE_DURATION_MIN_SECS, MOUSE_MOVE_DURATION_MAX_SECS)
+}
 
 /// Tools recorded under `[CUR_SCREEN]` as recent desktop rows (goal/action repetition hints). Includes `wait`
 /// so the model sees explicit pauses even though `wait` does not move the pointer. Includes `clipboard` for

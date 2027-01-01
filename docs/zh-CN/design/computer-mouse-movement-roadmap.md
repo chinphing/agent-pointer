@@ -26,8 +26,8 @@ Standalone, extensible mouse movement for the computer agent. Path geometry and 
 
 | Profile | When | Path | Time |
 |---------|------|------|------|
-| `MouseMoveProfile::standard()` | Default (`human_like=false`) | Straight 10 pts | 0.5–1.5s ease-out (random) |
-| `MouseMoveProfile::human_like()` / `human_like_with_ratio(ratio)` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts，波动率取 `computerMouseFluctuationPercent`（默认 2%，0–20%；控制点偏移 = 距离×波动率，最小 1px，最大 60px）+ 同比例 jitter（下限 1px） | 0.5–1.5s ease-in-out (random，慢起步→加速→减速) + pre-jitter（2 steps，半径随波动率缩放，2% 时 ±2px，下限 1px）；普通 move/click 无 drag release pause |
+| `MouseMoveProfile::standard()` | Default (`human_like=false`) | Straight 10 pts | 按起终点直线距离 0.1–2s（2s / 1000px）ease-out |
+| `MouseMoveProfile::human_like()` / `human_like_with_ratio(ratio)` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts，波动率取 `computerMouseFluctuationPercent`（默认 2%，0–20%；控制点偏移 = 距离×波动率，最小 1px，最大 60px）+ 同比例 jitter（下限 1px） | 按起终点直线距离 0.1–2s（2s / 1000px）ease-in-out（慢起步→加速→减速）+ pre-jitter（2 steps，半径随波动率缩放，2% 时 ±2px，下限 1px）；普通 move/click 无 drag release pause |
 | `drag_to_start()` / `drag_to_start_with_ratio(ratio)` | Drag `human_like=true` move to start | Bézier，波动率同设置 | 0.35s ease-in-out |
 | `drag_segment(true, pre_jitter)` / `drag_segment_with_ratio(...)` | Drag `human_like=true` while button held | 同 `human_like()`，波动率同设置 | 同 `human_like()`（复用 profile；`pre_jitter` 可由工具参数关闭）；仅拖拽最后一段在松开左键前加 drag release pause 随机 1–2s |
 
@@ -58,11 +58,13 @@ All absolute moves go through `move_to_with_profile`. Additional delays:
 ## Tunables (`timing.rs` / `mouse_move.rs`)
 
 ```text
-MOUSE_MOVE_DEFAULT_POINT_COUNT      = 10
-MOUSE_MOVE_TOTAL_DURATION_MIN_SECS   = 0.5
-MOUSE_MOVE_TOTAL_DURATION_MAX_SECS   = 1.5
-SETTLE_AFTER_ABSOLUTE_MOVE_MS       = 100
-POST_MOUSE_BUTTON_SETTLE_MS         = 50
+MOUSE_MOVE_DEFAULT_POINT_COUNT       = 10
+MOUSE_MOVE_DURATION_SPAN_PX          = 1000
+MOUSE_MOVE_DURATION_SECS_PER_SPAN    = 2.0
+MOUSE_MOVE_DURATION_MIN_SECS         = 0.1
+MOUSE_MOVE_DURATION_MAX_SECS         = 2.0
+SETTLE_AFTER_ABSOLUTE_MOVE_MS        = 100
+POST_MOUSE_BUTTON_SETTLE_MS          = 50
 ```
 
 ## Extension roadmap
@@ -90,11 +92,11 @@ POST_MOUSE_BUTTON_SETTLE_MS         = 50
 | Aspect | Python (`human_like=True`) | Rust (`human_like=True`) |
 |--------|---------------------------|-------------------------|
 | Path | Bézier ~10 points | Bézier ~10 points |
-| Time | 0.5–1.5s ease-out total (random) | 0.5–1.5s ease-in-out total (random) |
+| Time | 0.5–1.5s ease-out total (random) | 按距离 0.1–2s（2s / 1000px）ease-in-out total |
 | Pre-click settle | 100ms | 100ms |
 
 | Aspect | Python (`human_like=False`) | Rust (`human_like=False`) |
 |--------|------------------------------|---------------------------|
-| Path | ~instant (pyautogui) | Straight 10 pts, 0.5–1.5s ease-out (`standard`) |
+| Path | ~instant (pyautogui) | Straight 10 pts, 按距离 0.1–2s ease-out (`standard`) |
 
 See `D:\workspace\pointer\agents\computer\mouse_move.py`, `mouse_path.py`.

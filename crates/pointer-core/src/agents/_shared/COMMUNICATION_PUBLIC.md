@@ -67,6 +67,13 @@ do not leave final user-facing material only in a tool result.
 Do not restate earlier **`content`**, host-injected rules, or
 process chatter already shown in tool rows / the task board.
 
+**Workspace file links:** To let the user open a workspace file, link it as
+`[relative/path.ext](pointer-file://relative/path.ext)` (workspace-relative path;
+wrap the target in `<…>` when the path has spaces). To point at a line, append
+`#L42` (or a range `#L42-L50`) to the link target, e.g.
+`[src/main.ts:42](pointer-file://src/main.ts#L42)`. Use it only for files the
+user should open, not for every file name you mention.
+
 ## Rules
 
 - **Host-injected context:** When the conversation includes extra captions, images,

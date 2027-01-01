@@ -2602,6 +2602,14 @@ mod builtin_agent_tests {
             "COMMUNICATION_PUBLIC should warn tool results are not the reply surface"
         );
         assert!(
+            s.contains("pointer-file://"),
+            "COMMUNICATION_PUBLIC should document the workspace file link scheme"
+        );
+        assert!(
+            s.contains("#L42"),
+            "COMMUNICATION_PUBLIC should document line anchors on workspace file links"
+        );
+        assert!(
             !s.contains("macro milestone"),
             "COMMUNICATION_PUBLIC should not treat phase chatter as user-visible content"
         );

@@ -1052,8 +1052,12 @@
 }
 .md-body code:not(pre code) {
   @apply text-[13px];
-  background: transparent;
-  color: hsl(var(--accent));
+  /* 灰底 chip：靠底块而不是色相和链接/正文区分（同 GitHub 的 inline code）。 */
+  background: hsl(var(--foreground) / 0.07);
+  padding: 1px 5px;
+  border-radius: 4px;
+  /* 行内代码用正文色：和蓝色链接区分开，可点性只属于链接。 */
+  color: hsl(var(--foreground));
   overflow-wrap: anywhere;
 }
 /* Table chrome for non-markdown cards (ask_user, etc.). */
@@ -1189,7 +1193,9 @@ html.light .token-keyword {
 .md-body-flow > :last-child {
   margin-bottom: 0 !important;
 }
-.md-body a { color: hsl(var(--accent)); @apply underline underline-offset-2 cursor-pointer; }
+.md-body a { color: hsl(var(--accent)); @apply cursor-pointer hover:underline underline-offset-2; }
+/* 链接里包了行内代码（[`path`](url)）时保持链接色，别被 code 的正文色盖掉。 */
+.md-body a code:not(pre code) { color: inherit; }
 /* Tables (GFM + raw HTML): rounded outer frame, header tint, body matches chat canvas. */
 .md-body .table-wrapper {
   @apply my-3 max-w-full overflow-x-auto rounded-lg border border-border;

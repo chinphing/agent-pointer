@@ -12,6 +12,7 @@ import { useMarkdownCharts } from '../../../../composables/useMarkdownCharts'
 import { useMarkdownSvgs } from '../../../../composables/useMarkdownSvgs'
 import { useMarkdownMermaid } from '../../../../composables/useMarkdownMermaid'
 import { useMarkdownExternalLinks } from '../../../../composables/useMarkdownExternalLinks'
+import { useMarkdownWorkspaceLinks } from '../../../../composables/useMarkdownWorkspaceLinks'
 import { useMarkdownAsk } from '../../../../composables/useMarkdownAsk'
 import { isAskUserToolCall, isCollapsedSurfaceToolCall, visibleToolCalls, toolCallBaseName } from '../../../../lib/messageTooling'
 import type { ResolvedAgentUi } from '../../../../lib/agentUi'
@@ -192,6 +193,7 @@ useMarkdownMermaid(bodyRef, () => html.value, {
   isStreaming: () => isContentStreaming.value,
 })
 useMarkdownExternalLinks(bodyRef, () => html.value)
+useMarkdownWorkspaceLinks(bodyRef, () => html.value)
 useMarkdownAsk(bodyRef, () => html.value)
 
 const tools = computed(() => {

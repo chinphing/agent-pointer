@@ -20,6 +20,7 @@ import { useMarkdownCharts } from '../../../../composables/useMarkdownCharts'
 import { useMarkdownSvgs } from '../../../../composables/useMarkdownSvgs'
 import { useMarkdownMermaid } from '../../../../composables/useMarkdownMermaid'
 import { useMarkdownExternalLinks } from '../../../../composables/useMarkdownExternalLinks'
+import { useMarkdownWorkspaceLinks } from '../../../../composables/useMarkdownWorkspaceLinks'
 
 /**
  * One sub-agent round's assistant text (design doc §6.3).
@@ -79,6 +80,7 @@ useMarkdownMermaid(root, () => html.value, {
   isStreaming: () => props.streaming === true
 })
 useMarkdownExternalLinks(root, () => html.value)
+useMarkdownWorkspaceLinks(root, () => html.value)
 </script>
 
 <template>

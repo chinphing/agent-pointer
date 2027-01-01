@@ -60,6 +60,12 @@ const props = defineProps<{
   relativePath?: string
   /** Active conversation; required on web so sandbox tiers resolve the right environment. */
   conversationId?: string
+  /** 1-based 目标行（来自 `pointer-file://…/x.ts#L42`），缺省不定位。 */
+  targetLine?: number
+  /** 1-based 目标行区间结束（`#L42-L50`）。 */
+  targetEndLine?: number
+  /** 每次行号请求自增，用于同一行重复点击时再次滚动。 */
+  lineSeq?: number
 }>()
 const emit = defineEmits<{
   (e: 'open-reference', href: string): void
@@ -87,6 +93,8 @@ const mediaLoading = ref(false)
 const mediaError = ref('')
 let mediaObjectUrl: string | null = null
 let mediaLoadSeq = 0
+/** 行号定位的目标区间（1-based，闭区间）；常驻到切走文件 / 关闭 tab / 新的定位请求。 */
+const targetRange = ref<{ start: number; end: number } | null>(null)
 
 useMarkdownCharts(markdownRoot, () => `${viewMode.value}\n${props.preview.content ?? ''}`)
 useMarkdownSvgs(markdownRoot, () => `${viewMode.value}\n${props.preview.content ?? ''}`)
@@ -469,6 +477,30 @@ async function scrollToSourceMatch(index: number) {
   target?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
+function clearTargetHighlight() {
+  targetRange.value = null
+}
+
+/**
+ * 行号定位：`pointer-file://…/x.ts#L42` 打开文件后滚到目标行并高亮。
+ * 高亮常驻，直到切走文件 / 关闭 tab / 新的定位请求（targetLine 被清掉时清高亮）。
+ * 行号只在源码视图存在，md/json/html 富预览下先切回 source。
+ */
+async function scrollToTargetLine() {
+  const line = props.targetLine
+  if (!line) return
+  if (richKind.value && viewMode.value === 'preview') viewMode.value = 'source'
+  await nextTick()
+  const total = lines.value.length
+  if (total === 0) return
+  const start = Math.min(Math.max(1, Math.floor(line)), total)
+  const end = Math.min(Math.max(start, Math.floor(props.targetEndLine ?? start)), total)
+  targetRange.value = { start, end }
+  await nextTick()
+  const row = rootElement.value?.querySelector<HTMLElement>(`[data-line="${start}"]`)
+  row?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+}
+
 function expandJsonAncestors(nodeId: string) {
   const root = jsonPreview.value
   if (!root) return
@@ -615,6 +647,17 @@ watch(richKind, kind => {
   }
 }, { immediate: true })
 
+// 行号定位：lineSeq 变化（同文件重复点击）或 targetLine 变化都会触发；
+// 定位请求被清掉（切走这个文件）时同步清高亮。
+watch(
+  [() => props.lineSeq, () => props.targetLine, () => props.targetEndLine],
+  () => {
+    if (props.targetLine) void scrollToTargetLine()
+    else clearTargetHighlight()
+  },
+  { immediate: true }
+)
+
 onMounted(() => {
   window.addEventListener('keydown', onGlobalFindShortcut, true)
   window.addEventListener('keydown', onGlobalEscape)
@@ -622,6 +665,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   mediaLoadSeq += 1
+  clearTargetHighlight()
   revokeMediaObjectUrl()
   window.removeEventListener('keydown', onGlobalFindShortcut, true)
   window.removeEventListener('keydown', onGlobalEscape)
@@ -794,7 +838,11 @@ onBeforeUnmount(() => {
           v-for="(line, index) in lines"
           :key="index"
           class="file-preview-row"
-          :class="searchMatches.some(match => match.lineIndex === index) && 'has-match'"
+          :data-line="index + 1"
+          :class="{
+            'has-match': searchMatches.some(match => match.lineIndex === index),
+            'is-target-line': targetRange != null && index + 1 >= targetRange.start && index + 1 <= targetRange.end
+          }"
         >
           <span class="file-preview-line-number">{{ index + 1 }}</span>
           <code>
@@ -850,6 +898,8 @@ onBeforeUnmount(() => {
 .file-preview-row.has-match { background: hsl(var(--search-mark) / 0.18); }
 .file-preview-line-number { @apply sticky left-0 z-[1] w-12 shrink-0 select-none border-r border-border bg-card px-2 text-right text-[11px] text-muted; }
 .file-preview-row.has-match .file-preview-line-number { background: hsl(var(--search-mark) / 0.18); }
+.file-preview-row.is-target-line { background: hsl(var(--accent) / 0.12); }
+.file-preview-row.is-target-line .file-preview-line-number { background: hsl(var(--accent) / 0.12); color: hsl(var(--accent)); }
 .file-preview-row code { @apply block px-3 text-foreground whitespace-pre; tab-size: 2; }
 .file-preview-code.wrap-lines { @apply w-full min-w-0; }
 .file-preview-code.wrap-lines .file-preview-row code { @apply min-w-0 flex-1 whitespace-pre-wrap break-words; }

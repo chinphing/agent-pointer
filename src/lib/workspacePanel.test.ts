@@ -5,7 +5,9 @@ import {
   GIT_INITIALIZATION_TASK,
   readWorkspacePanelWidth,
   resolveWorkspaceMarkdownReference,
-  workspaceAbsolutePath
+  workspaceAbsolutePath,
+  workspaceFileLinkPath,
+  workspaceFileLinkTarget
 } from './workspacePanel'
 
 describe('workspacePanel helpers', () => {
@@ -60,6 +62,49 @@ describe('workspacePanel helpers', () => {
       .toEqual({ kind: 'workspace', path: 'docs/api.md' })
     expect(resolveWorkspaceMarkdownReference('/tmp/project', 'docs/guide.md', '../../outside.md'))
       .toEqual({ kind: 'local', path: '/tmp/project/docs/../../outside.md' })
+  })
+
+  it('resolves pointer-file links from assistant content as workspace paths', () => {
+    expect(
+      resolveWorkspaceMarkdownReference('/tmp/project', '', 'pointer-file://crates/pointer-core/src/agents/mod.rs')
+    ).toEqual({ kind: 'workspace', path: 'crates/pointer-core/src/agents/mod.rs' })
+    expect(
+      resolveWorkspaceMarkdownReference('/tmp/project', 'docs/guide.md', 'pointer-file://src/main.ts#L12')
+    ).toEqual({ kind: 'workspace', path: 'src/main.ts' })
+    expect(
+      resolveWorkspaceMarkdownReference('/tmp/project', '', 'pointer-file:///tmp/project/docs/api.md')
+    ).toEqual({ kind: 'workspace', path: 'docs/api.md' })
+    expect(
+      resolveWorkspaceMarkdownReference('/tmp/project', '', 'pointer-file:///Users/me/outside.md')
+    ).toEqual({ kind: 'local', path: '/Users/me/outside.md' })
+    expect(resolveWorkspaceMarkdownReference('/tmp/project', '', 'pointer-file://'))
+      .toEqual({ kind: 'unsupported', label: 'pointer-file://' })
+  })
+
+  it('extracts workspace paths from pointer-file links only', () => {
+    expect(workspaceFileLinkPath('/tmp/project', 'pointer-file://src/main.ts')).toBe('src/main.ts')
+    expect(workspaceFileLinkPath('/tmp/project', 'pointer-file:///Users/me/outside.md')).toBeNull()
+    expect(workspaceFileLinkPath('/tmp/project', 'https://example.com/docs')).toBeNull()
+    expect(workspaceFileLinkPath('/tmp/project', 'docs/api.md')).toBeNull()
+  })
+
+  it('parses line anchors on pointer-file links', () => {
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file://src/main.ts#L42'))
+      .toEqual({ path: 'src/main.ts', line: 42 })
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file://src/main.ts#L42-L50'))
+      .toEqual({ path: 'src/main.ts', line: 42, endLine: 50 })
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file://src/main.ts#l7-l9'))
+      .toEqual({ path: 'src/main.ts', line: 7, endLine: 9 })
+    // 无锚点 / 非法锚点只丢行号，文件照常打开。
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file://src/main.ts'))
+      .toEqual({ path: 'src/main.ts' })
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file://src/main.ts#readme'))
+      .toEqual({ path: 'src/main.ts' })
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file://src/main.ts#L0'))
+      .toEqual({ path: 'src/main.ts' })
+    // 非 pointer-file 或解析不到工作区路径 → null。
+    expect(workspaceFileLinkTarget('/tmp/project', 'https://example.com/a#L3')).toBeNull()
+    expect(workspaceFileLinkTarget('/tmp/project', 'pointer-file:///Users/me/outside.md#L3')).toBeNull()
   })
 
   it('keeps context menus inside the viewport', () => {

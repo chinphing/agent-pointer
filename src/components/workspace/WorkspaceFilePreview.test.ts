@@ -192,4 +192,70 @@ describe('WorkspaceFilePreview', () => {
     expect(host.querySelector('.file-preview-html iframe')).toBeNull()
     expect(host.querySelector('.file-preview-line-number')).toBeTruthy()
   })
+
+  it('jumps to the target line and highlights it, switching rich previews to source', async () => {
+    const scrollIntoView = vi.fn()
+    const originalScroll = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoView
+    try {
+      const host = mountPreview({
+        preview: {
+          path: 'README.md',
+          content: '# Title\n\nline3\nline4\nline5',
+          sizeBytes: 30,
+          truncated: false,
+          binary: false
+        },
+        absolutePath: '/workspace/README.md',
+        targetLine: 4,
+        targetEndLine: 5,
+        lineSeq: 1
+      })
+      await nextTick()
+      await nextTick()
+
+      // 行号只在源码视图可见：Markdown 富预览要切回原文。
+      expect(host.querySelector('.file-preview-markdown')).toBeNull()
+      const highlighted = [...host.querySelectorAll('.file-preview-row.is-target-line')]
+      expect(highlighted.map(row => row.getAttribute('data-line'))).toEqual(['4', '5'])
+      expect(scrollIntoView).toHaveBeenCalled()
+      const instances = scrollIntoView.mock.instances as HTMLElement[]
+      const scrolled = instances[instances.length - 1]
+      expect(scrolled?.getAttribute('data-line')).toBe('4')
+    } finally {
+      Element.prototype.scrollIntoView = originalScroll
+    }
+  })
+
+  it('keeps the target line highlight instead of fading it out on a timer', async () => {
+    vi.useFakeTimers()
+    const scrollIntoView = vi.fn()
+    const originalScroll = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoView
+    try {
+      const host = mountPreview({
+        preview: {
+          path: 'notes.txt',
+          content: 'line1\nline2\nline3',
+          sizeBytes: 17,
+          truncated: false,
+          binary: false
+        },
+        absolutePath: '/workspace/notes.txt',
+        targetLine: 2,
+        lineSeq: 1
+      })
+      await nextTick()
+      await nextTick()
+      expect(host.querySelectorAll('.file-preview-row.is-target-line')).toHaveLength(1)
+
+      // 不再定时淡出：等一分钟也还在。
+      vi.advanceTimersByTime(60_000)
+      await nextTick()
+      expect(host.querySelectorAll('.file-preview-row.is-target-line')).toHaveLength(1)
+    } finally {
+      Element.prototype.scrollIntoView = originalScroll
+      vi.useRealTimers()
+    }
+  })
 })

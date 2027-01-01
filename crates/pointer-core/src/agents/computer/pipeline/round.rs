@@ -204,10 +204,10 @@ pub async fn run_verify_phase(
     // Collected sample: the two frames this verify actually judged, saved as the
     // **model input** under one `{conv8}_{round}_{msg}` prefix.
     //
-    // Not the raw screen: the verifier does not see `raw_unmarked_jpeg`, it sees
-    // `before` redrawn with the current pointer plus the freshly captured
-    // `after`. Saving the raw screen and reconstructing would mean the dataset
-    // holds a picture the model never saw.
+    // Not the raw screen: the verifier sees `before` redrawn with the current
+    // pointer (or the plain raw frame when the pointer cannot be read), and
+    // `after` as the plain unmarked capture. Saving the raw screen and
+    // reconstructing would mean the dataset holds a picture the model never saw.
     // 一次采集单元只分配一个 `msg`：图（in1/in2）和 sidecar（action_verify.json）
     // 必须共享同一个前缀，否则 `glob("{prefix}_*")` 会把它们分到两个单元，
     // 数据集里图和判定就配不上了。
@@ -374,33 +374,69 @@ pub async fn run_verify_phase(
 
 /// Save the two images the verifier actually received, straight out of the wire.
 ///
-/// This is deliberately **not** "the raw screen + replay". The verifier does not
-/// see `raw_unmarked_jpeg`: `before` is redrawn with the current pointer so the
-/// click point stays visible on the frame where the target is still intact. A
-/// dataset rebuilt from the raw screen would hold a picture the model never saw.
+/// This is deliberately **not** "the raw screen + replay": `before` is redrawn
+/// with the current pointer so the click point stays visible on the frame where
+/// the target is still intact (or is the plain raw frame when the pointer cannot
+/// be read), and `after` is the plain unmarked capture. A dataset rebuilt from
+/// the raw screen would hold a picture the model never saw.
 ///
 /// Extracting from the wire instead of re-deriving means the file is byte-equal
 /// to what went over the network — no second `redraw_with_current_pointer` call
 /// that could drift if that function ever changes.
 ///
 /// Names: `{prefix}_action_verify_in1.jpg` (before) / `_in2.jpg` (after), the
-/// same `_inN` convention as the locate stages.
+/// same `_inN` convention as the locate stages. A round whose before slot was
+/// dropped (no truthful before frame) writes only `_in2.jpg`.
 fn save_verify_inputs(
     conversation_id: &str,
     round_seq: u32,
     msg_seq: u32,
     wire: &[serde_json::Value],
 ) {
-    for (index, bytes) in extract_wire_jpegs(wire).into_iter().enumerate() {
+    for (stem, bytes) in verify_input_files(wire) {
         let _ = capture_debug::write_sample_file(
             conversation_id,
             round_seq,
             msg_seq,
-            &format!("action_verify_in{}", index + 1),
+            &stem,
             "jpg",
             &bytes,
         );
     }
+}
+
+/// File stems + bytes for every JPEG the verifier received, in send order.
+///
+/// Slot numbers come from the wire's own labels, not from position: when no
+/// truthful before frame exists the before slot is dropped and the only image
+/// left is the **after** frame. Numbering it `in1` would make a dataset reader
+/// treat it as the before frame and compare after against after.
+fn verify_input_files(wire: &[serde_json::Value]) -> Vec<(String, Vec<u8>)> {
+    let first = if wire_has_before_frame(wire) { 1 } else { 2 };
+    extract_wire_jpegs(wire)
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| (format!("action_verify_in{}", first + index), bytes))
+        .collect()
+}
+
+/// Does this wire carry a `[Screen before action]` frame?
+///
+/// The label text part is emitted together with the image, so its presence is
+/// the same fact as "the before slot was sent".
+fn wire_has_before_frame(wire: &[serde_json::Value]) -> bool {
+    wire.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|text| text.trim() == SLOT_SCREEN_BEFORE_ACTION)
+                })
+            })
+    })
 }
 
 /// Pull every JPEG out of wire messages, in send order.
@@ -745,5 +781,48 @@ mod tests {
         })];
         let got = extract_wire_jpegs(&wire);
         assert_eq!(got, vec![b"not-jpeg".to_vec()]);
+    }
+
+    /// before 槽位被丢掉的那一轮只剩 after 帧，它必须还叫 `in2`——叫 `in1` 会被
+    /// 当成 before 帧，等于把 after 和 after 对比。
+    #[test]
+    fn verify_input_files_keep_after_as_in2_when_before_is_dropped() {
+        use base64::Engine as _;
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let img = |bytes: &[u8]| {
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:image/jpeg;base64,{}", enc(bytes))}
+            })
+        };
+
+        let both = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "prompt"},
+                {"type": "text", "text": "[Screen before action]\n"},
+                img(b"before"),
+                {"type": "text", "text": "[Screen after action]\n"},
+                img(b"after"),
+            ]
+        })];
+        let names: Vec<String> = verify_input_files(&both)
+            .into_iter()
+            .map(|(stem, _)| stem)
+            .collect();
+        assert_eq!(names, vec!["action_verify_in1", "action_verify_in2"]);
+
+        let after_only = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "prompt"},
+                {"type": "text", "text": "[Screen after action]\n"},
+                img(b"after"),
+            ]
+        })];
+        let files = verify_input_files(&after_only);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "action_verify_in2");
+        assert_eq!(files[0].1, b"after".to_vec());
     }
 }

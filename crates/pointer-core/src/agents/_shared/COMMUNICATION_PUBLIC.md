@@ -69,10 +69,15 @@ process chatter already shown in tool rows / the task board.
 
 **Workspace file links:** To let the user open a workspace file, link it as
 `[relative/path.ext](pointer-file://relative/path.ext)` (workspace-relative path;
-wrap the target in `<…>` when the path has spaces). To point at a line, append
-`#L42` (or a range `#L42-L50`) to the link target, e.g.
-`[src/main.ts:42](pointer-file://src/main.ts#L42)`. Use it only for files the
+wrap the target in `<…>` when the path has spaces). Use it only for files the
 user should open, not for every file name you mention.
+
+When citing lines, the visible label and the URL fragment must match:
+- one line: `[src/main.ts:42](pointer-file://src/main.ts#L42)`
+- a range: `[src/main.ts:42-50](pointer-file://src/main.ts#L42-L50)`
+The URL fragment is what highlights lines, so a range label with a single-line
+fragment (`#L42`) still highlights only one line. Omit the anchor only when
+opening the whole file.
 
 ## Rules
 

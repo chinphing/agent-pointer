@@ -2610,6 +2610,10 @@ mod builtin_agent_tests {
             "COMMUNICATION_PUBLIC should document line anchors on workspace file links"
         );
         assert!(
+            s.contains("#L42-L50"),
+            "COMMUNICATION_PUBLIC should document line range anchors on workspace file links"
+        );
+        assert!(
             !s.contains("macro milestone"),
             "COMMUNICATION_PUBLIC should not treat phase chatter as user-visible content"
         );

@@ -32,10 +32,12 @@ pub fn server_admin_settings_path() -> Result<PathBuf> {
 }
 
 fn load_from(path: &Path) -> Result<ServerAdminSettings> {
-    if !path.exists() {
+    let io = crate::env::process_io();
+    if !io.exists(path) {
         return Ok(ServerAdminSettings::default());
     }
-    let raw = std::fs::read_to_string(path)
+    let raw = io
+        .read_to_string(path)
         .with_context(|| format!("读取服务端管理员设置失败：{}", path.display()))?;
     match serde_json::from_str(&raw) {
         Ok(settings) => Ok(settings),
@@ -50,12 +52,13 @@ fn load_from(path: &Path) -> Result<ServerAdminSettings> {
 }
 
 fn save_to(path: &Path, settings: &ServerAdminSettings) -> Result<()> {
+    let io = crate::env::process_io();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        io.create_dir_all(parent)
             .with_context(|| format!("创建服务端管理员设置目录失败：{}", parent.display()))?;
     }
     let raw = serde_json::to_string_pretty(settings)?;
-    std::fs::write(path, raw)
+    io.write_file(path, raw.as_bytes())
         .with_context(|| format!("写入服务端管理员设置失败：{}", path.display()))
 }
 

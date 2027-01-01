@@ -66,6 +66,9 @@ ARG SANDBOX_LANG=C.UTF-8
 ARG SANDBOX_LANGUAGES=
 ARG SANDBOX_LANGUAGE=
 ARG SANDBOX_UI_LANG=
+# 镜像默认时区：构建时定死进 /etc/localtime + TZ，建容器（docker run）不再传时区。
+# docker/build.sh 从 POINTER_SANDBOX_TZ（缺省取构建机宿主时区，解析不出用 UTC）派生。
+ARG SANDBOX_TZ=UTC
 # arm64 走 ports.ubuntu.com/ubuntu-ports，x86 走 archive/security；两者都要换源，
 # 否则在 Apple Silicon 上构建会一直连境外源超时。
 RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
@@ -76,7 +79,7 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
             s|deb.debian.org|${APT_MIRROR}|g" \
         /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
     apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update \
- && apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
         ca-certificates \
         curl \
         less \
@@ -95,6 +98,10 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
         unrar-free \
         sudo \
         locales \
+        tzdata \
+ && test -e "/usr/share/zoneinfo/${SANDBOX_TZ}" \
+ && ln -sf "/usr/share/zoneinfo/${SANDBOX_TZ}" /etc/localtime \
+ && echo "${SANDBOX_TZ}" > /etc/timezone \
  && rm -rf /var/lib/apt/lists/*
 
 # 生成界面语言要用的 locale：容器创建时宿主语言会以 `LANG=zh_CN.UTF-8` 注入
@@ -144,6 +151,7 @@ RUN userdel -r ubuntu 2>/dev/null || true; \
 ENV LANG=${SANDBOX_LANG} \
     LC_ALL=${SANDBOX_LANG} \
     LANGUAGE=${SANDBOX_LANGUAGE} \
-    POINTER_UI_LANG=${SANDBOX_UI_LANG}
+    POINTER_UI_LANG=${SANDBOX_UI_LANG} \
+    TZ=${SANDBOX_TZ}
 WORKDIR /workspace
 USER pointer

@@ -9,6 +9,7 @@
 #   POINTER_SANDBOX_VERSION=2026.12 ./docker/build.sh
 #   POINTER_SANDBOX_LANG=zh_CN.UTF-8 ./docker/build.sh        # 固定镜像默认语言（中文）
 #   POINTER_SANDBOX_LANG=zh_CN.UTF-8,en_US.UTF-8 ./docker/build.sh  # 多语言：第一个为默认
+#   POINTER_SANDBOX_TZ=Asia/Shanghai ./docker/build.sh        # 固定镜像时区（默认取构建机宿主时区）
 #
 # 版本进 tag：镜像名一变，Pointer 的规格指纹就变，已有容器会自动重建，
 # 不需要再手动 bump SPEC_VERSION。
@@ -19,6 +20,10 @@
 # （C / POSIX）就固定中文 zh_CN.UTF-8。值写 POSIX locale（zh_CN.UTF-8 /
 # en_US.UTF-8，也接受 zh-CN / en-US 简写），逗号分隔可给多个，第一个是默认语言，
 # 其余一并 locale-gen。
+#
+# 时区同样在**构建时**定死进镜像（/etc/localtime + TZ），建容器时不传 TZ。
+# POINTER_SANDBOX_TZ 不指定时取构建机宿主时区（读 /etc/localtime → /etc/timezone），
+# 解析不出就固定 UTC。值写 IANA 时区名（如 Asia/Shanghai）。
 set -euo pipefail
 
 # base 层要从 e2b-local 镜像里取 envd 二进制（`RUN --mount=type=bind,from=envd`），
@@ -36,6 +41,34 @@ APT_MIRROR="${APT_MIRROR:-mirrors.tuna.tsinghua.edu.cn}"
 # 容器内 envd 由镜像自带：base 层从这个镜像里取对应架构的静态二进制。
 # 离线环境可以先 `docker pull` 到本机，再用 ENVD_IMAGE=<本地 tag> 覆盖。
 ENVD_IMAGE="${ENVD_IMAGE:-ghcr.io/superduck-ai/e2b-local:latest}"
+
+# 构建机宿主时区：优先读 /etc/localtime 符号链接里的 IANA 名（macOS 是
+# /var/db/timezone/zoneinfo/Asia/Shanghai，Linux 常见 /usr/share/zoneinfo/...），
+# 否则读 /etc/timezone；都取不到返回非 0，由调用方兜底 UTC。
+host_timezone() {
+    local link="" tz=""
+    if [ -L /etc/localtime ]; then
+        link="$(readlink /etc/localtime 2>/dev/null || true)"
+        case "$link" in
+            */zoneinfo/*)
+                tz="${link#*/zoneinfo/}"
+                tz="${tz#posix/}"
+                if [ -n "$tz" ]; then
+                    printf '%s' "$tz"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    if [ -r /etc/timezone ]; then
+        tz="$(head -n 1 /etc/timezone 2>/dev/null | tr -d '[:space:]')"
+        if [ -n "$tz" ]; then
+            printf '%s' "$tz"
+            return 0
+        fi
+    fi
+    return 1
+}
 
 # 构建机宿主语言：macOS 读 AppleLocale（zh_CN / en_US），其余看 LC_ALL /
 # LC_MESSAGES / LANG；去掉字符集和修饰符，C / POSIX 跳过。
@@ -63,7 +96,21 @@ else
     SANDBOX_LANG_RAW="${SANDBOX_LANG_RAW:-zh_CN.UTF-8}"
 fi
 
-echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE} lang=${SANDBOX_LANG_RAW}"
+# 显式指定优先，否则取宿主时区，解析不出就固定 UTC。
+if [ -n "${POINTER_SANDBOX_TZ:-}" ]; then
+    SANDBOX_TZ="${POINTER_SANDBOX_TZ}"
+else
+    SANDBOX_TZ="$(host_timezone || true)"
+    SANDBOX_TZ="${SANDBOX_TZ:-UTC}"
+fi
+case "$SANDBOX_TZ" in
+    ""|*[!A-Za-z0-9_+./-]*)
+        echo "非法时区：${SANDBOX_TZ}（应为 IANA 时区名，如 Asia/Shanghai）" >&2
+        exit 2
+        ;;
+esac
+
+echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE} lang=${SANDBOX_LANG_RAW} tz=${SANDBOX_TZ}"
 
 # zh-CN / zh_CN → zh_CN.UTF-8；带字符集的原样返回（只规范化语言段，字符集里的 UTF-8 不动）。
 normalize_locale() {
@@ -110,6 +157,7 @@ build_base() {
         -f docker/base.Dockerfile \
         --build-arg "APT_MIRROR=${APT_MIRROR}" \
         --build-arg "ENVD_IMAGE=${ENVD_IMAGE}" \
+        --build-arg "SANDBOX_TZ=${SANDBOX_TZ}" \
         ${extra_args[@]+"${extra_args[@]}"} \
         -t "${BASE_IMAGE}" -t pointer-sandbox-base:latest .
 }

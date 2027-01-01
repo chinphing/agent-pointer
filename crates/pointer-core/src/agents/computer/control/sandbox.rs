@@ -842,7 +842,7 @@ mod tests {
     fn sandbox_backend_uses_the_shared_human_like_planner() {
         fn instant(profile: MouseMoveProfile) -> MouseMoveProfile {
             let mut p = profile;
-            p.timing.use_random_total_duration = false;
+            p.timing.use_distance_duration = false;
             p.timing.total_duration_secs = 0.0;
             p.exec.pre_delay_secs = 0.0;
             p.exec.drag_release_pause_secs = 0.0;
@@ -898,7 +898,7 @@ mod tests {
         let calls = env.calls();
         let backend = SandboxActionBackend { env };
         let mut profile = MouseMoveProfile::standard();
-        profile.timing.use_random_total_duration = false;
+        profile.timing.use_distance_duration = false;
         profile.timing.total_duration_secs = 0.3;
         profile.exec.pre_delay_secs = 0.05;
         profile.exec.drag_release_pause_secs = 0.02;

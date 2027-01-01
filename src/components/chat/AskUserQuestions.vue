@@ -964,9 +964,10 @@ async function submit() {
         :class="index > 0 ? 'border-t border-border' : ''"
       >
         <div class="flex items-center gap-4">
-        <!-- label: id + title on one line; the detail toggle drops to its own
-             line rather than eating the title's width. -->
-        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 overflow-hidden">
+        <!-- label: id + title + detail on one line; when the row is too
+             narrow the title truncates instead of dropping the detail toggle
+             onto a line of its own. -->
+        <div class="flex min-w-0 flex-1 items-center gap-x-2 overflow-hidden">
           <!-- The id only earns its space when several questions need telling apart. -->
           <span
             v-if="questions.length > 1"
@@ -977,8 +978,8 @@ async function submit() {
             class="min-w-0 shrink truncate text-[12.5px] font-medium leading-5 text-foreground"
             :title="question.title"
           >{{ question.title }}</span>
-          <!-- Only questions that carry a `detail` pay for this toggle. It wraps
-               to a second line instead of squeezing a long title. -->
+          <!-- Only questions that carry a `detail` pay for this toggle. It
+               stays on the title line; the title shrinks first. -->
           <button
             v-if="question.detail"
             type="button"

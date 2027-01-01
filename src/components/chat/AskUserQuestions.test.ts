@@ -300,9 +300,9 @@ describe('ask_user multi-question card', () => {
     const modalBody = () => document.body.querySelector('.ask-detail-modal')
     expect(modalBody()).toBeNull()
     const toggle = buttonByText(host, '详情')
-    // Text-only, and it wraps instead of stealing the title's width.
+    // Text-only, and it stays on the title line instead of wrapping.
     expect(toggle.querySelector('svg')).toBeNull()
-    expect(toggle.closest('.flex-wrap')).not.toBeNull()
+    expect(toggle.closest('.flex-wrap')).toBeNull()
     toggle.click()
     await flush()
 

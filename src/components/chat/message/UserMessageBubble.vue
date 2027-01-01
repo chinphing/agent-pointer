@@ -26,6 +26,7 @@ import { useMarkdownCharts } from '../../../composables/useMarkdownCharts'
 import { useMarkdownSvgs } from '../../../composables/useMarkdownSvgs'
 import { useMarkdownMermaid } from '../../../composables/useMarkdownMermaid'
 import { useMarkdownExternalLinks } from '../../../composables/useMarkdownExternalLinks'
+import { useMarkdownWorkspaceLinks } from '../../../composables/useMarkdownWorkspaceLinks'
 import { attachmentsForMessageRender } from '../../../lib/messageNormalizer'
 import { showsWebDownloadOnly } from '../../../lib/chatAttachmentLoad'
 import { useChatAttachmentDisplay } from '../../../composables/useChatAttachmentDisplay'
@@ -147,6 +148,7 @@ useMarkdownCharts(bodyRef, () => html.value)
 useMarkdownSvgs(bodyRef, () => html.value)
 useMarkdownMermaid(bodyRef, () => html.value)
 useMarkdownExternalLinks(bodyRef, () => html.value)
+useMarkdownWorkspaceLinks(bodyRef, () => html.value)
 
 async function onOpenAttachment(att: RenderableAttachment) {
   try {

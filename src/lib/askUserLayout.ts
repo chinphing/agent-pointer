@@ -52,10 +52,12 @@ export const DEFAULT_CONTROL_EM = 26
 
 /**
  * Full-width CJK ranges. A CJK glyph is about twice an ASCII one, so an
- * aggregate character count would misjudge mixed-script labels.
+ * aggregate character count would misjudge mixed-script labels. Dashes and
+ * ellipsis (`—`, `…`) are full-width too; counting them as narrow left a
+ * borderline title 1–2px over budget, and the detail toggle wrapped.
  */
 const WIDE_CHAR =
-  /[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/
+  /[\u1100-\u11ff\u2010-\u2015\u2026\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/
 
 /** Rendered width of `text`, in `em` of the chip font. */
 export function textEm(text: string): number {

@@ -32,6 +32,12 @@ describe('textEm', () => {
   it('is zero for empty text', () => {
     expect(textEm('')).toBe(0)
   })
+
+  it('counts full-width dashes and ellipsis as CJK width', () => {
+    expect(textEm('—')).toBe(1)
+    expect(textEm('…')).toBe(1)
+    expect(textEm('–')).toBe(1)
+  })
 })
 
 describe('chipCost', () => {
@@ -132,10 +138,12 @@ describe('isInlineQuestion', () => {
 
   it('stacks the controls when a long title + detail would be squeezed', () => {
     const q = question({
-      title: '住宿发票：石嘉伟、彭钊、李康、庄国兵、彭苗苗 2026-12-16—2026-12-17',
+      title: '住宿发票：石嘉伟、彭钊、李康、庄国兵 2026-12-16—2026-12-20',
       detail: '查看明细',
       options: [{ label: '上传住宿发票' }, { label: '没有发票的原因' }]
     })
+    // Regression: counting `—` as narrow made this exact card look 0.1em
+    // short of the limit, so it stayed inline and wrapped「详情」onto line 2.
     expect(
       isInlineQuestion(q, {
         controlEm: controlEmFromCardWidth(672)!,

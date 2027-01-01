@@ -15,11 +15,9 @@ export function useMarkdownWorkspaceLinks(
   rootRef: Ref<HTMLElement | null>,
   getTickSource: () => string
 ) {
-  const chat = useChatStore()
-  const workspacePanel = useWorkspacePanelStore()
-  const canOpenSettings = useCanOpenSettings()
-
   function openLink(href: string) {
+    const chat = useChatStore()
+    const workspacePanel = useWorkspacePanelStore()
     const workspaceRoot = chat.current?.workspaceRoot?.trim()
     const conversationId = chat.current?.id
     const target = workspaceRoot ? workspaceFileLinkTarget(workspaceRoot, href) : null
@@ -48,7 +46,7 @@ export function useMarkdownWorkspaceLinks(
     if (!href || !/^pointer-file:/i.test(href.trim())) return
     e.preventDefault()
     e.stopPropagation()
-    if (!canOpenSettings.value) return
+    if (!useCanOpenSettings().value) return
     openLink(href)
   }
 

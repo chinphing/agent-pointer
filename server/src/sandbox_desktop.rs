@@ -353,7 +353,8 @@ async fn proxy_sandbox_ws(
 struct WsKeepalive {
     /// 每这么久向浏览器发一次 `Ping`。
     ping_every: Option<Duration>,
-    /// 这么久没收到任何帧就判定对端已消失（只在 `ping_every` 有值时生效）。
+    /// 这么久没收到任何帧就判定对端已消失（只在 `ping_every` 有值且连接回过
+    /// 至少一次 `Pong` 时生效）。
     idle_close: Option<Duration>,
 }
 
@@ -386,6 +387,11 @@ impl WsKeepalive {
 /// 判死用的是**收不到 `Pong`** 而不是「发送失败」：断网 / 合盖时本地 `send` 照样成功
 /// （进内核缓冲），只有等回包才能发现对端已经不在了。
 ///
+/// 但只在**这条连接回过至少一次 `Pong`** 之后才启用空闲判死：有些反代 / 云 LB 会
+/// 自己消化控制帧（Ping/Pong 到不了两端），或者浏览器侧不按 RFC 回 Pong；这时
+/// 「收不到 Pong」不能说明对端死了，按空闲关会把正常连接每分钟掐一次。没回过
+/// Pong 的连接只保留 `Ping` 防反代回收，断开清理交给读结束 / 写失败 / Close。
+///
 /// 所有退出路径都在这里收口：断开即清掉接管页的 pin，否则浏览器直接关标签页时
 /// 容器会一直停在「接管页开着」这条保留规则上，永不回收。
 async fn pump_frames(
@@ -400,10 +406,16 @@ async fn pump_frames(
     // 连上就静默也算空闲，但至少给满一个 idle 窗口。
     let mut last_rx = tokio::time::Instant::now();
     let mut ping_at = keepalive.ping_every.map(|every| last_rx + every);
+    // 只有收到过 Pong 才证明「这条链路上的 Pong 能回来」；否则空闲判死会把
+    // 正常但 Pong 被中间层吃掉的连接按周期掐断。
+    let mut pong_seen = false;
     let mut idle_timeout = false;
     loop {
         let ping_deadline = ping_at;
-        let idle_deadline = keepalive.idle_close.map(|idle| last_rx + idle);
+        let idle_deadline = keepalive
+            .idle_close
+            .filter(|_| pong_seen)
+            .map(|idle| last_rx + idle);
         // 两个定时分支都做成「到点就完成」的 future；没开保活时给一个永不完成的。
         let ping_tick = async move {
             if let Some(deadline) = ping_deadline {
@@ -424,6 +436,9 @@ async fn pump_frames(
                 let Some(inbound) = inbound else { break };
                 let Ok(message) = inbound else { break };
                 last_rx = tokio::time::Instant::now();
+                if matches!(message, Message::Pong(_)) {
+                    pong_seen = true;
+                }
                 let closing = matches!(message, Message::Close(_));
                 if let Some(frame) = to_upstream(message) {
                     if upstream.send(frame).await.is_err() {
@@ -733,33 +748,86 @@ mod tests {
         );
     }
 
-    /// 静默客户端（不读也不回 Pong）→ 超过空闲阈值后连接被关闭，pin 被清。
+    /// 先回过一次 Pong（链路正常），之后对端消失（不再读帧、不再回 Pong）→
+    /// 超过空闲阈值后连接被关闭，pin 被清。
     ///
-    /// 假客户端**故意不读帧**：tungstenite 读帧时会自动回 Pong，一读就「活着」了。
-    /// 判据必须是「收不到 Pong」，不是「发送失败」——断网时 send 照样成功。
+    /// 假客户端读帧时 tungstenite 会自动回 Pong，一读就「活着」了；所以先读一次
+    /// 证明 Pong 链路通，之后停读模拟断网 / 合盖。判据是「收不到 Pong」，
+    /// 不是「发送失败」——断网时 send 照样成功。
     #[tokio::test]
-    async fn silent_client_is_closed_after_idle_and_pin_cleared() {
+    async fn client_that_stops_ponging_is_closed_after_idle_and_pin_cleared() {
         let (upstream_addr, mut close_rx) = spawn_upstream(false).await;
         let proxy = spawn_proxy().await;
 
         let conv = "conv-idle-timeout";
         pointer_core::env::session_env::set_pinned(conv, true);
         let url = proxy_url(&proxy, upstream_addr, conv, 50, 150);
-        let client = tokio_tungstenite::connect_async(url)
+        let (mut client, _) = tokio_tungstenite::connect_async(url)
             .await
             .expect("connect proxy");
 
-        // 连上之后什么都不做：Ping 进内核缓冲，没有 Pong 回来。
+        // 先读到一个 Ping 并回 Pong，让代理确认这条链路能收到 Pong。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, client.next())
+                .await
+                .expect("等待 Ping 超时")
+                .expect("流结束")
+                .expect("帧错误");
+            let _ = client.flush().await;
+            if matches!(frame, TsMessage::Ping(_)) {
+                break;
+            }
+        }
+
+        // 之后不再读：Ping 进内核缓冲，没有 Pong 回来。
         let closed = tokio::time::timeout(Duration::from_secs(5), close_rx.recv()).await;
         assert!(
             closed.is_ok() && closed.unwrap().is_some(),
-            "静默连接应在空闲阈值后被关闭（上游应收到关闭帧）"
+            "回过 Pong 后静默的连接应在空闲阈值后被关闭（上游应收到关闭帧）"
         );
         assert!(
             !pointer_core::env::session_env::is_pinned(conv),
             "空闲判死后接管页的 pin 要清掉"
         );
         drop(client);
+    }
+
+    /// 从没回过 Pong 的连接（反代 / 云 LB 吃掉控制帧）→ 不能按空闲误杀，pin 保留；
+    /// 真正断开（读结束）时仍要清 pin。
+    #[tokio::test]
+    async fn client_that_never_pongs_is_not_idle_closed() {
+        let (upstream_addr, mut close_rx) = spawn_upstream(false).await;
+        let proxy = spawn_proxy().await;
+
+        let conv = "conv-no-pong";
+        pointer_core::env::session_env::set_pinned(conv, true);
+        let url = proxy_url(&proxy, upstream_addr, conv, 50, 150);
+        let (client, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("connect proxy");
+
+        // 不读帧 → 永远不会回 Pong。跑 4 个空闲窗口，不能被判死。
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            close_rx.try_recv().is_err(),
+            "从未回过 Pong 的连接不该被空闲判死"
+        );
+        assert!(
+            pointer_core::env::session_env::is_pinned(conv),
+            "未判死前 pin 应保留"
+        );
+
+        // 真正断开（drop → 读结束）仍要走清理路径。
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), close_rx.recv())
+            .await
+            .expect("断开后上游应收到关闭帧")
+            .expect("close signal");
+        assert!(
+            !pointer_core::env::session_env::is_pinned(conv),
+            "断开后接管页的 pin 要清掉"
+        );
     }
 
     /// 会回 Pong 的客户端（读帧即自动回 Pong）→ 不被关闭，pin 持续有效。

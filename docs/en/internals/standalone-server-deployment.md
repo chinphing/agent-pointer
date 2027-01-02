@@ -306,6 +306,10 @@ app_data_dir = "/var/lib/pointer-server"
 # Idle close (seconds). Default 60. Close the connection when no frame at all (Pong
 # included) arrives for this long; the criterion is a missing Pong, not a failed send
 # (a dropped network or a closed lid still lets a local send succeed).
+# Only armed after the connection has returned at least one Pong, so proxies / cloud LBs
+# that swallow control frames are not killed as idle.
+# The idle window must exceed the keepalive interval; if set to <= keepalive it is raised
+# to 2x the keepalive interval.
 # 0 / omitted both fall back to the default (to disable, turn keepalive off instead).
 # desktop_ws_idle_close_secs = 60
 # ---- Sandbox (user container) lifecycle — docker backend only ----

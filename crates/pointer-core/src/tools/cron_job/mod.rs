@@ -90,7 +90,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
                     },
                     "expert_id": {
                         "type": "string",
-                        "description": "Optional expert plugin id for this job's runs (create). Applies only to the job's own turns; it does not change the conversation's own expert summon."
+                        "description": "Optional expert plugin id for this job's runs (create). Omit to inherit the origin conversation's currently summoned expert; pass an empty string to run without an expert; pass an id to override. Applies only to the job's own turns; it does not change the conversation's own expert summon."
                     },
                     "skill_ids": {
                         "type": "array",
@@ -191,12 +191,7 @@ fn create_job(
         ),
     };
 
-    let conv_id = args
-        .get("_conversation_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let lead_agent_id = resolve_agent_defaults(store, conv_id);
+    let conv_id = conversation_id.trim();
 
     let label = args
         .get("label")
@@ -239,6 +234,12 @@ fn create_job(
         deliver.as_deref(),
         origin_conversation_id.as_deref(),
     );
+    // Creation-time snapshot: inherit the origin conversation's executing
+    // agent (falls back to the default lead when there is no origin).
+    let lead_agent_id = resolve_agent_defaults(
+        store,
+        origin_conversation_id.as_deref().unwrap_or(""),
+    );
 
     // Per-job model tier. Reject unknown values instead of silently
     // downgrading; store the canonical form so the scheduler and the
@@ -269,12 +270,9 @@ fn create_job(
 
     // Task-level expert / skill summons. They ride on each firing as a one-turn
     // override (never touch the conversation's own `session_summons`).
-    let expert_id = args
-        .get("expert_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
+    // Omitted expert_id snapshots the origin conversation's summoned expert;
+    // an explicit empty string clears it, a non-empty id overrides it.
+    let expert_id = resolve_expert_id(store, origin_conversation_id.as_deref(), args);
     let skill_ids = cron_jobs::normalize_skill_ids(
         &args
             .get("skill_ids")
@@ -454,6 +452,39 @@ fn resolve_origin_conversation(
             .filter(|s| !s.is_empty()));
     }
     Ok(Some(id.to_string()))
+}
+
+/// Snapshot the origin conversation's summoned expert for a new job.
+///
+/// - key omitted / null: inherit the conversation's current expert;
+/// - explicit `""`: clear (run without an expert);
+/// - non-empty string: override.
+fn resolve_expert_id(
+    store: &ConversationStore,
+    origin_conversation_id: Option<&str>,
+    args: &Value,
+) -> Option<String> {
+    if let Some(raw) = args.get("expert_id").and_then(|v| v.as_str()) {
+        let trimmed = raw.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    let conv_id = origin_conversation_id?.trim();
+    if conv_id.is_empty() {
+        return None;
+    }
+    match store.session_summons_expert_id(conv_id) {
+        Ok(id) => id,
+        Err(err) => {
+            log::warn!(
+                "cron_job tool: load conversation expert failed conversation_id={conv_id}: {err:#}"
+            );
+            None
+        }
+    }
 }
 
 fn resolve_agent_defaults(store: &ConversationStore, conv_id: &str) -> String {
@@ -641,6 +672,81 @@ mod tests {
                 .origin_conversation_id
                 .as_deref(),
             Some("conv-origin")
+        );
+    }
+
+    #[test]
+    fn create_from_chat_snapshots_expert_and_lead() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        seed_conversation(&store, "conv-expert", Some("test-owner"));
+        store.patch_session_agent("conv-expert", "coder").unwrap();
+        store
+            .patch_session_summons_expert_id("conv-expert", Some("com.example.analyst"))
+            .unwrap();
+
+        // Omitted expert_id -> snapshot the conversation's expert and lead.
+        let out = dispatch(
+            &store,
+            "conv-expert",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Inherited job",
+                "schedule": "daily@8:00"
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let id = v["job"]["id"].as_str().unwrap().to_string();
+        let rec = store.cron_jobs_get(&id).unwrap().unwrap();
+        assert_eq!(rec.expert_id.as_deref(), Some("com.example.analyst"));
+        assert_eq!(rec.lead_agent_id.as_deref(), Some("coder"));
+        assert_eq!(
+            v["job"]["expertId"].as_str(),
+            Some("com.example.analyst")
+        );
+
+        // Explicit empty string clears the inherited expert.
+        let out = dispatch(
+            &store,
+            "conv-expert",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Cleared job",
+                "schedule": "daily@8:00",
+                "expert_id": ""
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let cleared_id = v["job"]["id"].as_str().unwrap().to_string();
+        let cleared = store.cron_jobs_get(&cleared_id).unwrap().unwrap();
+        assert!(cleared.expert_id.is_none());
+        assert_eq!(cleared.lead_agent_id.as_deref(), Some("coder"));
+
+        // Explicit non-empty id overrides the inherited expert.
+        let out = dispatch(
+            &store,
+            "conv-expert",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Overridden job",
+                "schedule": "daily@8:00",
+                "expert_id": "  com.example.other  "
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let overridden_id = v["job"]["id"].as_str().unwrap().to_string();
+        let overridden = store.cron_jobs_get(&overridden_id).unwrap().unwrap();
+        assert_eq!(
+            overridden.expert_id.as_deref(),
+            Some("com.example.other")
         );
     }
 

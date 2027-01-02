@@ -467,14 +467,21 @@ impl DesktopTuning {
         let pick = |value: Option<u64>, fallback: u64| {
             value.filter(|secs| *secs > 0).unwrap_or(fallback)
         };
+        let ws_keepalive_secs = server
+            .desktop_ws_keepalive_secs
+            .unwrap_or(defaults.ws_keepalive_secs);
+        let mut ws_idle_close_secs = pick(
+            server.desktop_ws_idle_close_secs,
+            defaults.ws_idle_close_secs,
+        );
+        // 判死窗口必须大于一个保活周期：相等时第一次 Ping 和判死同时到点，
+        // 还没等回 Pong 连接就被关了。写成 ≤ 时直接拉到两个周期。
+        if ws_keepalive_secs > 0 && ws_idle_close_secs <= ws_keepalive_secs {
+            ws_idle_close_secs = ws_keepalive_secs.saturating_mul(2);
+        }
         Self {
-            ws_keepalive_secs: server
-                .desktop_ws_keepalive_secs
-                .unwrap_or(defaults.ws_keepalive_secs),
-            ws_idle_close_secs: pick(
-                server.desktop_ws_idle_close_secs,
-                defaults.ws_idle_close_secs,
-            ),
+            ws_keepalive_secs,
+            ws_idle_close_secs,
         }
     }
 }
@@ -2658,6 +2665,29 @@ desktop_ws_idle_close_secs = 0
         );
         assert_eq!(tuning.ws_keepalive_secs, 0, "0 = 关闭保活，是有效配置");
         assert_eq!(tuning.ws_idle_close_secs, 60, "0 判死无意义，回落默认");
+    }
+
+    /// 判死窗口必须大于保活周期；相等时第一次 Ping 与判死同时到点，必然误杀。
+    #[test]
+    fn desktop_tuning_idle_close_must_exceed_keepalive() {
+        let clamped = desktop_tuning_from_toml(
+            r#"
+[server]
+desktop_ws_keepalive_secs = 60
+desktop_ws_idle_close_secs = 60
+"#,
+        );
+        assert_eq!(clamped.ws_keepalive_secs, 60);
+        assert_eq!(clamped.ws_idle_close_secs, 120);
+
+        let normal = desktop_tuning_from_toml(
+            r#"
+[server]
+desktop_ws_keepalive_secs = 20
+desktop_ws_idle_close_secs = 60
+"#,
+        );
+        assert_eq!(normal.ws_idle_close_secs, 60, "正常配置不调整");
     }
 }
 

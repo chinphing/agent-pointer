@@ -65,9 +65,22 @@ impl std::fmt::Debug for ConnectorCredentialsStore {
 impl ConnectorCredentialsStore {
     /// 打开当前会话环境对应的连接器目录（目录不存在时在首次写入时创建）。
     pub fn for_env(env: Arc<dyn Environment>) -> Self {
-        let dir = super::registry::connectors_dir(env.as_ref());
         let salt = env.home_root().to_string_lossy().to_string();
-        Self { env, dir, salt }
+        Self::for_env_with_salt(env, salt)
+    }
+
+    /// 同 [`Self::for_env`]，但显式指定 HKDF salt。
+    ///
+    /// 凭据文件在宿主用户树与沙箱挂载点之间共享（同一份卷），但 `home_root()`
+    /// 在两侧不同（宿主路径 vs `/home/pointer`）。宿主侧读写必须沿用历史 salt
+    /// 口径，否则已有密文无法解密。
+    pub fn for_env_with_salt(env: Arc<dyn Environment>, salt: impl Into<String>) -> Self {
+        let dir = super::registry::connectors_dir(env.as_ref());
+        Self {
+            env,
+            dir,
+            salt: salt.into(),
+        }
     }
 
     /// 直接指定目录与 HKDF salt（测试 / 显式路径）。

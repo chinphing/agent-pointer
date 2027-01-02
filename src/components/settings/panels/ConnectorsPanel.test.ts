@@ -188,8 +188,9 @@ describe('ConnectorsPanel wiring', () => {
     expect(body).toContain('refreshLocal({ rescanFirst: false })')
     expect(body).toContain('loadMarketCatalog()')
     expect(body).toContain('Promise.all([local, market])')
-    // 重扫包目录不阻塞首屏，列表加载完成后再后台执行。
-    expect(body).toContain('rescanLocalInBackground()')
+    // 首屏只读缓存；导入/安装/手动刷新才触发重扫。
+    expect(body).not.toContain('rescanConnectors()')
+    expect(body).not.toContain('rescanLocalInBackground')
 
     const mount = panel.slice(panel.indexOf('onMounted('), panel.indexOf('function applyCliStatus'))
     expect(mount).toContain('void refresh()')

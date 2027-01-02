@@ -896,7 +896,7 @@ pub fn import_external_skills(
         .map_err(|e| e.to_string())?;
     state
         .skills()
-        .reload_meta(Some(host.as_ref()))
+        .reload_meta_force(Some(host.as_ref()))
         .map_err(|e| e.to_string())?;
     Ok(result)
 }
@@ -912,14 +912,7 @@ pub fn dismiss_external_skills_prompt() -> Result<(), String> {
 #[tauri::command]
 pub fn list_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginView>, String> {
     // 服务端作用域插件只给管理员看（只读）：与 server 的 `/api/plugins` 对齐。
-    let mut records = state.plugin_list();
-    if state.is_admin_session() {
-        if let Err(err) = state.plugins.ensure_server_scanned() {
-            log::warn!("plugins: server scope scan failed: {err:#}");
-        }
-        records.extend(state.plugins.list_server());
-    }
-    Ok(state.plugin_views(&records))
+    Ok(state.plugin_list_views())
 }
 
 // ---- 企业下发插件（按需安装）----

@@ -33,11 +33,25 @@ use crate::models::{SkillDef, SkillImportResult};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Default)]
 pub struct SkillRegistry {
     inner: RwLock<HashMap<String, SkillDef>>,
+    /// 上次成功重建注册表的环境标识；设置页列表据此判断能否直接读缓存。
+    loaded_env: RwLock<Option<String>>,
+    /// 同一环境 + 启用集合的并发重扫单飞。
+    reload_flight: crate::single_flight::SingleFlight<String, usize>,
+}
+
+/// 单飞 key：同一环境 + 同一启用集合的并发重扫才可合并。
+fn reload_key(env_key: &str, enabled: &std::collections::HashSet<String>) -> String {
+    let mut ids: Vec<&str> = enabled.iter().map(|s| s.as_str()).collect();
+    ids.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ids.hash(&mut hasher);
+    format!("{env_key}:{:x}", hasher.finish())
 }
 
 /// 技能原始正文（`<skill>` 块注入用，不带 `【Skill：…】` 装饰）。
@@ -65,6 +79,8 @@ impl SkillRegistry {
         let g = self.inner.read();
         SkillRegistry {
             inner: RwLock::new(g.clone()),
+            loaded_env: RwLock::new(None),
+            reload_flight: crate::single_flight::SingleFlight::new(),
         }
     }
 
@@ -91,7 +107,25 @@ impl SkillRegistry {
             return Ok(kept);
         }
         let enabled = org_sync::enabled_skill_ids_current();
-        self.reload_meta_with_enabled(env.expect("checked above"), &enabled)
+        self.reload_meta_with_enabled(env.expect("checked above"), &enabled, false)
+    }
+
+    /// 显式重扫：跳过并发结果复用，确保看到刚导入 / 下载落盘的技能。
+    pub fn reload_meta_force(
+        &self,
+        env: Option<&dyn crate::env::Environment>,
+    ) -> anyhow::Result<usize> {
+        let Some(env) = env else {
+            return self.reload_meta(None);
+        };
+        let enabled = org_sync::enabled_skill_ids_current();
+        self.reload_meta_with_enabled(env, &enabled, true)
+    }
+
+    /// 当前注册表是否已按 `env` 成功加载过（设置页只读缓存用）。
+    pub fn is_loaded_for(&self, env: &dyn crate::env::Environment) -> bool {
+        let key = crate::single_flight::env_identity_key(env);
+        self.loaded_env.read().as_deref() == Some(key.as_str())
     }
 
     /// 以目录缓存 + 已启用集合重建注册表。
@@ -108,6 +142,20 @@ impl SkillRegistry {
         &self,
         env: &dyn crate::env::Environment,
         enabled: &std::collections::HashSet<String>,
+        force: bool,
+    ) -> anyhow::Result<usize> {
+        let env_key = crate::single_flight::env_identity_key(env);
+        let key = reload_key(&env_key, enabled);
+        self.reload_flight.run(key, force, || {
+            self.reload_meta_with_enabled_inner(env, enabled, &env_key)
+        })
+    }
+
+    fn reload_meta_with_enabled_inner(
+        &self,
+        env: &dyn crate::env::Environment,
+        enabled: &std::collections::HashSet<String>,
+        env_key: &str,
     ) -> anyhow::Result<usize> {
         let external = external::load_external_skills(env)?;
         let platform = org_sync::platform_skill_ids();
@@ -137,6 +185,7 @@ impl SkillRegistry {
         for skill in external {
             g.insert(skill.id.clone(), skill);
         }
+        *self.loaded_env.write() = Some(env_key.to_string());
         log::info!("skill_registry: reload_meta loaded {count} external skill(s)");
         Ok(count)
     }
@@ -158,7 +207,7 @@ impl SkillRegistry {
             );
         }
         let enabled = org_sync::enabled_skill_ids_for_user(session_user_id);
-        self.reload_meta_with_enabled(env, &enabled)
+        self.reload_meta_with_enabled(env, &enabled, false)
     }
 
     /// Remove every skill provided by a plugin (plugin disable/uninstall lifecycle).
@@ -190,7 +239,7 @@ impl SkillRegistry {
         bytes: &[u8],
     ) -> anyhow::Result<SkillImportResult> {
         let result = external::import_skill_zip(env, bytes)?;
-        self.reload_meta(Some(env))?;
+        self.reload_meta_force(Some(env))?;
         Ok(result)
     }
 
@@ -200,7 +249,7 @@ impl SkillRegistry {
         source: &Path,
     ) -> anyhow::Result<SkillImportResult> {
         let result = external::import_skill_path(env, source)?;
-        self.reload_meta(Some(env))?;
+        self.reload_meta_force(Some(env))?;
         Ok(result)
     }
 

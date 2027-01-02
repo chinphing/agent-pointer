@@ -1610,7 +1610,7 @@ impl AppState {
         // 桌面 IPC 线程没有身份，`runtime_settings_user_id()` 是 None，
         // `unwrap_or_default()` 会把设置读成默认值（点启用永远不生效）。
         let uid = self.settings_scope_uid()?;
-        self.scan_skills_for_ui(env.as_ref(), &uid)?;
+        self.scan_skills_for_ui(env.as_ref(), &uid, true)?;
         self.effective_skill_ids_for(&uid, agent_id)
     }
 
@@ -1752,7 +1752,50 @@ impl AppState {
         Ok((env, crate::env::EnvironmentGuard::enter(session)))
     }
 
-    /// 连接器用的用户执行环境（`user_ctx` 缓存优先；拿不到就报错、不回落宿主）。
+    /// 平台多用户 Web 部署里，local 档位多个账号会共用宿主 `~/.pointer`；
+    /// 首个访问连接器的账号占用目录，后续不同账号直接拒绝，避免状态 / 凭据串写。
+    /// 桌面单用户与容器档位（每用户独立 home）不走这个守卫。
+    fn ensure_connector_owner(
+        env: &dyn crate::env::Environment,
+        uid: &str,
+    ) -> anyhow::Result<()> {
+        let guard_shared_local = crate::process_entry::current()
+            == crate::process_entry::ProcessEntry::Server
+            && crate::deployment_mode::try_deployment_mode()
+                == Some(crate::deployment_mode::DeploymentMode::Platform)
+            && crate::env::user_tier_is_local(uid);
+        crate::connectors::registry::ensure_local_connector_owner(env, uid, guard_shared_local)
+    }
+
+    /// 连接器元数据 / 状态 / 凭据使用的宿主侧用户环境（与设置页同一布局）。
+    ///
+    /// 连接器包、状态、凭据都在 `{home}/.pointer/connectors`，宿主用户树与沙箱挂载的是
+    /// 同一份卷；列表 / 重扫 / 市场 / 状态读写走宿主侧，不绕 envd。需要进沙箱执行的
+    /// CLI / MCP 操作继续用 [`Self::connector_user_env`]。
+    fn connector_host_env(
+        &self,
+        session_user_id: &str,
+    ) -> anyhow::Result<Arc<dyn crate::env::Environment>> {
+        let uid = session_user_id.trim();
+        if uid.is_empty() {
+            anyhow::bail!("连接器操作需要用户身份：当前没有登录用户");
+        }
+        let buckets = crate::env::skill_bucket_mode_for_user(uid);
+        let layout = crate::user_data_paths::ensure_user_layout(uid, "settings", buckets)?;
+        let workspace = layout.data.join("workspaces");
+        let session = crate::env::SessionEnv::open_local_layout(
+            uid,
+            "settings",
+            &layout,
+            &workspace,
+            buckets,
+        )?;
+        let env = session.environment();
+        Self::ensure_connector_owner(env.as_ref(), uid)?;
+        Ok(env)
+    }
+
+    /// 连接器 CLI / MCP 执行用的用户环境（`user_ctx` 缓存优先；拿不到就报错、不回落宿主）。
     ///
     /// 连接器用户目录是 `env.home_root()/.pointer/connectors`，与 skill / plugin 一致；
     /// 不额外按 `user_key` 分桶（隔离由环境本身保证）。
@@ -1765,39 +1808,37 @@ impl AppState {
             anyhow::bail!("连接器操作需要用户身份：当前没有登录用户");
         }
         let env = crate::user_ctx::get_or_create(uid)?.io_arc();
-        // 平台多用户 Web 部署里，local 档位多个账号会共用宿主 ~/.pointer；
-        // 首个访问连接器的账号占用目录，后续不同账号直接拒绝，避免状态 / 凭据串写。
-        // 桌面单用户与容器档位（每用户独立 home）不走这个守卫。
-        let guard_shared_local = crate::process_entry::current()
-            == crate::process_entry::ProcessEntry::Server
-            && crate::deployment_mode::try_deployment_mode()
-                == Some(crate::deployment_mode::DeploymentMode::Platform);
-        crate::connectors::registry::ensure_local_connector_owner(
-            env.as_ref(),
-            uid,
-            guard_shared_local,
-        )?;
+        Self::ensure_connector_owner(env.as_ref(), uid)?;
         Ok(env)
     }
 
-    /// 连接器状态存储（走当前用户环境）。
+    /// 连接器状态存储（走宿主侧用户环境）。
     fn connector_state_store(
         &self,
         session_user_id: &str,
     ) -> anyhow::Result<crate::connectors::registry::ConnectorStateStore> {
         Ok(crate::connectors::registry::ConnectorStateStore::for_env(
-            self.connector_user_env(session_user_id)?,
+            self.connector_host_env(session_user_id)?,
         ))
     }
 
-    /// 连接器凭据存储（走当前用户环境）。
+    /// 连接器凭据存储（走宿主侧用户环境；salt 沿用历史口径以兼容已有密文）。
     fn connector_creds_store(
         &self,
         session_user_id: &str,
     ) -> anyhow::Result<crate::connectors::credentials::ConnectorCredentialsStore> {
-        Ok(crate::connectors::credentials::ConnectorCredentialsStore::for_env(
-            self.connector_user_env(session_user_id)?,
-        ))
+        let uid = session_user_id.trim();
+        let env = self.connector_host_env(uid)?;
+        let salt = if crate::env::user_tier_is_local(uid) {
+            env.home_root().to_string_lossy().to_string()
+        } else {
+            crate::env::mounts::GUEST_HOME.to_string()
+        };
+        Ok(
+            crate::connectors::credentials::ConnectorCredentialsStore::for_env_with_salt(
+                env, salt,
+            ),
+        )
     }
 
     /// P2③：MCP 健康检查 watchdog。周期探测已启用插件的 MCP 会话：崩溃 /
@@ -2092,7 +2133,7 @@ impl AppState {
         connector_id: &str,
         enabled: bool,
     ) -> anyhow::Result<()> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         if self.connectors.get_for(env.as_ref(), connector_id).is_none() {
             return Err(anyhow::anyhow!("连接器 {connector_id} 不存在"));
         }
@@ -2121,7 +2162,7 @@ impl AppState {
         connector_id: &str,
         values: &HashMap<String, String>,
     ) -> anyhow::Result<()> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let pkg = self
             .connectors
             .get_for(env.as_ref(), connector_id)
@@ -2206,7 +2247,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<()> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let pkg = self
             .connectors
             .get_for(env.as_ref(), connector_id)
@@ -2436,7 +2477,7 @@ impl AppState {
     /// 包缓存按环境维度；运行中新导入的包需要显式重扫才能进入该用户缓存；
     /// 返回本次扫描到的连接器数量。
     pub fn connector_rescan(&self, session_user_id: &str) -> anyhow::Result<usize> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let count = self.connectors.scan_for(env.as_ref())?;
         log::info!("连接器重扫完成（用户 {session_user_id}）：{count} 个");
         Ok(count)
@@ -2465,15 +2506,20 @@ impl AppState {
                 None => return Err(err),
             },
         };
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let store = self.connector_state_store(session_user_id)?;
         let states = store.load();
-        Ok(crate::connectors::market::build_catalog(
-            env.as_ref(),
-            &remote,
-            &self.connectors,
-            &states,
-        ))
+        let connectors = self.connectors.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::connectors::market::build_catalog(
+                env.as_ref(),
+                &remote,
+                connectors.as_ref(),
+                &states,
+            )
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("connector market: build catalog task failed: {err}"))
     }
 
     /// 连接器市场头像：按 slug 取目录里的 `avatarUrl`，带 Bearer 拉取并缓存到本地，
@@ -2525,7 +2571,7 @@ impl AppState {
         let auth = self.active_platform_auth();
         let uid = crate::platform_auth::owner_user_id(&auth)
             .ok_or_else(|| anyhow::anyhow!(crate::platform_auth::PlatformLoginRequired))?;
-        let env = self.connector_user_env(&uid)?;
+        let env = self.connector_host_env(&uid)?;
         let store = crate::connectors::registry::ConnectorStateStore::for_env(env.clone());
         let states = store.load();
         let report =
@@ -2560,7 +2606,7 @@ impl AppState {
         slug: &str,
     ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
         let auth = self.active_platform_auth();
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let meta = crate::connectors::market::install_remote(
             &auth,
             slug,
@@ -2596,7 +2642,7 @@ impl AppState {
         session_user_id: &str,
         path: &str,
     ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let meta = crate::connectors::market::import_local_dir(
             std::path::Path::new(path),
             env.as_ref(),
@@ -2611,7 +2657,7 @@ impl AppState {
         &self,
         session_user_id: &str,
     ) -> anyhow::Result<Vec<crate::connectors::registry::ConnectorView>> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let store = self.connector_state_store(session_user_id)?;
         let states = store.load();
         let creds = self.connector_creds_store(session_user_id)?.snapshot();
@@ -2635,7 +2681,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<crate::connectors::registry::ConnectorView> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let pkg = self
             .connectors
             .get_for(env.as_ref(), connector_id)
@@ -2787,7 +2833,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<Option<std::path::PathBuf>> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         Ok(self
             .connectors
             .get_for(env.as_ref(), connector_id)
@@ -2817,7 +2863,7 @@ impl AppState {
         session_user_id: &str,
         connector_id: &str,
     ) -> anyhow::Result<(String, std::collections::HashMap<String, String>)> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let pkg = self
             .connectors
             .get_for(env.as_ref(), connector_id)
@@ -3005,7 +3051,7 @@ impl AppState {
         Arc<crate::connectors::manifest::ConnectorPackage>,
         crate::connectors::manifest::CliConfig,
     )> {
-        let env = self.connector_user_env(session_user_id)?;
+        let env = self.connector_host_env(session_user_id)?;
         let pkg = self
             .connectors
             .get_for(env.as_ref(), connector_id)
@@ -3034,9 +3080,17 @@ impl AppState {
         pkg: &crate::connectors::manifest::ConnectorPackage,
     ) -> std::collections::BTreeMap<String, String> {
         let api_base = self.active_platform_auth().request_base();
+        // 包元数据来自宿主侧扫描（pkg.dir 是宿主路径）；沙箱执行时翻成环境内路径。
+        let pkg_dir = if env.path_map().is_host_passthrough() {
+            pkg.dir.clone()
+        } else {
+            env.path_map()
+                .to_agent(&pkg.dir)
+                .unwrap_or_else(|_| pkg.dir.clone())
+        };
         crate::connectors::runtime::connector_env_map(
             &pkg.id,
-            &pkg.dir,
+            &pkg_dir,
             env.home_root(),
             &api_base,
         )
@@ -3733,27 +3787,52 @@ impl AppState {
             .collect()
     }
 
-    /// 设置页技能列表：绑定用户环境后重扫，APP / Web 共用。
+    /// 设置页技能列表：绑定用户环境后按需重扫，APP / Web 共用。
     ///
-    /// Always rescan after bind for **this** user's catalog bucket.
+    /// `rescan = false` 时若该环境已加载过则直接读内存缓存；`true` 强制重扫。
     pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
         let (env, _user_env) = self.settings_user_env()?;
         let uid = self.settings_scope_uid()?;
-        let _ = rescan;
-        self.scan_skills_for_ui(env.as_ref(), &uid)
+        self.scan_skills_for_ui(env.as_ref(), &uid, rescan)
     }
 
-    /// 在**已绑定的**用户环境上重扫技能注册表（调用方负责持有环境守卫）。
+    /// 在**已绑定的**用户环境上按需重扫技能注册表（调用方负责持有环境守卫）。
     fn scan_skills_for_ui(
         &self,
         env: &dyn crate::env::Environment,
         uid: &str,
+        force: bool,
     ) -> anyhow::Result<Vec<crate::models::SkillDef>> {
         // 桶必须与 `effective_skill_ids_for(uid)` 用同一个：无身份时 `self.skills()`
         // 落到 anon 桶，扫完再按 uid 去查就是空表（missing 全量）。
         let skills_reg = self.skills_for(uid);
+        if force {
+            log::info!("skills: ui list after bind, running forced reload_meta");
+            skills_reg.reload_meta_force(Some(env))?;
+        } else if !skills_reg.is_loaded_for(env) {
+            log::info!("skills: ui list after bind, running reload_meta");
+            skills_reg.reload_meta(Some(env))?;
+        }
+        Ok(self.skills_ui_list_from_registry(uid, &skills_reg))
+    }
+
+    /// 始终重扫（并发请求由单飞合并），用于「可启用」区判断包是否已落盘/被移除。
+    fn reload_skills_for_ui(
+        &self,
+        env: &dyn crate::env::Environment,
+        uid: &str,
+    ) -> anyhow::Result<Vec<crate::models::SkillDef>> {
+        let skills_reg = self.skills_for(uid);
         log::info!("skills: ui list after bind, running reload_meta");
         skills_reg.reload_meta(Some(env))?;
+        Ok(self.skills_ui_list_from_registry(uid, &skills_reg))
+    }
+
+    fn skills_ui_list_from_registry(
+        &self,
+        uid: &str,
+        skills_reg: &crate::skills::SkillRegistry,
+    ) -> Vec<crate::models::SkillDef> {
         let mut skills = skills_reg.list();
         // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
         // skill paths so "create project from skill" can pass container cwd checks.
@@ -3768,7 +3847,7 @@ impl AppState {
                 }
             }
         }
-        Ok(skills)
+        skills
     }
 
     /// 设置页「可启用」区：目录缓存里有、本地还没下载的平台技能。
@@ -3790,7 +3869,7 @@ impl AppState {
         let (env, _user_env) = self.settings_user_env()?;
         let uid = self.settings_scope_uid()?;
         let present: std::collections::HashSet<String> = self
-            .scan_skills_for_ui(env.as_ref(), &uid)?
+            .reload_skills_for_ui(env.as_ref(), &uid)?
             .into_iter()
             .flat_map(|skill| {
                 let mut ids = vec![skill.id];
@@ -4070,6 +4149,29 @@ impl AppState {
         self.plugins.list(&bound_plugin_scope())
     }
 
+    /// 设置页插件列表 + 视图：同一次 settings 环境绑定内完成扫描与技能摘要，
+    /// 避免 `plugin_list` 与 `plugin_views` 各物化一次用户环境。
+    pub fn plugin_list_views(&self) -> Vec<crate::plugins::registry::PluginView> {
+        let (env, _user_env) = match self.settings_user_env() {
+            Ok(bound) => bound,
+            Err(err) => {
+                log::warn!("plugins: list skipped, cannot bind settings user env: {err:#}");
+                return Vec::new();
+            }
+        };
+        if let Err(err) = self.plugins.scan_bound() {
+            log::warn!("plugins: settings ensure_scanned failed: {err:#}");
+        }
+        let mut records = self.plugins.list(&bound_plugin_scope());
+        if self.is_admin_session() {
+            if let Err(err) = self.plugins.ensure_server_scanned() {
+                log::warn!("plugins: server scope scan failed: {err:#}");
+            }
+            records.extend(self.plugins.list_server());
+        }
+        self.plugin_views_in_env(&records, env.as_ref())
+    }
+
     /// 用插件记录构造前端视图（叠加 MCP degraded 状态）。
     ///
     /// 桌面端命令层与 server HTTP 层共用这一份，避免两端状态映射漂移。
@@ -4096,25 +4198,41 @@ impl AppState {
         )
     }
 
-    /// 批量构造插件视图：只绑定一次用户环境，避免列表页为每个专家重复绑环境。
+    /// 批量构造插件视图：设置页列表与 `plugin_list` 同源，优先走宿主 settings 环境，
+    /// 避免无会话绑定时落到 `user_ctx` 沙箱环境；失败才回退插件用户环境。
     pub fn plugin_views(
         &self,
         records: &[crate::plugins::registry::PluginRecord],
     ) -> Vec<crate::plugins::registry::PluginView> {
-        let bound = self.bind_plugin_user_env();
-        let env = match &bound {
-            Ok((env, _guard)) => Some(env.as_ref()),
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let bound = match self.settings_user_env() {
+            Ok((env, guard)) => Ok((env, Some(guard))),
             Err(err) => {
-                log::warn!("plugins: batch skill views skipped, cannot bind env: {err:#}");
-                None
+                log::warn!("plugins: settings env unavailable for batch skill views: {err:#}");
+                self.bind_plugin_user_env()
             }
         };
+        let env = match &bound {
+            Ok((env, _guard)) => env.as_ref(),
+            Err(err) => {
+                log::warn!("plugins: batch skill views skipped, cannot bind env: {err:#}");
+                return Vec::new();
+            }
+        };
+        self.plugin_views_in_env(records, env)
+    }
+
+    fn plugin_views_in_env(
+        &self,
+        records: &[crate::plugins::registry::PluginRecord],
+        env: &dyn crate::env::Environment,
+    ) -> Vec<crate::plugins::registry::PluginView> {
         records
             .iter()
             .map(|r| {
-                let skills = env
-                    .map(|e| crate::plugins::registry::plugin_skill_views(r, e))
-                    .unwrap_or_default();
+                let skills = crate::plugins::registry::plugin_skill_views(r, env);
                 crate::plugins::registry::PluginView::from_record_with_skills(
                     r,
                     self.mcp_sessions.is_degraded(&r.id),
@@ -8350,6 +8468,85 @@ mod skills_ui_bind_tests {
     /// `UserSettings::default()`，写进去的 `agentSkillState` 永远看不到——
     /// 表现就是「点启用没反应」。
     #[test]
+    fn skills_for_ui_false_reads_cache_true_rescans() {
+        let _env = ServerSkillsDirEnvGuard;
+        let guard = isolate_app_data_dir();
+        let install = guard.dir().join("install-skills-cache");
+        write_minimal_skill(&install, "cache-a");
+        // SAFETY: test-only; `ServerSkillsDirEnvGuard` removes it on drop.
+        unsafe {
+            std::env::set_var("POINTER_SERVER_SKILLS_DIR", &install);
+        }
+        crate::skills::external::install_deploy_bundled_skills()
+            .expect("sync install skills into app_data");
+
+        let state = desktop_state("skills-ui-cache-user");
+        let first = state.skills_for_ui(false).expect("initial list");
+        assert!(first.iter().any(|s| s.id == "cache-a"), "{first:?}");
+
+        let system_dir = crate::skills::external::system_skills_dir().expect("system dir");
+        write_minimal_skill(&system_dir, "cache-b");
+
+        let cached = state.skills_for_ui(false).expect("cached list");
+        assert!(
+            !cached.iter().any(|s| s.id == "cache-b"),
+            "false 应直接读缓存: {cached:?}"
+        );
+        let forced = state.skills_for_ui(true).expect("forced list");
+        assert!(
+            forced.iter().any(|s| s.id == "cache-b"),
+            "true 应强制重扫看到新技能: {forced:?}"
+        );
+    }
+
+    #[test]
+    fn plugin_views_use_host_settings_env_for_container_tier() {
+        let _guard = isolate_app_data_dir();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let uid = "plugin-views-host-env-user";
+        let state = desktop_state(uid);
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "settings",
+            crate::env::skill_bucket_mode_for_user(uid),
+        )
+        .expect("user layout");
+        let dir = layout
+            .home
+            .join(".pointer/plugins/user/com.example.views-expert");
+        std::fs::create_dir_all(dir.join("skills/demo-skill")).expect("plugin dir");
+        std::fs::write(
+            dir.join("pointer-plugin.toml"),
+            r#"[plugin]
+id = "com.example.views-expert"
+name = "Views Expert"
+version = "1.0.0"
+api_version = "v1"
+
+[skills]
+path = "skills/"
+
+[metadata]
+expertType = "agent"
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("skills/demo-skill/SKILL.md"),
+            "---\nname: demo-skill\ndescription: 专家技能描述\n---\n\n正文\n",
+        )
+        .expect("skill md");
+
+        let view = state
+            .plugin_list_views()
+            .into_iter()
+            .find(|v| v.plugin_id == "com.example.views-expert")
+            .expect("expert view");
+        assert_eq!(view.skills.len(), 1, "{view:?}");
+        assert_eq!(view.skills[0].id, "demo-skill");
+    }
+
+    #[test]
     fn effective_skill_ids_for_ui_reads_logged_in_user_settings() {
         let _guard = isolate_app_data_dir();
         let uid = "ui-effective-skills-user";
@@ -9074,6 +9271,36 @@ mod connector_tests {
         let views = state.connector_views(LOCAL_USER_ID).unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].connector_id, "demo-oauth");
+    }
+
+    /// 元数据 / 状态读写走宿主 settings 布局（容器档位也落到该用户树），
+    /// 不依赖 `user_ctx` 的沙箱数据面。
+    #[test]
+    fn metadata_and_state_use_host_settings_layout_for_container_tier() {
+        let _guard = isolate_app_data_dir();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let state = AppState::new();
+        let uid = LOCAL_USER_ID;
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "settings",
+            crate::env::skill_bucket_mode_for_user(uid),
+        )
+        .unwrap();
+        let user_bucket = layout.home.join(".pointer/connectors/user");
+        write_connector(&user_bucket, "demo-host", "http://127.0.0.1:1/mcp", None);
+
+        assert_eq!(state.connector_rescan(uid).unwrap(), 1);
+        let views = state.connector_views(uid).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].connector_id, "demo-host");
+
+        let store = state.connector_state_store(uid).unwrap();
+        store.set_enabled("demo-host", true).unwrap();
+        assert!(layout
+            .home
+            .join(".pointer/connectors/connector-states.json")
+            .is_file());
     }
 
     #[test]

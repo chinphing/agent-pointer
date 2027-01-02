@@ -345,18 +345,6 @@ async function refreshLocal(options: { rescanFirst?: boolean } = {}) {
   }
 }
 
-/** 首屏先用缓存列表；包目录重扫放到后台，避免打开设置页时被全量扫描阻塞。 */
-async function rescanLocalInBackground() {
-  try {
-    const count = await rescanConnectors()
-    if (count === connectors.value.length) return
-    await reloadConnectors()
-    fetchEnabledCliStatuses(connectors.value, { onlyMissing: true })
-  } catch (e) {
-    error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
-  }
-}
-
 /** 桌面端解析市场头像：核心层带 Bearer 拉取并缓存，返回本地路径；失败 / 404 不记负缓存。 */
 async function resolveMarketAvatar(slug: string) {
   if (!isDesktop || !marketAvatarSlugs.value.has(slug) || marketAvatars.value[slug]) return
@@ -403,11 +391,10 @@ async function loadMarketCatalog() {
   }
 }
 
-/** 打开连接器设置页时并行拉取本地连接器与市场目录；重扫包目录在首屏之后后台执行。 */
+/** 打开连接器设置页时并行拉取本地连接器与市场目录；首屏只读缓存，导入/安装/手动刷新后再重扫。 */
 async function refresh() {
   const local = refreshLocal({ rescanFirst: false })
   const market = loadMarketCatalog()
-  void local.then(() => rescanLocalInBackground())
   await Promise.all([local, market])
 }
 

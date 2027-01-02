@@ -61,6 +61,7 @@ pub mod session_sandbox;
 pub mod session_search;
 pub mod session_user_env;
 pub mod session_work_dir_env;
+pub(crate) mod single_flight;
 pub mod task_board;
 pub mod text_diff;
 pub mod text_util;

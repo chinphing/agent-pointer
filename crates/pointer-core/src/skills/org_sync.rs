@@ -2048,7 +2048,7 @@ pub fn start_background_sync(state: std::sync::Arc<crate::chat_service::AppState
             match state.settings_user_env() {
                 Ok((env, _guard)) => {
                     if skills_changed {
-                        if let Err(err) = state.skills().reload_meta(Some(env.as_ref())) {
+                        if let Err(err) = state.skills().reload_meta_force(Some(env.as_ref())) {
                             log::warn!("org skills: reload registry failed: {err:#}");
                         }
                     }

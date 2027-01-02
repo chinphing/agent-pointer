@@ -85,10 +85,14 @@ Pass **expert_id** to run every firing with a specific expert plugin, and
     skill_ids=["weekly-report"]
   )
 
-The job's own config is the only source for its turns: it overrides whatever
-expert / skills the conversation itself has summoned for the duration of the
-run, and never changes the conversation's own summons. Omit both = no expert
-and no extra skills for the run.
+When a job is created from a chat, **expert_id** defaults to the expert
+currently summoned in that chat (snapshotted at creation). Pass an explicit id
+to override it, or `expert_id=""` to run without an expert. **skill_ids** are
+not inherited; omit / empty = no extra skills for the run. The job's own
+config is the only source for its turns: it overrides whatever expert / skills
+the conversation itself has summoned for the duration of the run, and never
+changes the conversation's own summons. The user can edit or clear the job's
+expert / skills later under **Settings → Automation**.
 
 SCHEDULE FORMAT
 

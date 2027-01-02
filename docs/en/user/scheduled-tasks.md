@@ -43,7 +43,7 @@ The composer is a compact chat input: write the trigger prompt on top, and use t
 | Element | Description |
 | --- | --- |
 | **Trigger prompt** | The prompt sent to the agent on every trigger. **This is the body of the job** — spell out what to do and how to report |
-| **Expert** | Optional task-level expert plugin (add menu → Experts). Once chosen, every run carries that expert, overriding the expert summoned in the chat; leave it unset to use the executing agent |
+| **Expert** | Optional task-level expert plugin (add menu → Experts). Once chosen, every run carries that expert, overriding the expert summoned in the chat. When a job is created from a chat by the assistant, it snapshots the chat's currently summoned expert by default; you can change or clear it in the job — clearing falls back to the executing agent |
 | **Skills** | Optional, several allowed (add menu → Skills, or just type `/`). Chosen skills show as chips above the input and are enabled on every run |
 | **Agent / expert button** | Without an expert it shows the current executing agent; click to switch (General / Vibe coding / Computer use), General by default. With an expert it shows the expert's name, hover to remove |
 | **Mode** | Model tier: **Follow default** (use the executing agent's default tier) / Fast / Standard / Expert |

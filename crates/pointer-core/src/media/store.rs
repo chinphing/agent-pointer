@@ -31,7 +31,7 @@ pub const SANDBOX_ATTACHMENTS_DIR: &str = "attachments";
 pub const SHORT_ATTACHMENT_ID_LEN: usize = 12;
 
 /// Non-video composer uploads use the user setting (default 100 MB). Videos keep
-/// the OSS/local video ceiling.
+/// the video ceiling.
 pub fn composer_attachment_max_bytes(file_name: &str) -> u64 {
     if super::video::is_video_file_name(file_name) {
         super::video::MAX_VIDEO_BYTES as u64
@@ -780,8 +780,8 @@ pub fn save_attachment_bytes_with_source(
 
 /// Copy a local filesystem file into the conversation sandbox (no base64 / full-buffer IPC).
 ///
-/// Used by desktop Composer when the user picks or drops a path. Videos are rejected —
-/// they must go through the OSS upload path.
+/// Used by desktop Composer when the user picks or drops a path (videos included —
+/// they are stored like any other attachment).
 ///
 /// **环境版**：源是宿主文件选择器给出的绝对路径（不在用户卷里，只能按宿主读），
 /// 目标经 `env` 落盘。读取体积受 [`ensure_composer_attachment_size`] 约束。
@@ -843,6 +843,7 @@ pub(crate) fn attachment_kind_for_name(file_name: &str) -> String {
     match ext {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tiff" => "image",
         "mp3" | "wav" | "m4a" | "aac" | "ogg" | "flac" | "opus" => "audio",
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "mpeg" | "mpg" | "avi" => "video",
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "json" => {
             "document"
         }
@@ -1536,6 +1537,42 @@ mod tests {
 
         let dest = media_abs_path(None, &rel).expect("resolve");
         assert_eq!(fs::read(&dest).expect("read dest"), payload);
+
+        let _ = fs::remove_dir_all(data.path());
+    }
+
+    #[test]
+    fn save_attachment_from_path_accepts_video_as_normal_attachment() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+
+        let src_dir = tempfile::tempdir().expect("src");
+        let src = src_dir.path().join("clip.mp4");
+        let payload = {
+            let mut bytes = vec![0u8, 0, 0, 0x18];
+            bytes.extend_from_slice(b"ftypmp42");
+            bytes.extend(vec![9u8; 32_000]);
+            bytes
+        };
+        fs::write(&src, &payload).expect("write src");
+
+        let rel = save_attachment_from_path("conv-path-video", &src, "clip.mp4")
+            .expect("video should be stored as a normal attachment");
+        assert!(rel.starts_with("data:attachments/"), "{rel}");
+        assert!(rel.ends_with("_clip.mp4"), "{rel}");
+
+        let dest = media_abs_path(None, &rel).expect("resolve");
+        assert_eq!(fs::read(&dest).expect("read dest"), payload);
+
+        let manager = crate::media::manager::AttachmentManager::new().expect("manager");
+        let records = manager
+            .list_by_conversation("conv-path-video")
+            .expect("list attachments");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, "video");
+        assert_eq!(records[0].mime_type, "video/mp4");
+        assert_eq!(records[0].size_bytes, payload.len() as u64);
 
         let _ = fs::remove_dir_all(data.path());
     }

@@ -149,6 +149,18 @@ impl LocalEnv {
             .with_context(|| format!("路径不在当前用户的 home 或 data 内: {}", path.display()))
     }
 
+    fn copy_visible_file(&self, from: &Path, to: &Path) -> Result<()> {
+        if let Some(parent) = to.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        std::fs::copy(from, to)
+            .with_context(|| format!("复制失败: {} -> {}", from.display(), to.display()))?;
+        Ok(())
+    }
+
     fn prepare_process(
         &self,
         argv: &[String],
@@ -594,15 +606,13 @@ impl Environment for LocalEnv {
     fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
         let from = self.visible(from)?;
         let to = self.visible(to)?;
-        if let Some(parent) = to.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
-            }
-        }
-        std::fs::copy(&from, &to)
-            .with_context(|| format!("复制失败: {} -> {}", from.display(), to.display()))?;
-        Ok(())
+        self.copy_visible_file(&from, &to)
+    }
+
+    /// 源是宿主路径（不经 `visible` 收口），目标仍按当前环境的挂载表收口。
+    fn copy_from_host_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let to = self.visible(to)?;
+        self.copy_visible_file(from, &to)
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {

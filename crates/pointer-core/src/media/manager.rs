@@ -141,6 +141,64 @@ impl AttachmentManager {
         file_name: &str,
         source: &str,
     ) -> Result<AttachmentRecord> {
+        self.create_with(scope, env, bytes.len() as u64, file_name, source, |path| {
+            env.write_file(path, bytes)
+        })
+    }
+
+    /// Copy a host file into the attachment store.
+    pub fn create_from_path(
+        &self,
+        scope: &MediaScope,
+        env: &dyn Environment,
+        source_path: &Path,
+        file_name: &str,
+        source: &str,
+    ) -> Result<AttachmentRecord> {
+        if scope.owner_conversation_id().trim().is_empty() {
+            anyhow::bail!("conversation_id required");
+        }
+        let source_file = super::access::normalize_user_path(&source_path.to_string_lossy())
+            .with_context(|| format!("normalize attachment source {}", source_path.display()))?;
+        // 源是宿主文件选择器给出的路径（不在用户卷里）：只有宿主环境看得见。
+        let io = host_io();
+        if !is_file_in(io.as_ref(), &source_file) {
+            anyhow::bail!("文件不存在: {}", source_file.display());
+        }
+        let display_name = {
+            let trimmed = file_name.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                source_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("attachment")
+                    .to_string()
+            }
+        };
+        let meta = io
+            .metadata(&source_file)
+            .with_context(|| format!("stat attachment source {}", source_file.display()))?;
+        ensure_composer_attachment_size(meta.len, &display_name)?;
+        self.create_with(scope, env, meta.len, &display_name, source, |path| {
+            env.copy_from_host_file(&source_file, path)
+        })
+    }
+
+    fn create_with<F>(
+        &self,
+        scope: &MediaScope,
+        env: &dyn Environment,
+        size_bytes: u64,
+        file_name: &str,
+        source: &str,
+        write: F,
+    ) -> Result<AttachmentRecord>
+    where
+        F: FnOnce(&Path) -> Result<()>,
+    {
         let conversation_id = scope.owner_conversation_id();
         if conversation_id.trim().is_empty() {
             anyhow::bail!("attachments require a conversation id");
@@ -187,7 +245,7 @@ impl AttachmentManager {
             env.create_dir_all(dir)
                 .with_context(|| format!("create attachment dir {}", dir.display()))?;
         }
-        if let Err(e) = env.write_file(&path, bytes) {
+        if let Err(e) = write(&path) {
             let _ = env.remove_file(&path);
             return Err(e).with_context(|| format!("write attachment file {}", path.display()));
         }
@@ -199,7 +257,7 @@ impl AttachmentManager {
             file_name: display_name,
             kind: attachment_kind_for_name(&stored_name),
             mime_type: mime_from_path(&path),
-            size_bytes: bytes.len() as u64,
+            size_bytes,
             source: normalize_source(source),
             created_at_ms: now_ms(),
         };
@@ -217,51 +275,6 @@ impl AttachmentManager {
             record.size_bytes
         );
         Ok(record)
-    }
-
-    /// Copy a host file into the attachment store (videos rejected).
-    pub fn create_from_path(
-        &self,
-        scope: &MediaScope,
-        env: &dyn Environment,
-        source_path: &Path,
-        file_name: &str,
-        source: &str,
-    ) -> Result<AttachmentRecord> {
-        if scope.owner_conversation_id().trim().is_empty() {
-            anyhow::bail!("conversation_id required");
-        }
-        let source_file = super::access::normalize_user_path(&source_path.to_string_lossy())
-            .with_context(|| format!("normalize attachment source {}", source_path.display()))?;
-        // 源是宿主文件选择器给出的路径（不在用户卷里）：只有宿主环境看得见。
-        let io = host_io();
-        if !is_file_in(io.as_ref(), &source_file) {
-            anyhow::bail!("文件不存在: {}", source_file.display());
-        }
-        let display_name = {
-            let trimmed = file_name.trim();
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else {
-                source_file
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("attachment")
-                    .to_string()
-            }
-        };
-        if super::video::is_video_file_name(&display_name) {
-            anyhow::bail!("视频请通过 OSS 上传，勿直接复制到沙箱");
-        }
-        let meta = io
-            .metadata(&source_file)
-            .with_context(|| format!("stat attachment source {}", source_file.display()))?;
-        ensure_composer_attachment_size(meta.len, &display_name)?;
-        let bytes = io
-            .read_file(&source_file)
-            .with_context(|| format!("read attachment source {}", source_file.display()))?;
-        self.create_bytes(scope, env, &bytes, &display_name, source)
     }
 
     /// Look up one attachment row by id.

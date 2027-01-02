@@ -726,6 +726,14 @@ pub trait Environment: Send + Sync {
         let bytes = self.read_file(from)?;
         self.write_file(to, &bytes)
     }
+
+    /// 把宿主侧文件复制进当前环境，不要求源路径落在环境的挂载表里
+    /// （文件选择器给出的路径本来就在用户卷外）。宿主实现走文件级复制，
+    /// 不整块读进内存；默认实现退化为宿主读取 + `write_file`。
+    fn copy_from_host_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let bytes = crate::env::process_io().read_file(from)?;
+        self.write_file(to, &bytes)
+    }
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>>;
 
     /// 元数据。不存在 / 无权限时返回 `Err`。

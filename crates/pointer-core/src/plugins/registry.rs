@@ -112,6 +112,8 @@ pub struct PluginRegistry {
     seen_ids: RwLock<HashMap<String, HashSet<String>>>,
     /// 每个范围最近一次扫描中消失的插件 id。
     disappeared: RwLock<HashMap<String, Vec<String>>>,
+    /// 同一范围/环境的扫描单飞（含服务端作用域），并发请求复用一次扫盘结果。
+    scan_flight: crate::single_flight::SingleFlight<String, usize>,
 }
 
 impl PluginRegistry {
@@ -129,6 +131,7 @@ impl PluginRegistry {
             auth_path_override: Some(path),
             seen_ids: RwLock::new(HashMap::new()),
             disappeared: RwLock::new(HashMap::new()),
+            scan_flight: crate::single_flight::SingleFlight::new(),
         }
     }
 
@@ -205,11 +208,17 @@ impl PluginRegistry {
     ///
     /// `scope` 由入口显式给出（见 [`Self::scan_bound`]）：注册表本身不再读线程绑定。
     pub fn scan(&self, ctx: &crate::session_ctx::SessionCtx, scope: &str) -> Result<usize> {
-        if let Err(err) = self.ensure_server_scanned() {
-            log::warn!("plugins: server scope scan failed: {err:#}");
-        }
-        let roots = discover_plugin_dirs(ctx)?;
-        self.scan_roots_in(ctx.io(), scope, &roots)
+        let key = format!(
+            "scan:{scope}:{}",
+            crate::single_flight::env_identity_key(ctx.io())
+        );
+        self.scan_flight.run(key, false, || {
+            if let Err(err) = self.ensure_server_scanned() {
+                log::warn!("plugins: server scope scan failed: {err:#}");
+            }
+            let roots = discover_plugin_dirs(ctx)?;
+            self.scan_roots_in(ctx.io(), scope, &roots)
+        })
     }
 
     /// 回合外入口（启动 / 后台同步 / 命令层）用：按当前绑定的会话显式构造 ctx，
@@ -237,20 +246,30 @@ impl PluginRegistry {
 
     /// 服务端作用域插件扫描（进程内一次）。目录 = `[plugins] server_dir` 或默认。
     pub fn ensure_server_scanned(&self) -> Result<usize> {
-        if self.server_scanned.load(Ordering::Relaxed) {
+        if self.server_scanned.load(Ordering::Acquire) {
             return Ok(self.server.read().len());
         }
-        self.scan_server_plugins()
+        self.scan_flight.run("server".to_string(), false, || {
+            if self.server_scanned.load(Ordering::Acquire) {
+                return Ok(self.server.read().len());
+            }
+            self.scan_server_plugins_at()
+        })
     }
 
     /// 强制重扫服务端作用域插件（运维改了目录内容后用）。
     pub fn scan_server_plugins(&self) -> Result<usize> {
+        self.scan_flight
+            .run("server".to_string(), true, || self.scan_server_plugins_at())
+    }
+
+    fn scan_server_plugins_at(&self) -> Result<usize> {
         let dir = match &self.server_dir_override {
             Some(p) => p.clone(),
             None => crate::plugins::server_plugins_dir()?,
         };
         let count = self.scan_server_plugins_in(&dir)?;
-        self.server_scanned.store(true, Ordering::Relaxed);
+        self.server_scanned.store(true, Ordering::Release);
         Ok(count)
     }
 

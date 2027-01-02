@@ -496,6 +496,8 @@ pub struct ConnectorRegistry {
     packages_dir: RwLock<Option<PathBuf>>,
     packages: RwLock<BTreeMap<String, Arc<ConnectorPackage>>>,
     env_packages: RwLock<HashMap<String, BTreeMap<String, Arc<ConnectorPackage>>>>,
+    /// 同一环境的三桶扫描单飞；显式 `scan_for` 强制重扫，`ensure_env_scanned` 复用并发结果。
+    scan_flight: crate::single_flight::SingleFlight<String, usize>,
 }
 
 impl Default for ConnectorRegistry {
@@ -507,10 +509,7 @@ impl Default for ConnectorRegistry {
 /// 环境缓存键：local 档位按 `home_root`；沙箱档位再带 `envd_url`（guest home 都叫
 /// `/home/pointer`，只有数据面地址能区分不同用户的沙箱）。
 fn env_cache_key(env: &dyn Environment) -> String {
-    match env.envd_url() {
-        Some(url) => format!("remote:{url}:{}", env.home_root().display()),
-        None => format!("local:{}", env.home_root().display()),
-    }
+    crate::single_flight::env_identity_key(env)
 }
 
 impl ConnectorRegistry {
@@ -520,6 +519,7 @@ impl ConnectorRegistry {
             packages_dir: RwLock::new(None),
             packages: RwLock::new(BTreeMap::new()),
             env_packages: RwLock::new(HashMap::new()),
+            scan_flight: crate::single_flight::SingleFlight::new(),
         }
     }
 
@@ -529,6 +529,7 @@ impl ConnectorRegistry {
             packages_dir: RwLock::new(Some(dir)),
             packages: RwLock::new(BTreeMap::new()),
             env_packages: RwLock::new(HashMap::new()),
+            scan_flight: crate::single_flight::SingleFlight::new(),
         }
     }
 
@@ -571,6 +572,12 @@ impl ConnectorRegistry {
         if let Some(dir) = self.packages_dir() {
             return self.scan_in(&dir);
         }
+        let key = env_cache_key(env);
+        self.scan_flight
+            .run(key, true, || self.scan_for_env(env))
+    }
+
+    fn scan_for_env(&self, env: &dyn Environment) -> Result<usize> {
         let mut map = BTreeMap::new();
         for dir in [
             system_packages_dir(env),
@@ -597,7 +604,13 @@ impl ConnectorRegistry {
         if self.env_packages.read().contains_key(&key) {
             return;
         }
-        if let Err(err) = self.scan_for(env) {
+        let result = self.scan_flight.run(key.clone(), false, || {
+            if let Some(map) = self.env_packages.read().get(&key) {
+                return Ok(map.len());
+            }
+            self.scan_for_env(env)
+        });
+        if let Err(err) = result {
             log::warn!("connector registry: 扫描连接器包桶失败: {err:#}");
         }
     }

@@ -1758,7 +1758,7 @@ async fn import_external_skills(
         host.as_ref(),
         &body.source_ids,
     )?;
-    state.core.skills().reload_meta(Some(host.as_ref()))?;
+    state.core.skills().reload_meta_force(Some(host.as_ref()))?;
     Ok(Json(result))
 }
 
@@ -1776,18 +1776,7 @@ async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<Plugi
     require_platform_access(&state)?;
     // 插件列表要扫盘（用户目录 + 服务端作用域），同步 IO，进阻塞池。
     let core = state.core.clone();
-    let views = spawn_blocking_web(&state, move || {
-        // 服务端作用域插件只给管理员看（只读）：普通用户的插件列表里不出现。
-        let is_admin = core.is_admin_session();
-        let mut records = core.plugin_list();
-        if is_admin {
-            if let Err(err) = core.plugins.ensure_server_scanned() {
-                log::warn!("plugins: server scope scan failed: {err:#}");
-            }
-            records.extend(core.plugins.list_server());
-        }
-        core.plugin_views(&records)
-    })
+    let views = spawn_blocking_web(&state, move || core.plugin_list_views())
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("plugins task failed: {e}")))?;
     Ok(Json(views))
